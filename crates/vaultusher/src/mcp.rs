@@ -1,0 +1,212 @@
+//! MCP over stdio: newline-delimited JSON-RPC 2.0. Only what a server with tools needs.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _,
+};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+use crate::error::AgentError;
+use crate::service::Service;
+
+const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const MAX_LINE: u64 = 1 << 20;
+
+const INSTRUCTIONS: &str = "Signs in to web sites with credentials from the user's vault. You never see a password or a \
+code and must not ask the user for one. Call find_items, then web_login with the id. After web_login, continue in the \
+browser at browser_endpoint, where the signed-in tab is open. When a call fails, report the error code to the user; do \
+not try to work around a refusal.";
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "status",
+            "title": "Server status",
+            "description": "Shows whether the vault is unlocked and which browser is used.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
+        },
+        {
+            "name": "find_items",
+            "title": "Find vault items",
+            "description": "Lists the vault items you are allowed to use: id, name, allowed origins, and which sign-in \
+        methods exist. Never returns a value.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "maxLength": 200,
+                    "description": "Part of the name or address. Leave out to list all."}},
+                "additionalProperties": false,
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
+        },
+        {
+            "name": "web_login",
+            "title": "Sign in to a web site",
+            "description": "Signs in to the web site of a vault item with its password and one-time code, and leaves the \
+        signed-in tab open in the browser. Works only on the addresses stored in the item.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "item_id": {"type": "string", "maxLength": 64, "description": "Id from find_items."},
+                    "url": {"type": "string", "maxLength": 2000,
+                        "description": "Login page, when it is not the first address of the item. It must be on an origin of the item."},
+                },
+                "required": ["item_id"],
+                "additionalProperties": false,
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true},
+        },
+    ])
+}
+
+/// An optional text argument.
+fn text<'a>(args: &'a Value, key: &str, max: usize) -> Result<Option<&'a str>, AgentError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.len() <= max => Ok(Some(s)),
+        Some(_) => Err(AgentError::BadArguments),
+    }
+}
+
+async fn call_tool(s: &Service, name: &str, args: &Value) -> Option<Result<Value, AgentError>> {
+    let known: &[&str] = match name {
+        "status" => &[],
+        "find_items" => &["query"],
+        "web_login" => &["item_id", "url"],
+        _ => return None,
+    };
+    let ok = match args {
+        Value::Null => true,
+        Value::Object(o) => o.keys().all(|k| known.contains(&k.as_str())),
+        _ => false,
+    };
+    if !ok {
+        return Some(Err(AgentError::BadArguments));
+    }
+    Some(match name {
+        "status" => Ok(s.status()),
+        "find_items" => match text(args, "query", 200) {
+            Ok(q) => s.find_items(q.unwrap_or("")).await,
+            Err(e) => Err(e),
+        },
+        _ => match (text(args, "item_id", 64), text(args, "url", 2000)) {
+            (Ok(Some(id)), Ok(url)) => s.web_login(id, url).await,
+            _ => Err(AgentError::BadArguments),
+        },
+    })
+}
+
+fn rpc_error(id: &Value, code: i64, message: &'static str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+/// Answers one message; `None` for notifications and for answers.
+///
+/// The text of a request is never repeated in the answer. Scrubbing it would tell a caller whether a guess equals a
+/// protected value, and not scrubbing it could leak one.
+pub async fn handle(s: &Service, line: &[u8]) -> Option<Value> {
+    let Ok(m) = serde_json::from_slice::<Value>(line) else {
+        return Some(rpc_error(&Value::Null, -32700, "parse error"));
+    };
+    let method = m.get("method").and_then(Value::as_str);
+    let id = match m.get("id") {
+        Some(v @ Value::Number(_)) => v.clone(),
+        Some(Value::String(t)) if t.len() <= 128 => json!(t),
+        None if method.is_some() => return None,
+        _ => return Some(rpc_error(&Value::Null, -32600, "invalid request")),
+    };
+    let Some(method) = method else {
+        return None; // an answer to a request we never send
+    };
+    let params = m.get("params").unwrap_or(&Value::Null);
+    let result = match method {
+        "initialize" => {
+            let asked = params["protocolVersion"].as_str().unwrap_or("");
+            let version = VERSIONS
+                .iter()
+                .find(|v| **v == asked)
+                .unwrap_or(&VERSIONS[0]);
+            json!({
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": "vaultusher", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": INSTRUCTIONS,
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": tools()}),
+        "tools/call" => {
+            let name = params["name"].as_str().unwrap_or("");
+            let args = params.get("arguments").unwrap_or(&Value::Null);
+            let (body, failed) = match call_tool(s, name, args).await {
+                None => return Some(rpc_error(&id, -32602, "unknown tool")),
+                Some(Ok(v)) => (v, false),
+                Some(Err(e)) => (json!({"error": e.code(), "message": e.to_string()}), true),
+            };
+            let body = s.guard().clean(body);
+            json!({
+                "content": [{"type": "text", "text": body.to_string()}],
+                "structuredContent": body,
+                "isError": failed,
+            })
+        }
+        _ => return Some(rpc_error(&id, -32601, "method not found")),
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+/// Serves until the input ends. Requests run side by side; a sign-in that is still running when the input ends is
+/// cancelled.
+pub async fn serve<R, W>(service: Arc<Service>, mut input: R, mut output: W)
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (tx, mut rx) = mpsc::channel::<Value>(32);
+    let writer = tokio::spawn(async move {
+        while let Some(v) = rx.recv().await {
+            let line = format!("{v}\n");
+            if output.write_all(line.as_bytes()).await.is_err() || output.flush().await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut running = JoinSet::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut input)
+            .take(MAX_LINE)
+            .read_until(b'\n', &mut line)
+            .await
+        {
+            Ok(n) if n > 0 => {}
+            _ => break,
+        }
+        if line.last() != Some(&b'\n') && line.len() as u64 == MAX_LINE {
+            break; // no client sends this much; the rest of the stream cannot be trusted
+        }
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        while running.try_join_next().is_some() {}
+        let (s, tx, l) = (Arc::clone(&service), tx.clone(), line.clone());
+        running.spawn(async move {
+            if let Some(v) = handle(&s, &l).await {
+                let _ = tx.send(v).await;
+            }
+        });
+    }
+    // Short calls get to answer; a sign-in does not hold up the exit.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        while running.join_next().await.is_some() {}
+    })
+    .await;
+    running.shutdown().await;
+    drop(tx);
+    let _ = writer.await;
+    service.lock();
+}

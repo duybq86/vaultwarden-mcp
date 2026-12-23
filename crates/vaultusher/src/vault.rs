@@ -1,0 +1,182 @@
+//! Lazy unlock and sync on top of `vwclient`.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Mutex;
+use vwclient::{Client, Config as ClientConfig, Credentials, Error, ItemInfo, ItemRef, Secret};
+
+use crate::config::{VaultConfig, read_secret};
+use crate::error::{AgentError, Result};
+use crate::guard::Guard;
+
+const FRESH: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct State {
+    synced: Option<Instant>,
+    /// The server refused the credentials: trying again could lock the account.
+    refused: bool,
+}
+
+/// The vault of the configured account. Read only.
+pub struct Vault {
+    cfg: VaultConfig,
+    client: Client,
+    guard: Arc<Guard>,
+    state: Mutex<State>,
+}
+
+/// A stable device id, so that the server does not see a new device at every start.
+fn device_id(cfg: &VaultConfig) -> String {
+    let h = Sha256::digest(format!("vaultusher\n{}\n{}", cfg.url, cfg.email));
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&h[..16]);
+    b[6] = b[6] & 0x0f | 0x80; // UUID version 8: custom
+    b[8] = b[8] & 0x3f | 0x80;
+    let x: String = b.iter().map(|v| format!("{v:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &x[..8],
+        &x[8..12],
+        &x[12..16],
+        &x[16..20],
+        &x[20..]
+    )
+}
+
+fn map(e: Error) -> AgentError {
+    match e {
+        Error::NotFound | Error::Ambiguous => AgentError::MissingField,
+        Error::Decrypt(_) | Error::Unsupported(_) => AgentError::BadVaultData,
+        Error::Server(_) | Error::NotSynced => AgentError::VaultUnavailable,
+        _ => AgentError::UnlockFailed,
+    }
+}
+
+impl Vault {
+    /// Checks the address and the certificate file. No network traffic.
+    ///
+    /// # Errors
+    /// The text of the configuration problem, for the operator.
+    pub fn new(cfg: VaultConfig, guard: Arc<Guard>) -> std::result::Result<Self, String> {
+        let mut c = ClientConfig::new(cfg.url.clone());
+        c.device_id = Some(device_id(&cfg));
+        if let Some(f) = &cfg.ca_file {
+            c.root_ca_pem = Some(std::fs::read(f).map_err(|_| "cannot read ca_file".to_string())?);
+        }
+        let client = Client::new(c).map_err(|e| e.to_string())?;
+        Ok(Vault {
+            cfg,
+            client,
+            guard,
+            state: Mutex::new(State::default()),
+        })
+    }
+
+    #[must_use]
+    pub fn is_unlocked(&self) -> bool {
+        self.client.is_unlocked()
+    }
+
+    /// Forgets keys and items.
+    pub fn lock(&self) {
+        self.client.lock();
+    }
+
+    async fn unlock(&self) -> Result<()> {
+        let c = &self.cfg;
+        let password = read_secret(
+            c.master_password_file.as_deref(),
+            c.master_password_command.as_deref(),
+        )
+        .await
+        .ok_or(AgentError::UnlockFailed)?;
+        self.guard
+            .protect(password.expose(), "vault:master-password");
+        let mut cr = Credentials::new(c.email.clone(), password);
+        if let Some(id) = &c.client_id {
+            let s = read_secret(
+                c.client_secret_file.as_deref(),
+                c.client_secret_command.as_deref(),
+            )
+            .await
+            .ok_or(AgentError::UnlockFailed)?;
+            self.guard.protect(s.expose(), "vault:client-secret");
+            cr = cr.with_api_key(id.clone(), s);
+        }
+        self.client.unlock(cr).await.map_err(map)
+    }
+
+    /// Unlocks if needed and syncs when the copy is older than a minute.
+    ///
+    /// # Errors
+    /// [`AgentError::UnlockFailed`], [`AgentError::VaultUnavailable`].
+    pub async fn ready(&self) -> Result<()> {
+        let mut st = self.state.lock().await;
+        if st.refused {
+            return Err(AgentError::UnlockFailed);
+        }
+        if !self.client.is_unlocked() {
+            st.synced = None;
+            if let Err(e) = self.unlock().await {
+                st.refused = e == AgentError::UnlockFailed;
+                return Err(e);
+            }
+        }
+        if st.synced.is_none_or(|t| t.elapsed() > FRESH) {
+            if let Err(e) = self.client.sync().await {
+                // An expired session: the next call unlocks again.
+                if matches!(e, Error::AuthFailed | Error::Locked) {
+                    self.client.lock();
+                    return Err(AgentError::VaultUnavailable);
+                }
+                return Err(map(e));
+            }
+            st.synced = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    /// Metadata of every item.
+    ///
+    /// # Errors
+    /// See [`Vault::ready`].
+    pub async fn items(&self) -> Result<Vec<ItemInfo>> {
+        self.ready().await?;
+        self.client.list_items().map_err(map)
+    }
+
+    /// One item by id; `None` when it does not exist.
+    ///
+    /// # Errors
+    /// See [`Vault::ready`].
+    pub async fn item(&self, id: &str) -> Result<Option<ItemRef>> {
+        self.ready().await?;
+        match self.client.find_by_id(id) {
+            Ok(r) => Ok(Some(r)),
+            Err(Error::NotFound) => Ok(None),
+            Err(e) => Err(map(e)),
+        }
+    }
+
+    /// Decrypts a field and registers it with the guard before returning it. `totp` gives the current code.
+    ///
+    /// # Errors
+    /// [`AgentError::MissingField`], [`AgentError::BadVaultData`].
+    pub fn secret(&self, item: &ItemRef, field: &str) -> Result<Secret> {
+        let v = self.client.resolve(item, field).map_err(map)?;
+        self.guard
+            .protect(v.expose(), &format!("{}:{field}", item.id));
+        Ok(v)
+    }
+
+    /// The user name: filled into the form, but not treated as a secret.
+    ///
+    /// # Errors
+    /// [`AgentError::MissingField`], [`AgentError::BadVaultData`].
+    pub fn username(&self, item: &ItemRef) -> Result<Secret> {
+        self.client.resolve(item, "username").map_err(map)
+    }
+}

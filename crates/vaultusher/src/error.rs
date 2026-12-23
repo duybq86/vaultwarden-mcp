@@ -1,0 +1,81 @@
+//! Errors an agent may see. Every text is fixed: no value, page text, server answer or argument is ever formatted in.
+
+use thiserror::Error;
+
+/// Result alias of the crate.
+pub type Result<T> = std::result::Result<T, AgentError>;
+
+/// Everything a tool call can fail with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum AgentError {
+    #[error("the arguments of the call are not valid")]
+    BadArguments,
+    #[error("the configuration has no rule that allows this action on this item")]
+    NotAllowed,
+    #[error("the rule for this item has expired")]
+    RuleExpired,
+    #[error("the rule for this item has no uses left in this session")]
+    NoUsesLeft,
+    #[error("the item has no address that a browser sign-in can be bound to")]
+    NoUsableUri,
+    #[error("the page is not at an address of this item; nothing was filled in")]
+    OriginMismatch,
+    #[error(
+        "the login form sends its data somewhere else, or puts it in the address; the secret was not filled in"
+    )]
+    UnsafeForm,
+    #[error("no login form was found on the page")]
+    NoLoginForm,
+    #[error("the page shows more than one password field; nothing was filled in")]
+    AmbiguousForm,
+    #[error("the item has no value for a field the login form needs")]
+    MissingField,
+    #[error(
+        "the site did not accept the password; it was sent once and will not be sent again in this call"
+    )]
+    PasswordRejected,
+    #[error("the site did not accept the one-time code")]
+    OtpRejected,
+    #[error("the sign-in did not finish in time")]
+    Timeout,
+    #[error("the page could not be opened")]
+    NavigationFailed,
+    #[error("the browser could not be reached or started")]
+    BrowserUnavailable,
+    #[error("the browser refused a command")]
+    BrowserCommand,
+    #[error("the vault could not be unlocked; the operator has to check the configuration")]
+    UnlockFailed,
+    #[error("the vault server could not be reached or gave an unusable answer")]
+    VaultUnavailable,
+    #[error("a stored value could not be decrypted or has an unsupported format")]
+    BadVaultData,
+}
+
+impl AgentError {
+    /// Stable machine-readable code.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::BadArguments => "bad_arguments",
+            Self::NotAllowed => "not_allowed",
+            Self::RuleExpired => "rule_expired",
+            Self::NoUsesLeft => "no_uses_left",
+            Self::NoUsableUri => "no_usable_uri",
+            Self::OriginMismatch => "origin_mismatch",
+            Self::UnsafeForm => "unsafe_form",
+            Self::NoLoginForm => "no_login_form",
+            Self::AmbiguousForm => "ambiguous_form",
+            Self::MissingField => "missing_field",
+            Self::PasswordRejected => "password_rejected",
+            Self::OtpRejected => "otp_rejected",
+            Self::Timeout => "timeout",
+            Self::NavigationFailed => "navigation_failed",
+            Self::BrowserUnavailable => "browser_unavailable",
+            Self::BrowserCommand => "browser_command",
+            Self::UnlockFailed => "unlock_failed",
+            Self::VaultUnavailable => "vault_unavailable",
+            Self::BadVaultData => "bad_vault_data",
+        }
+    }
+}

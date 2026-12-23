@@ -1,0 +1,36 @@
+# Vaultusher configuration. Read once at start. It holds no secrets.
+
+[vault]
+url = "https://vault.example.com"
+# Use a separate account that sees only the items agents may use.
+email = "agent@example.com"
+
+# Exactly one source for the master password:
+# a file only its owner (and group) can read, such as a Docker or Kubernetes secret,
+master_password_file = "/run/secrets/vaultusher-master"
+# or a command that prints it, such as a keyring client.
+# master_password_command = ["secret-tool", "lookup", "service", "vaultusher"]
+
+# Personal API key; needed when the account has two-factor login.
+# client_id = "user.00000000-0000-4000-8000-000000000000"
+# client_secret_file = "/run/secrets/vaultusher-client-secret"
+
+# ca_file = "/etc/ssl/private-ca.pem"
+
+[browser]
+# "isolated": sign in inside a private browser, then hand the session over. "shared": sign in inside the agent's
+# browser, where the agent can read the password.
+mode = "isolated"
+executable = "/usr/bin/google-chrome"
+headless = true
+# The browser the agent works in.
+cdp_endpoint = "http://127.0.0.1:9222"
+
+# Everything is denied unless a rule allows it. The id is in the address of the item in the web vault.
+[[allow]]
+item = "00000000-0000-4000-8000-000000000001"
+actions = ["web_login"]
+# Optional: keep only some of the addresses stored in the item.
+# origins = ["https://login.example.com"]
+# expires = "2027-06-30T00:00:00Z"
+# max_uses = 20    # per run of the server
