@@ -2,7 +2,8 @@
 //! included) until it is judged here. From the moment the first secret is written into a page, requests may only go to the
 //! origins of the item, and no address may contain a secret.
 //!
-//! WebSockets do not pass the gate; the private browser is started so that it cannot open any.
+//! WebSockets and WebRTC do not pass the gate. The private browser is started so that it cannot open WebSockets or send
+//! UDP. WebRTC over TCP stays open (docs/design.md, section 6).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

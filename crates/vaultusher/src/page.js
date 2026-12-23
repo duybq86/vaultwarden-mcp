@@ -47,28 +47,37 @@ function (op, rules, value) {
         r.origin === location.origin &&
         (r.kind === "origin" || (r.kind === "exact" ? location.href === r.url : location.href.startsWith(r.url))),
     );
-  // Where the browser itself would send the form, judged the way the browser does it: a relative address counts from the
-  // base address of the document, an empty one means the document, and a missing or unknown method means GET.
-  const unsafe = (e) => {
-    const form = e.form;
-    if (!form) return false;
+  // The attribute that counts: the button can override the form.
+  const from = (e, n, f) => {
     const b = buttonOf(e);
-    const from = (n, f) => (b && b.form === form && Element.prototype.hasAttribute.call(b, f) ? [b, f] : [form, n]);
+    return b && b.form === e.form && Element.prototype.hasAttribute.call(b, f) ? [b, f] : [e.form, n];
+  };
+  const methodOf = (e) => (attr(...from(e, "method", "formmethod")) || "").toLowerCase();
+  // Pages that send with a script often name no method. Should the script fail, the browser would put the password in
+  // the address; naming POST prevents that and changes nothing for the script.
+  const namePost = (e) => {
+    if (e.form && !["get", "dialog", "post"].includes(methodOf(e)))
+      Element.prototype.setAttribute.call(...from(e, "method", "formmethod"), "post");
+  };
+  // Where the browser itself would send the form, judged the way the browser does it: a relative address counts from the
+  // base address of the document, and an empty one means the document.
+  const unsafe = (e) => {
+    if (!e.form) return false;
     const base = Object.getOwnPropertyDescriptor(Node.prototype, "baseURI").get.call(document);
     let to;
     try {
-      to = new URL((attr(...from("action", "formaction")) || "").trim() || location.href, base);
+      to = new URL((attr(...from(e, "action", "formaction")) || "").trim() || location.href, base);
     } catch {
       return true;
     }
-    if (!rules.some((r) => r.origin === to.origin)) return true;
-    const [owner, name] = from("method", "formmethod");
-    const method = (attr(owner, name) || "").toLowerCase();
-    if (method === "get" || method === "dialog") return true;
-    // Pages that send with a script often name no method. Should the script fail, the browser would put the password in
-    // the address; naming POST prevents that and changes nothing for the script.
-    if (method !== "post") Element.prototype.setAttribute.call(owner, name, "post");
-    return false;
+    return methodOf(e) !== "post" || !rules.some((r) => r.origin === to.origin);
+  };
+  // The last word before a value is written or sent. It only reads, so no code of the page can run from here on. Focusing
+  // a field and setting an attribute do run such code (event handlers, custom elements): do that before.
+  const refusal = (e, secret) => {
+    if (!here()) return "origin";
+    if (!e.isConnected || e.ownerDocument !== document) return "gone";
+    return secret && unsafe(e) ? "unsafe" : undefined;
   };
 
   if (op === "probe") {
@@ -86,18 +95,19 @@ function (op, rules, value) {
   const e = pick[what];
   if (!e) return here() ? "gone" : "origin";
   if (op.startsWith("fill:")) {
-    // Focus first: it runs scripts of the page. From the checks to the write no other code runs.
     e.focus();
-    if (!here()) return "origin";
-    if (secret && unsafe(e)) return "unsafe";
+    if (secret) namePost(e);
+    const no = refusal(e, secret);
+    if (no) return no;
     e.value = value;
     e.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText" }));
     e.dispatchEvent(new Event("change", { bubbles: true }));
     return "ok";
   }
-  if (!here()) return "origin";
-  if (secret && unsafe(e)) return "unsafe";
   if (op.startsWith("submit:")) {
+    if (secret) namePost(e);
+    const no = refusal(e, secret);
+    if (no) return no;
     globalThis.vaultusherMark = (globalThis.vaultusherMark || 0) + 1;
     const b = buttonOf(e);
     if (b) b.click();

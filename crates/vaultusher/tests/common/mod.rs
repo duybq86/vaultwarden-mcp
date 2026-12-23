@@ -261,6 +261,17 @@ impl Server {
     }
 
     pub async fn start_with(v: &TestVault, endpoint: &str, rules: &str, master: &str) -> Self {
+        Self::start_program(v, endpoint, rules, master, &browser_program()).await
+    }
+
+    /// `program` is what it starts as the private browser.
+    pub async fn start_program(
+        v: &TestVault,
+        endpoint: &str,
+        rules: &str,
+        master: &str,
+        program: &std::path::Path,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("dir");
         let pw = dir.path().join("master");
         std::fs::write(&pw, format!("{master}\n")).unwrap();
@@ -268,10 +279,7 @@ impl Server {
         let cfg = format!(
             "[vault]\nurl = {:?}\nemail = {:?}\nmaster_password_file = {:?}\n\
              [browser]\ncdp_endpoint = {endpoint:?}\nexecutable = {:?}\nlogin_timeout_seconds = 40\n{rules}",
-            v.url,
-            v.email,
-            pw,
-            browser_program(),
+            v.url, v.email, pw, program,
         );
         let file = dir.path().join("config.toml");
         std::fs::write(&file, cfg).unwrap();
@@ -284,6 +292,7 @@ impl Server {
             .env("TMPDIR", dir.path())
             .env("http_proxy", proxy)
             .env("all_proxy", proxy)
+            .env("SSLKEYLOGFILE", dir.path().join("tls-keys"))
             .env("RUST_LOG", "trace")
             .env("RUST_BACKTRACE", "full")
             .stdin(Stdio::piped())
@@ -386,12 +395,13 @@ impl Server {
         self.child.wait().await.unwrap();
     }
 
-    /// Runs the program again in the same place, only to check its configuration.
-    pub async fn check_config(&self) {
+    /// Runs the program again in the same place, with nothing to do: `check` or `serve`.
+    pub async fn run_again(&self, command: &str) {
         let st = Command::new(env!("CARGO_BIN_EXE_vaultusher"))
-            .args(["check", "--config"])
+            .args([command, "--config"])
             .arg(self.dir.path().join("config.toml"))
             .env("TMPDIR", self.dir.path())
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .status()
             .await

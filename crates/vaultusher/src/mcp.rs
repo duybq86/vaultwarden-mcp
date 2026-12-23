@@ -17,7 +17,7 @@ const MAX_LINE: u64 = 1 << 20;
 
 const INSTRUCTIONS: &str = "Signs in to web sites with credentials from the user's vault. You never see a password or a \
 code and must not ask the user for one. Call find_items, then web_login with the id. After web_login, continue in the \
-browser at browser_endpoint, in the tab that web_login opened; other tabs do not share its session. When a call fails, report the error code to the user; do \
+browser at browser_endpoint, in the tab that web_login opened; other tabs do not share its session, and it closes when this server stops. When a call fails, report the error code to the user; do \
 not try to work around a refusal.";
 
 fn tools() -> Value {

@@ -31,10 +31,10 @@ transcript, MCP results, error texts or logs.
 |---|---|
 | The agent reads a value by accident (page snapshot, request list) | Yes |
 | A web page tells the agent to sign in somewhere else (prompt injection) | Yes, by page binding |
-| An injected agent uses its browser tools to steal the password | Yes |
+| An injected agent uses its browser tools to steal the password | Yes, if it has no shell of the same user (limit 1) |
 | A look-alike site | Yes |
 | The login form or a redirect of the real site sends the password to another host | Yes, by the network gate |
-| Third-party scripts on the login page copy the input to another host | Yes for the paths in section 6 |
+| Third-party scripts on the login page copy the input to another host | In part: web requests, WebSockets and UDP are blocked; name lookups and WebRTC over TCP are not (section 6) |
 | An injected agent misuses the signed-in session | **No** |
 | The real site is compromised, or puts the secret into its own pages or cookies | **No** |
 | A hostile process of the same operating system user | **No** |
@@ -60,8 +60,8 @@ transcript, MCP results, error texts or logs.
    while the vault is open.
 7. **Scrubbing is the second line.** Results are built from fixed texts and metadata. The scrubber catches mistakes in
    about 40 encodings plus any percent encoding; it cannot catch every change, and it ignores values under four bytes.
-8. **Kill -9.** The private browser ends when its pipes close. Its directory stays until the next start or sign-in removes
-   it. It holds no cookies or storage of the site, because the sign-in runs in an in-memory browser context.
+8. **Kill -9.** The private browser ends when its pipes close, and the agent's browser removes the handed-over sessions.
+   The directory of the private browser stays until the next `serve` or sign-in removes it. It holds no cookies or storage of the site, because the sign-in runs in an in-memory browser context.
 
 The most useful measure is outside this program: **a separate Vaultwarden account for agents** that sees only the items
 agents need, through an organization collection with read-only access.
@@ -122,8 +122,10 @@ Page binding (`origin.rs`):
 - If the site signs in on another host, add that host to the item as a URI.
 
 The rule is checked before opening the page, on every look at the page, and once more **inside the page, after the field got
-the focus and in the same script turn that writes the value**, so neither a navigation nor a script of the page can slip in
-between. The check runs in an isolated world, where page scripts cannot replace the built-ins it uses.
+the focus and in the same script turn that writes the value**. This last check only reads. Everything that can run code of the
+page comes before it: focusing the field (event handlers) and naming the method of the form (custom elements). So neither a
+navigation nor a script of the page can slip in between. The check runs in an isolated world, where page scripts cannot
+replace the built-ins it uses.
 
 Before a secret is written, the form is judged the way the browser would send it: relative addresses count from the
 document's base address, and the button can override the form. A form that points to a foreign origin or names `get` is
@@ -143,12 +145,20 @@ in the agent's browser after the hand-over. That is a heuristic; the agent shoul
 
 1. Vaultusher starts its own browser with an empty temporary profile, controlled through two pipes
    (`--remote-debugging-pipe`). There is no port that another program could connect to. The sign-in runs in an in-memory
-   browser context.
+   browser context. The browser gets a short list of environment variables and no others: `SSLKEYLOGFILE`, for one, would
+   make it write the TLS keys of the sign-in to a file.
 2. The sign-in happens there, behind the network gate.
 3. The session cookies are put into a **new browser context** of the agent's browser, like a private window, and a tab is
    opened on the root address of the site.
-4. If that tab still asks for a sign-in, the context is removed again and the call fails.
+4. If that tab still asks for a sign-in, the call fails.
 5. The private browser is killed and its directory removed.
+
+The context in step 3 is bound to the DevTools connection that made it (`disposeOnDetach`): the agent's browser removes it,
+with its cookies, when that connection ends. Vaultusher keeps the connection only after success. So a failed or cancelled call
+and a killed Vaultusher leave no session behind, without any clean-up code that would have to run.
+
+Directories of private browsers that were left behind are recognised by name, owner, mode 0700, a marked lock file nobody
+holds, and no foreign content. They are removed by `serve` and before a sign-in; `check` removes nothing.
 
 ### Network gate
 
@@ -161,8 +171,20 @@ browser and not on the tab). Before the first secret is written, everything pass
 
 We tested which requests pass through the gate in Chrome 159: redirects, frames, popups, beacons, images, dedicated, shared
 and service workers do. Enabled on the tab only, it missed popups and shared and service workers. WebSockets never pass
-through it, so the private browser cannot open any: a proxy setting sends them to a closed port. Not covered: DNS lookups
-and WebRTC, which a hostile script on the login page could use.
+through it, so the private browser cannot open any: a proxy setting sends them to a closed port.
+
+Ways to the network that are not requests, measured in the same Chrome with a local STUN and TURN listener and Chrome's own
+network log:
+
+| Way | State |
+|---|---|
+| WebRTC over UDP (STUN, peers) | Off, by `--webrtc-ip-handling-policy=disable_non_proxied_udp` |
+| `dns-prefetch`, `preconnect` | Off; Chrome ignores them in an in-memory context |
+| WebRTC to a TURN server over TCP, and the name lookup for it | **Open.** No flag or policy we found turns it off |
+
+A hostile script on the login page can use the open way to send out what is typed. Closing it needs a boundary outside the
+browser: a network namespace or a filtering proxy that lets only the item's hosts through. That is not part of phase 1. Until
+then, add rules only for sites whose login pages and their scripts you trust.
 
 Consequences: a site that signs in through another host needs that host as a URI in the item. Third-party scripts that load
 after the password was typed are missing, which can break some sites. HTTP proxies are not supported.
@@ -175,7 +197,8 @@ and the page itself. A session cookie can contain such a copy too; that risk rem
 
 The separate context means that sessions the agent's browser already has are not changed, and that a cookie for a parent
 domain does not reach other tabs. The price: tabs the agent opens itself do not share the session. It has to go on in the tab
-it was given. Playwright MCP 0.0.88 lists and drives such a tab.
+it was given. Playwright MCP 0.0.88 lists and drives such a tab. The session also ends when the MCP server stops, which for
+stdio means with the agent's own session; a later one signs in again.
 
 Known weak points: sites that keep the session in web storage only (reported as `session_not_transferred`), sites that tie a
 session to the device, and bot detection against headless browsers (`headless = false` can help). The private browser uses
@@ -201,7 +224,8 @@ fake page at the right address. The mode was removed.
 Start it with `--remote-debugging-port=9222 --user-data-dir=<separate directory>`; Chrome ignores the port for the default
 profile. On Linux without an unlocked desktop keyring, add `--password-store=basic`, or cookie access can hang. The endpoint
 comes from the configuration and never from the agent: a browser chosen by the caller would receive the session. The
-connection is not encrypted, so only a loopback address written as a number is accepted.
+connection is not encrypted, so only a loopback address written as a number is accepted. An endpoint with a user name, path or
+query is refused, since it could hold a credential and agents see the endpoint.
 
 ## 7. Ways to run, unlock, and where the key lives
 
@@ -290,13 +314,18 @@ The end-to-end tests check that:
 - 307 and 308 redirects, a redirect after the sign-in, and a script that puts the password into an address are stopped. The
   attacker's server records every request and receives none; the same for a page that copies its input through fetch,
   beacon, image, WebSocket and worker;
-- a page that changes its address when the field gets the focus gets nothing;
+- a page that changes its address when the field gets the focus, or changes address or form target from a custom element while
+  Vaultusher prepares the form, gets nothing;
+- the private browser gets no environment variable outside the list, sends no WebRTC packet over UDP and looks up no name for
+  STUN, `dns-prefetch` or `preconnect`;
 - a refused password is sent once, and uses are counted;
-- after a client hangs up, and after `kill -9`, no process of the private browser is left. Its directory is gone at once in
+- after a client hangs up, and after `kill -9`, also in the middle of the hand-over, no session is left in the agent's browser;
+- in the same cases no process of the private browser is left. Its directory is gone at once in
   the first case, and at the next start in the second.
 
 `tests/memory.rs` searches the memory of its own process for a secret after use. The gate, the check at the moment of filling
-in, the base address, the WebSocket block, the allocator and the killing of the browser were each removed once to see that a
+in, the order of the last check, the base address, the WebSocket block, the WebRTC flag, the bare environment, the binding of
+the session to the connection, the allocator and the killing of the browser were each removed once to see that a
 test fails.
 
 The leak check for MCP output uses the same encoder list as the scrubber, so an encoding unknown to both would be missed.

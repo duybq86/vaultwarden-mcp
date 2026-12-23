@@ -21,7 +21,7 @@ master_password_file = "/run/secrets/vaultusher-master"
 # Chrome or Chromium for the private browser the sign-in runs in.
 executable = "/usr/bin/google-chrome"
 headless = true
-# The browser the agent works in: a loopback address written as a number.
+# The browser the agent works in: http, a loopback address written as a number, a port, and nothing else.
 cdp_endpoint = "http://127.0.0.1:9222"
 
 # Everything is denied unless a rule allows it. The id is in the address of the item in the web vault.

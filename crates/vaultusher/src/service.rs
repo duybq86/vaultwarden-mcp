@@ -1,6 +1,7 @@
 //! What the tools do, independent of the transport.
 
 use std::collections::HashMap;
+use std::sync::PoisonError;
 
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -9,7 +10,7 @@ use url::Url;
 use vwclient::ItemType;
 
 use crate::browser;
-use crate::cdp::Page;
+use crate::cdp::{Cdp, Page};
 use crate::config::{Action, AllowRule, Config};
 use crate::error::{AgentError, Result};
 use crate::gate::Gate;
@@ -23,6 +24,10 @@ const MAX_FOUND: usize = 50;
 pub struct Service {
     cfg: Config,
     vault: Vault,
+    /// Address of the agent's browser as agents see it: scheme, host and port.
+    endpoint: String,
+    /// Connections that keep the sessions handed over so far alive. The browser removes the sessions when they end.
+    handed: std::sync::Mutex<Vec<Cdp>>,
     /// Uses per item in this run. Held during a sign-in: one at a time.
     uses: Mutex<HashMap<String, u32>>,
 }
@@ -33,17 +38,16 @@ impl Service {
     /// # Errors
     /// A text for the operator.
     pub fn new(cfg: Config) -> std::result::Result<Self, String> {
-        if browser::endpoint(&cfg.browser).is_none() {
-            return Err(
-                "browser.cdp_endpoint must be http:// and a loopback address, like http://127.0.0.1:9222"
-                    .into(),
-            );
-        }
+        let endpoint = browser::endpoint(&cfg.browser)
+            .ok_or("browser.cdp_endpoint must be http://, a loopback address and a port, and nothing else, like http://127.0.0.1:9222")?
+            .origin()
+            .ascii_serialization();
         let vault = Vault::new(cfg.vault.clone())?;
-        browser::sweep(&std::env::temp_dir());
         Ok(Service {
             cfg,
             vault,
+            endpoint,
+            handed: std::sync::Mutex::default(),
             uses: Mutex::default(),
         })
     }
@@ -58,7 +62,7 @@ impl Service {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "vault_unlocked": self.vault.is_unlocked(),
-            "browser_endpoint": self.cfg.browser.cdp_endpoint,
+            "browser_endpoint": self.endpoint,
             "allowed_items": self.cfg.allow.len(),
         })
     }
@@ -172,14 +176,17 @@ impl Service {
         // nobody can recognise.
         let at = start.join("/").map_err(|_| AgentError::BadArguments)?;
         let tab = browser::hand_over(&private, &agent, &at, &start, &binding, guard).await?;
-        tab.detach().await;
+        self.handed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(agent);
         Ok(json!({
             "status": "signed_in",
-            "target_id": tab.target,
+            "target_id": tab,
             "url": at.as_str(),
-            "browser_endpoint": self.cfg.browser.cdp_endpoint,
+            "browser_endpoint": self.endpoint,
             "next": "The signed-in tab is open in the browser at browser_endpoint, in a private window of its own. \
-                     Continue in that tab: tabs you open yourself do not share its session.",
+                     Continue in that tab: tabs you open yourself do not share its session. The tab closes when this MCP server stops.",
         }))
     }
 }

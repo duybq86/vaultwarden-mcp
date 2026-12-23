@@ -1,17 +1,17 @@
 # Vaultusher
 
-An MCP server, written in Rust, that lets AI agents use credentials stored in Vaultwarden without reading them.
+An MCP server, written in Rust, that lets AI agents sign in with credentials stored in Vaultwarden without putting them into the agent's context.
 
-> **Status: early development, not audited. Do not use it with real credentials yet.**
+> **Status: experimental, tested with made-up data only, no security audit. Do not use it with real credentials yet.**
 
 The agent asks to sign in to a vault item. Vaultusher checks that the page belongs to that item, fills in the credentials itself, and hands back a signed-in browser.
 
 ## What works
 
 - MCP server over stdio with three tools: `status`, `find_items`, `web_login`
-- Web sign-in with a password and one-time code, in a private browser the agent cannot reach; only the session cookies are then handed to the agent's browser, in a private window of their own
+- Web sign-in with a password and one-time code, in a separate browser that opens no port and is not offered to the agent; only session cookies are then handed to the agent's browser, in a private window that closes when Vaultusher stops
 - Everything is denied until you add a rule for an item
-- From the moment a secret is filled in, the private browser can only reach the addresses stored in the item
+- From the moment a secret is filled in, web requests of the separate browser go only to the origins stored in the item; this is not a full network sandbox (see Limits)
 
 Linux only so far. Tested with Vaultwarden 1.38.0 and Chrome 159.
 
@@ -32,7 +32,19 @@ Linux only so far. Tested with Vaultwarden 1.38.0 and Chrome 159.
 
 ## Limits
 
-Vaultusher aims to keep secrets out of an agent's context, transcripts and logs. It cannot protect them from a hostile process running as the same operating system user, and it does not limit what an agent does with a signed-in session. Use a separate vault account that sees only the items agents need. The full threat model is in [docs/design.md](docs/design.md).
+Vaultusher aims to keep secrets out of an agent's context, transcripts and logs. It lowers the risk; it is not a wall:
+
+- **Same user:** any process of the same operating system user can get at the secrets, and so can an agent with an unrestricted shell. For a real boundary, run Vaultusher as another user or on another machine than the agent. Phase 1 only offers stdio, so you have to arrange that yourself.
+- **The site:** the site and every script on its login page see the password. They can send it out in ways that are not web requests (name lookups, WebRTC over TCP), or put a changed copy of it into a cookie or a page the agent then sees.
+- **The session:** an agent can do everything the signed-in account can do.
+
+Before you use it:
+
+- Use a separate vault account that sees only the items agents need, and site accounts with few rights
+- Add rules only for sites whose login page you trust, scripts included
+- Give the agent a browser with its own profile, not your daily one: other programs on the machine can connect to its port and take the sessions
+
+The full threat model is in [docs/design.md](docs/design.md).
 
 ## Tests
 
