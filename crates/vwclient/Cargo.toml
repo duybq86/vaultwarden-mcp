@@ -1,0 +1,55 @@
+# Changed for Vaultusher in 2026 (see NOTICE): description, author entry.
+[package]
+name = "vwclient"
+description = "Vaultwarden/Bitwarden protocol client (from vaultwarden-mcp-broker, modified)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors = ["Ivan Volynkin"]
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Live test against a real Vaultwarden (tests/live.rs): the master password is typed by a human.
+live = []
+# Test kit (client-side account crypto, an in-process fake Vaultwarden) for tests of other crates.
+testkit = ["getrandom/sys_rng", "dep:tokio-rustls", "tokio/net", "tokio/io-util", "tokio/rt-multi-thread"]
+
+[[test]]
+name = "live"
+required-features = ["live"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[dependencies]
+zeroize = { version = "1", features = ["serde"] }
+subtle = "2"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+bytes = "1"
+getrandom = "0.4"
+aes = "0.9"
+cbc = { version = "0.2", features = ["zeroize"] }
+hmac = { version = "0.13", features = ["zeroize"] }
+sha1 = { version = "0.11", features = ["zeroize"] }
+sha2 = { version = "0.11", features = ["zeroize"] }
+pbkdf2 = "0.13"
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+hkdf = "0.13"
+rsa = { version = "0.10", features = ["sha1"] }
+tokio = { version = "1", features = ["sync", "time", "rt"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
+tokio-rustls = { version = "0.26", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+rpassword = "7"
+rcgen = "0.14"
+rustls = "0.23"
+tokio-rustls = "0.26"

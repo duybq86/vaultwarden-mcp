@@ -1,0 +1,28 @@
+Vaultusher
+Copyright (c) 2026 duybq86
+
+This product includes software from vaultwarden-mcp-broker
+(https://github.com/jonasasx/vaultwarden-mcp-broker, commit 2b5e285c8ce1db0698e542d981fee25e41bbdb35),
+Copyright (c) 2026 Ivan Volynkin, licensed under MIT OR Apache-2.0. The upstream license texts are kept in both
+directories. Every changed file says so at its top.
+
+crates/vwclient, from the upstream crate of the same name:
+
+- Cargo.toml: description, author entry, dependencies
+- src/client.rs: default device name
+- src/http.rs: user agent; proxies are never used
+- src/lib.rs: exports of the new types
+- src/session.rs, src/vault.rs: URI match rules and stored passkeys
+- src/testkit.rs: URI match rules and passkeys in test items; the query of a request
+- src/totp.rs: one lint setting
+- src/tests/bench.rs, src/tests/flow.rs: new fields
+- src/tests/crypto.rs, src/tests/vectors.rs: vectors that upstream had taken from the Bitwarden SDK are replaced by
+  vectors made for this project
+- tests/live.rs: device name
+- all other files are unchanged
+
+crates/scrub, from the upstream crate `engine`:
+
+- src/scrub.rs: one unused method removed
+- src/encode.rs: unchanged
+- Cargo.toml, src/lib.rs: new

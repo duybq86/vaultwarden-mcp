@@ -1,0 +1,16 @@
+[package]
+name = "scrub"
+description = "Removes secret values and their common encodings from text (from vaultwarden-mcp-broker)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+aho-corasick = "1"
+sha2 = "0.11"
+zeroize = "1"
