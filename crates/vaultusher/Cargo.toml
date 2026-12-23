@@ -26,8 +26,9 @@ toml = "0.9"
 url = "2"
 vwclient = { path = "../vwclient" }
 zeroize = "1"
+zeroizing-alloc = "0.1"
 
-[target.'cfg(unix)'.dependencies]
+
 command-fds = { version = "0.3", features = ["tokio"] }
 rustix = { version = "1", features = ["fs", "pipe", "process"] }
 

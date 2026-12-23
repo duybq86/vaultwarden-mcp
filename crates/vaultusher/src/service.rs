@@ -1,21 +1,21 @@
 //! What the tools do, independent of the transport.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use url::Url;
-use vwclient::{ItemRef, ItemType};
+use vwclient::ItemType;
 
 use crate::browser;
-use crate::cdp::{Cdp, Page};
-use crate::config::{Action, AllowRule, BrowserMode, Config};
+use crate::cdp::Page;
+use crate::config::{Action, AllowRule, Config};
 use crate::error::{AgentError, Result};
+use crate::gate::Gate;
 use crate::guard::Guard;
 use crate::login::Login;
-use crate::origin::{Binding, origin_of};
+use crate::origin::Binding;
 use crate::vault::Vault;
 
 const MAX_FOUND: usize = 50;
@@ -23,17 +23,8 @@ const MAX_FOUND: usize = 50;
 pub struct Service {
     cfg: Config,
     vault: Vault,
-    guard: Arc<Guard>,
     /// Uses per item in this run. Held during a sign-in: one at a time.
     uses: Mutex<HashMap<String, u32>>,
-}
-
-/// The address without query and fragment, which may carry tokens.
-fn short(u: &Url) -> String {
-    let mut u = u.clone();
-    u.set_query(None);
-    u.set_fragment(None);
-    u.into()
 }
 
 impl Service {
@@ -41,30 +32,20 @@ impl Service {
     ///
     /// # Errors
     /// A text for the operator.
-    pub fn new(cfg: Config, guard: Arc<Guard>) -> std::result::Result<Self, String> {
+    pub fn new(cfg: Config) -> std::result::Result<Self, String> {
         if browser::endpoint(&cfg.browser).is_none() {
             return Err(
-                "browser.cdp_endpoint must be http:// on loopback (or set allow_remote_cdp)".into(),
+                "browser.cdp_endpoint must be http:// and a loopback address, like http://127.0.0.1:9222"
+                    .into(),
             );
         }
-        if cfg.browser.mode == BrowserMode::Isolated && cfg.browser.executable.is_none() {
-            return Err("browser.mode = \"isolated\" needs browser.executable".into());
-        }
-        if cfg.browser.mode == BrowserMode::Isolated && !cfg!(unix) {
-            return Err("browser.mode = \"isolated\" is not available on this system yet".into());
-        }
-        let vault = Vault::new(cfg.vault.clone(), Arc::clone(&guard))?;
+        let vault = Vault::new(cfg.vault.clone())?;
+        browser::sweep(&std::env::temp_dir());
         Ok(Service {
             cfg,
             vault,
-            guard,
             uses: Mutex::default(),
         })
-    }
-
-    #[must_use]
-    pub fn guard(&self) -> &Guard {
-        &self.guard
     }
 
     pub fn lock(&self) {
@@ -77,17 +58,13 @@ impl Service {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "vault_unlocked": self.vault.is_unlocked(),
-            "browser_mode": match self.cfg.browser.mode {
-                BrowserMode::Isolated => "isolated",
-                BrowserMode::Shared => "shared",
-            },
             "browser_endpoint": self.cfg.browser.cdp_endpoint,
             "allowed_items": self.cfg.allow.len(),
         })
     }
 
     fn binding(rule: &AllowRule, uris: &[vwclient::ItemUri]) -> Binding {
-        Binding::new(uris, &rule.origins, rule.allow_http)
+        Binding::new(uris, &rule.origins)
     }
 
     /// Metadata of the items that have a rule. Items without one are not mentioned, not even their number.
@@ -97,7 +74,11 @@ impl Service {
     pub async fn find_items(&self, query: &str) -> Result<Value> {
         let q = query.trim().to_lowercase();
         let mut found = Vec::new();
-        for i in self.vault.items().await? {
+        if self.cfg.allow.is_empty() {
+            return Ok(json!({"items": [], "more": false})); // no reason to open the vault
+        }
+        let ids = self.cfg.allow.iter().map(|r| r.item.as_str());
+        for i in self.vault.items(ids).await? {
             let Some(rule) = self.cfg.rule(&i.id) else {
                 continue;
             };
@@ -127,17 +108,22 @@ impl Service {
     /// # Errors
     /// See [`AgentError`].
     pub async fn web_login(&self, id: &str, url: Option<&str>) -> Result<Value> {
-        let r = self.try_login(id, url).await;
+        // Lives as long as this call, and the secrets in it too.
+        let guard = Guard::new();
+        let r = self
+            .try_login(id, url, &guard)
+            .await
+            .map(|v| guard.clean(v));
         // Only an id that is in the configuration is logged: anything else is text chosen by the caller.
         let known = self.cfg.rule(id).map(|r| r.item.as_str());
-        self.guard.log(
+        guard.log(
             "web_login",
             json!({"item": known, "result": r.as_ref().map_or_else(|e| e.code(), |_| "signed_in")}),
         );
         r
     }
 
-    async fn try_login(&self, id: &str, url: Option<&str>) -> Result<Value> {
+    async fn try_login(&self, id: &str, url: Option<&str>, guard: &Guard) -> Result<Value> {
         let rule = self.cfg.rule(id).ok_or(AgentError::NotAllowed)?;
         if !rule.actions.contains(&Action::WebLogin) {
             return Err(AgentError::NotAllowed);
@@ -164,89 +150,36 @@ impl Service {
         }
         *used += 1;
         let agent = browser::agent_browser(&self.cfg.browser).await?;
-        match self.cfg.browser.mode {
-            BrowserMode::Shared => self.shared(&agent, &item, &binding, &start).await,
-            BrowserMode::Isolated => self.isolated(&agent, &item, &binding, &start).await,
-        }
-    }
-
-    async fn drive(
-        &self,
-        page: &Page<'_>,
-        item: &ItemRef,
-        binding: &Binding,
-        start: &Url,
-    ) -> Result<Url> {
-        let login = Login {
-            page,
-            vault: &self.vault,
-            item,
-            binding,
-        };
-        let r = tokio::time::timeout(self.cfg.browser.timeout(), login.run(start))
-            .await
-            .unwrap_or(Err(AgentError::Timeout));
-        login.clear().await;
-        r
-    }
-
-    async fn shared(
-        &self,
-        agent: &Cdp,
-        item: &ItemRef,
-        binding: &Binding,
-        start: &Url,
-    ) -> Result<Value> {
-        let page = Page::open(agent).await?;
-        match self.drive(&page, item, binding, start).await {
-            Ok(url) => {
-                page.detach().await;
-                Ok(self.done(&page, &url, "shared"))
-            }
-            Err(e) => {
-                page.close().await;
-                Err(e)
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    async fn isolated(
-        &self,
-        agent: &Cdp,
-        item: &ItemRef,
-        binding: &Binding,
-        start: &Url,
-    ) -> Result<Value> {
-        let ua = browser::user_agent(agent).await;
+        let ua = browser::user_agent(&agent).await;
         let private = browser::Private::launch(&self.cfg.browser, &ua).await?;
-        let from = Page::open(&private.cdp).await?;
-        let url = self.drive(&from, item, binding, start).await?;
-        // The address may carry a one-time token that the page already used, or a leaked value.
-        let at = if self.guard.leaks(url.as_str()) || origin_of(&url).is_none() {
-            start.clone()
-        } else {
-            url
+        Gate::install(&private.cdp).await?;
+        let gate = Gate::new(&binding, guard);
+        let page = Page::open(&private.cdp, Some(&private.context)).await?;
+        let login = Login {
+            page: &page,
+            vault: &self.vault,
+            item: &item,
+            binding: &binding,
+            guard,
+            gate: &gate,
         };
-        let page =
-            browser::hand_over(&private.cdp, &from, agent, &at, binding, &self.guard).await?;
-        page.detach().await;
-        Ok(self.done(&page, &at, "isolated"))
-    }
-
-    #[cfg(not(unix))]
-    async fn isolated(&self, _: &Cdp, _: &ItemRef, _: &Binding, _: &Url) -> Result<Value> {
-        Err(AgentError::BrowserUnavailable)
-    }
-
-    fn done(&self, page: &Page<'_>, url: &Url, mode: &str) -> Value {
-        json!({
+        tokio::select! {
+            r = tokio::time::timeout(self.cfg.browser.timeout(), login.run(&start)) =>
+                r.unwrap_or(Err(AgentError::Timeout))?,
+            () = gate.run(&private.cdp) => return Err(AgentError::BrowserUnavailable),
+        }
+        // Not the address the site ended on: it was made after the site knew the secret, and may carry it in a form
+        // nobody can recognise.
+        let at = start.join("/").map_err(|_| AgentError::BadArguments)?;
+        let tab = browser::hand_over(&private, &agent, &at, &start, &binding, guard).await?;
+        tab.detach().await;
+        Ok(json!({
             "status": "signed_in",
-            "target_id": page.target,
-            "url": short(url),
+            "target_id": tab.target,
+            "url": at.as_str(),
             "browser_endpoint": self.cfg.browser.cdp_endpoint,
-            "mode": mode,
-            "next": "The signed-in tab is open in the browser at browser_endpoint. Continue there.",
-        })
+            "next": "The signed-in tab is open in the browser at browser_endpoint, in a private window of its own. \
+                     Continue in that tab: tabs you open yourself do not share its session.",
+        }))
     }
 }

@@ -153,7 +153,7 @@ async fn attempt(
     assert!(!format!("{keys:?}").contains(&B64.encode(pkcs8.as_bytes())));
 
     let browser = AgentBrowser::start().await;
-    let page = Page::open(&browser.cdp).await.unwrap();
+    let page = Page::open(&browser.cdp, None).await.unwrap();
     page.navigate(&url).await.unwrap();
     page.call("WebAuthn.enable", json!({})).await.unwrap();
     let a = page

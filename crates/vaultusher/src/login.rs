@@ -10,6 +10,8 @@ use vwclient::ItemRef;
 
 use crate::cdp::Page;
 use crate::error::{AgentError, Result};
+use crate::gate::Gate;
+use crate::guard::Guard;
 use crate::origin::Binding;
 use crate::vault::Vault;
 
@@ -37,6 +39,55 @@ pub(crate) struct Login<'a> {
     pub vault: &'a Vault,
     pub item: &'a ItemRef,
     pub binding: &'a Binding,
+    pub guard: &'a Guard,
+    pub gate: &'a Gate<'a>,
+}
+
+async fn look(page: &Page<'_>, binding: &Binding) -> Result<Seen> {
+    let v = page
+        .run(PAGE_JS, &[json!("probe"), binding.for_page(), Value::Null])
+        .await?;
+    Ok(Seen {
+        url: v["href"].as_str().and_then(|h| Url::parse(h).ok()),
+        ready: v["ready"] == json!(true),
+        user: v["user"] == json!(true),
+        passwords: v["passwords"].as_u64().unwrap_or(0),
+        otps: v["otps"].as_u64().unwrap_or(0),
+        marked: v["marked"].as_u64().unwrap_or(0) > 0,
+    })
+}
+
+/// Watches a page of the agent's browser, without touching it, until it either asks for a sign-in, has left the item's
+/// origins, or stayed free of a login form for a moment.
+pub(crate) async fn still_signed_out(
+    page: &Page<'_>,
+    binding: &Binding,
+    start: &Url,
+) -> Result<bool> {
+    let begin = Instant::now();
+    let mut calm: Option<Instant> = None;
+    while begin.elapsed() < LOOK {
+        sleep(POLL).await;
+        let s = match look(page, binding).await {
+            Ok(s) => s,
+            Err(AgentError::BrowserCommand) => {
+                calm = None;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(url) = s.url.filter(|u| s.ready && u.as_str() != "about:blank") else {
+            calm = None;
+            continue;
+        };
+        if s.passwords > 0 || s.otps > 0 || !binding.at_home(&url) || (s.user && url == *start) {
+            return Ok(true);
+        }
+        if calm.get_or_insert_with(Instant::now).elapsed() >= CALM {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Waits when the current code is about to expire. Periods other than 30 s are multiples of it in practice.
@@ -53,20 +104,14 @@ async fn code_margin() {
 impl Login<'_> {
     async fn js(&self, op: &str, value: Value) -> Result<Value> {
         self.page
-            .run(PAGE_JS, &[json!(op), json!(self.binding.origins()), value])
+            .run(PAGE_JS, &[json!(op), self.binding.for_page(), value])
             .await
     }
 
-    async fn look(&self) -> Result<Seen> {
-        let v = self.js("probe", Value::Null).await?;
-        Ok(Seen {
-            url: v["href"].as_str().and_then(|h| Url::parse(h).ok()),
-            ready: v["ready"] == json!(true),
-            user: v["user"] == json!(true),
-            passwords: v["passwords"].as_u64().unwrap_or(0),
-            otps: v["otps"].as_u64().unwrap_or(0),
-            marked: v["marked"].as_u64().unwrap_or(0) > 0,
-        })
+    /// Decrypts a secret for the page. From here on the browser may talk to the item's origins only.
+    fn secret(&self, field: &str) -> Result<vwclient::Secret> {
+        self.gate.arm();
+        self.vault.secret(self.item, field, self.guard)
     }
 
     fn verdict(v: &Value) -> Result<()> {
@@ -107,13 +152,8 @@ impl Login<'_> {
         Ok(())
     }
 
-    /// Empties the fields this code filled in. Best effort.
-    pub(crate) async fn clear(&self) {
-        let _ = self.js("clear", Value::Null).await;
-    }
-
-    /// Signs in and returns the address of the page after it.
-    pub(crate) async fn run(&self, start: &Url) -> Result<Url> {
+    /// Signs in and returns when the page after it shows no login form any more.
+    pub(crate) async fn run(&self, start: &Url) -> Result<()> {
         if !self.binding.allows(start) {
             return Err(AgentError::OriginMismatch);
         }
@@ -123,7 +163,10 @@ impl Login<'_> {
         let mut calm: Option<(Url, Instant)> = None;
         loop {
             sleep(POLL).await;
-            let s = match self.look().await {
+            if self.gate.tripped() {
+                return Err(AgentError::RequestBlocked);
+            }
+            let s = match look(self.page, self.binding).await {
                 Ok(s) => s,
                 Err(AgentError::BrowserCommand) => continue, // between two documents
                 Err(e) => return Err(e),
@@ -137,8 +180,11 @@ impl Login<'_> {
                 continue;
             }
             let here = self.binding.allows(&url);
-            if !here && !sent_pass {
-                // Nothing was filled in yet, or only the user name: this is not a page of the item.
+            let sent = sent_pass || sent_otp;
+            let form = s.passwords > 0 || s.otps > 0;
+            // Before anything secret was sent every page must match the rules of the item. Afterwards the site may show
+            // another page of its own, but one that asks for something must match again.
+            if !here && (!sent || !self.binding.at_home(&url) || (form && !s.marked)) {
                 return Err(AgentError::OriginMismatch);
             }
             if here && s.otps > 0 && s.passwords == 0 && !sent_otp {
@@ -146,7 +192,7 @@ impl Login<'_> {
                     return Err(AgentError::AmbiguousForm); // one box per digit is not supported yet
                 }
                 code_margin().await;
-                let code = self.vault.secret(self.item, "totp")?;
+                let code = self.secret("totp")?;
                 self.fill("otp", &code).await?;
                 self.submit("otp").await?;
                 sent_otp = true;
@@ -158,7 +204,7 @@ impl Login<'_> {
                 if s.passwords > 1 {
                     return Err(AgentError::AmbiguousForm);
                 }
-                let password = self.vault.secret(self.item, "password")?;
+                let password = self.secret("password")?;
                 if s.user && !sent_user {
                     self.fill("username", &self.vault.username(self.item)?)
                         .await?;
@@ -166,7 +212,7 @@ impl Login<'_> {
                 self.fill("password", &password).await?;
                 if s.otps == 1 {
                     code_margin().await;
-                    let code = self.vault.secret(self.item, "totp")?;
+                    let code = self.secret("totp")?;
                     self.fill("otp", &code).await?;
                     sent_otp = true;
                 }
@@ -184,7 +230,7 @@ impl Login<'_> {
                 since = Instant::now();
                 continue;
             }
-            if here && (s.passwords > 0 || s.otps > 0) {
+            if form {
                 // A form we already answered. A new document with it is a refusal; the same one gets time to react.
                 if !s.marked || waited > REACT {
                     return Err(if s.passwords > 0 {
@@ -196,11 +242,11 @@ impl Login<'_> {
                 calm = None;
                 continue;
             }
-            if sent_pass || sent_otp {
+            if sent {
                 match &calm {
                     Some((u, t)) if *u == url => {
                         if t.elapsed() >= CALM {
-                            return Ok(url);
+                            return Ok(());
                         }
                     }
                     _ => calm = Some((url, Instant::now())),

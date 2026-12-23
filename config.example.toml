@@ -1,4 +1,4 @@
-# Vaultusher configuration. Read once at start. It holds no secrets.
+# Vaultusher configuration. Read once at start. It holds no secrets. Only you may be able to change it: chmod 600.
 
 [vault]
 url = "https://vault.example.com"
@@ -18,12 +18,10 @@ master_password_file = "/run/secrets/vaultusher-master"
 # ca_file = "/etc/ssl/private-ca.pem"
 
 [browser]
-# "isolated": sign in inside a private browser, then hand the session over. "shared": sign in inside the agent's
-# browser, where the agent can read the password.
-mode = "isolated"
+# Chrome or Chromium for the private browser the sign-in runs in.
 executable = "/usr/bin/google-chrome"
 headless = true
-# The browser the agent works in.
+# The browser the agent works in: a loopback address written as a number.
 cdp_endpoint = "http://127.0.0.1:9222"
 
 # Everything is denied unless a rule allows it. The id is in the address of the item in the web vault.

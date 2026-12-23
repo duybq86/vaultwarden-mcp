@@ -3,9 +3,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use vaultusher::config::Config;
-use vaultusher::guard::{Guard, harden_process, quiet_panics};
+use vaultusher::guard::{harden_process, quiet_panics};
 use vaultusher::mcp;
 use vaultusher::service::Service;
+
+/// Overwrites every buffer when it is freed: the copies that JSON, TLS and pipes make of a secret end there.
+#[global_allocator]
+static ALLOCATOR: zeroizing_alloc::ZeroAlloc<std::alloc::System> =
+    zeroizing_alloc::ZeroAlloc(std::alloc::System);
 
 const USAGE: &str =
     "usage: vaultusher serve --config <file>    MCP server on standard input and output
@@ -29,7 +34,7 @@ fn main() -> ExitCode {
     };
     let made = Config::load(&path)
         .map_err(|e| e.to_string())
-        .and_then(|c| Service::new(c, Arc::new(Guard::new())));
+        .and_then(Service::new);
     let service = match made {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -58,16 +63,13 @@ fn main() -> ExitCode {
 }
 
 async fn stop_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut t) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = t.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-            return;
+    use tokio::signal::unix::{SignalKind, signal};
+    if let Ok(mut t) = signal(SignalKind::terminate()) {
+        tokio::select! {
+            _ = t.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
         }
+    } else {
+        let _ = tokio::signal::ctrl_c().await;
     }
-    let _ = tokio::signal::ctrl_c().await;
 }

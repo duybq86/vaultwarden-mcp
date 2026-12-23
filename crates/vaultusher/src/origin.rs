@@ -1,5 +1,5 @@
 //! Which pages an item may be used on. Stricter than Bitwarden clients: a URI allows its own origin (scheme, host and
-//! port), never the whole base domain. Rules that cannot be checked safely (regular expressions) allow nothing.
+//! port), never the whole base domain; plain http is for loopback only. Rules that cannot be checked safely (regular expressions) allow nothing.
 
 use url::{Host, Url};
 use vwclient::{ItemUri, UriMatch};
@@ -70,7 +70,7 @@ fn parse_uri(raw: &str) -> Option<Url> {
 impl Binding {
     /// Builds the binding from the URIs of the item. `narrow` keeps only the listed origins when it is not empty.
     #[must_use]
-    pub fn new(uris: &[ItemUri], narrow: &[String], allow_http: bool) -> Self {
+    pub fn new(uris: &[ItemUri], narrow: &[String]) -> Self {
         let narrow: Vec<String> = narrow.iter().filter_map(|o| parse_origin(o)).collect();
         let rules = uris
             .iter()
@@ -83,7 +83,7 @@ impl Binding {
                 };
                 let url = parse_uri(&u.uri)?;
                 let origin = origin_of(&url)?;
-                if url.scheme() == "http" && !allow_http && !is_loopback(&url) {
+                if url.scheme() == "http" && !is_loopback(&url) {
                     return None;
                 }
                 if !narrow.is_empty() && !narrow.contains(&origin) {
@@ -114,6 +114,31 @@ impl Binding {
                     Kind::Exact => page == &r.url,
                 }
         })
+    }
+
+    /// Whether the page is on one of the origins, whatever its path. Enough to wait on, never enough to fill in.
+    #[must_use]
+    pub fn at_home(&self, page: &Url) -> bool {
+        origin_of(page).is_some_and(|o| self.origins().contains(&o))
+    }
+
+    /// The rules for the script that checks them again inside the page.
+    #[must_use]
+    pub fn for_page(&self) -> serde_json::Value {
+        self.0
+            .iter()
+            .filter_map(|r| {
+                Some(serde_json::json!({
+                    "origin": origin_of(&r.url)?,
+                    "url": r.url.as_str(),
+                    "kind": match r.kind {
+                        Kind::Origin => "origin",
+                        Kind::Prefix => "prefix",
+                        Kind::Exact => "exact",
+                    },
+                }))
+            })
+            .collect()
     }
 
     /// The distinct origins.
@@ -160,7 +185,7 @@ mod tests {
         }
     }
     fn bind(u: &str, m: UriMatch) -> Binding {
-        Binding::new(&[uri(u, m)], &[], false)
+        Binding::new(&[uri(u, m)], &[])
     }
     fn ok(b: &Binding, p: &str) -> bool {
         b.allows(&Url::parse(p).unwrap())
@@ -209,7 +234,6 @@ mod tests {
     fn http_only_on_loopback() {
         assert!(bind("http://a.test", UriMatch::Default).is_empty());
         assert!(!bind("http://127.0.0.1:81", UriMatch::Default).is_empty());
-        assert!(!Binding::new(&[uri("http://a.test", UriMatch::Default)], &[], true).is_empty());
         assert_eq!(
             bind("a.test", UriMatch::Default).origins(),
             ["https://a.test"]
@@ -224,11 +248,7 @@ mod tests {
             uri("https://a.test", UriMatch::Default),
             uri("https://b.test", UriMatch::Default),
         ];
-        let b = Binding::new(
-            &uris,
-            &["https://b.test".into(), "https://c.test".into()],
-            false,
-        );
+        let b = Binding::new(&uris, &["https://b.test".into(), "https://c.test".into()]);
         assert_eq!(b.origins(), ["https://b.test"]);
     }
 

@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): URI match rules and passkeys in test items.
+// Changed for Vaultusher in 2026 (see NOTICE): URI match rules and passkeys in test items; the query of a request.
 
 //! Test kit: client-side crypto for building accounts and items (what a Bitwarden client does when it registers
 //! and saves items), a small in-process fake of the server endpoints the client uses, and helpers to drive a
@@ -235,6 +235,8 @@ impl Item {
 pub struct Req {
     pub method: String,
     pub path: String,
+    /// what follows the question mark
+    pub query: String,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
 }
@@ -448,10 +450,12 @@ async fn read_req<S: tokio::io::AsyncRead + Unpin>(sock: &mut S) -> Option<Req> 
         }
         body.extend_from_slice(&tmp[..n]);
     }
-    let path = target.split('?').next().unwrap_or("").to_owned();
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let (path, query) = (path.to_owned(), query.to_owned());
     Some(Req {
         method,
         path,
+        query,
         headers,
         body,
     })

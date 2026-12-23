@@ -21,9 +21,17 @@ pub enum AgentError {
     #[error("the page is not at an address of this item; nothing was filled in")]
     OriginMismatch,
     #[error(
-        "the login form sends its data somewhere else, or puts it in the address; the secret was not filled in"
+        "the login form would send its data somewhere else or put it in the address; the secret was not filled in"
     )]
     UnsafeForm,
+    #[error(
+        "the page tried to leave the addresses of the item during the sign-in, or to put a secret into an address; that request was stopped"
+    )]
+    RequestBlocked,
+    #[error(
+        "the site accepted the sign-in, but the session did not work in the agent's browser; nothing was left there"
+    )]
+    SessionNotTransferred,
     #[error("no login form was found on the page")]
     NoLoginForm,
     #[error("the page shows more than one password field; nothing was filled in")]
@@ -64,6 +72,8 @@ impl AgentError {
             Self::NoUsableUri => "no_usable_uri",
             Self::OriginMismatch => "origin_mismatch",
             Self::UnsafeForm => "unsafe_form",
+            Self::RequestBlocked => "request_blocked",
+            Self::SessionNotTransferred => "session_not_transferred",
             Self::NoLoginForm => "no_login_form",
             Self::AmbiguousForm => "ambiguous_form",
             Self::MissingField => "missing_field",

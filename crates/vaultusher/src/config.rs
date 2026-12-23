@@ -15,7 +15,6 @@ use zeroize::Zeroizing;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub vault: VaultConfig,
-    #[serde(default)]
     pub browser: BrowserConfig,
     /// Items an agent may use. Empty: everything is denied.
     #[serde(default)]
@@ -39,44 +38,29 @@ pub struct VaultConfig {
     pub ca_file: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BrowserMode {
-    /// Sign in inside a private browser the agent cannot reach, then hand over the session.
-    #[default]
-    Isolated,
-    /// Sign in inside the agent's own browser. The agent can read the password there.
-    Shared,
-}
-
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 pub struct BrowserConfig {
-    pub mode: BrowserMode,
-    /// DevTools endpoint of the browser the agent works in.
+    /// DevTools endpoint of the browser the agent works in: `http://` and a loopback address with a port.
+    #[serde(default = "default_endpoint")]
     pub cdp_endpoint: String,
-    /// Accept an endpoint that is not on loopback.
-    pub allow_remote_cdp: bool,
-    /// Program for the private browser.
-    pub executable: Option<PathBuf>,
+    /// Program for the private browser: Chrome or Chromium.
+    pub executable: PathBuf,
+    /// Whether the private browser runs without a window.
+    #[serde(default = "yes")]
     pub headless: bool,
-    /// Extra command line switches of the private browser.
-    pub extra_args: Vec<String>,
+    #[serde(default = "default_timeout")]
     pub login_timeout_seconds: u64,
 }
 
-impl Default for BrowserConfig {
-    fn default() -> Self {
-        BrowserConfig {
-            mode: BrowserMode::default(),
-            cdp_endpoint: "http://127.0.0.1:9222".into(),
-            allow_remote_cdp: false,
-            executable: None,
-            headless: true,
-            extra_args: Vec::new(),
-            login_timeout_seconds: 60,
-        }
-    }
+fn default_endpoint() -> String {
+    "http://127.0.0.1:9222".into()
+}
+fn yes() -> bool {
+    true
+}
+fn default_timeout() -> u64 {
+    60
 }
 
 impl BrowserConfig {
@@ -102,9 +86,6 @@ pub struct AllowRule {
     /// Narrows the addresses of the item to these origins. It can never add one.
     #[serde(default)]
     pub origins: Vec<String>,
-    /// Accept plain http on hosts other than loopback.
-    #[serde(default)]
-    pub allow_http: bool,
     /// RFC 3339 instant after which the rule is void.
     pub expires: Option<String>,
     /// Uses per run of the server.
@@ -121,8 +102,10 @@ fn default_uses() -> u32 {
 pub enum ConfigError {
     #[error("cannot read {0}")]
     Read(PathBuf),
-    #[error("{0} can be changed by every user of this machine")]
-    Writable(PathBuf),
+    #[error(
+        "{0} must be a regular file of this user or root that no one else can change (chmod go-w)"
+    )]
+    Unsafe(PathBuf),
     /// Position only: the text of a TOML error quotes the line, and an operator may have put a secret there.
     #[error("the configuration is not valid TOML or has an unknown or wrong field near line {0}")]
     Parse(usize),
@@ -136,16 +119,12 @@ impl Config {
     /// # Errors
     /// See [`ConfigError`].
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|_| ConfigError::Read(path.into()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let m = std::fs::metadata(path).map_err(|_| ConfigError::Read(path.into()))?;
-            if m.permissions().mode() & 0o002 != 0 {
-                return Err(ConfigError::Writable(path.into()));
-            }
-        }
-        Self::parse(&text)
+        let raw = read_checked(path, 0o022).map_err(|e| match e {
+            Refused::Missing => ConfigError::Read(path.into()),
+            Refused::Unsafe => ConfigError::Unsafe(path.into()),
+        })?;
+        let text = std::str::from_utf8(&raw).map_err(|_| ConfigError::Read(path.into()))?;
+        Self::parse(text)
     }
 
     /// Parses and checks the text of a configuration.
@@ -221,19 +200,52 @@ impl AllowRule {
     }
 }
 
+/// Why a file was not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    Missing,
+    Unsafe,
+}
+
+const MAX_FILE: u64 = 1 << 20;
+
+/// Opens a file once, checks that open file, and reads it. Checking the path and opening it later would let someone put
+/// another file there in between. The file must be a regular file of this user or root, without any of the permission
+/// bits in `forbidden`. Symbolic links are followed (Kubernetes mounts secrets that way); the owner check covers the target.
+///
+/// # Errors
+/// [`Refused`].
+pub fn read_checked(path: &Path, forbidden: u32) -> Result<Zeroizing<Vec<u8>>, Refused> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        // do not wait for the writer of a named pipe
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)
+        .map_err(|_| Refused::Missing)?;
+    let m = f.metadata().map_err(|_| Refused::Missing)?;
+    let me = rustix::process::geteuid().as_raw();
+    if !m.is_file()
+        || (m.uid() != me && m.uid() != 0)
+        || m.mode() & forbidden != 0
+        || m.len() > MAX_FILE
+    {
+        return Err(Refused::Unsafe);
+    }
+    let mut out = Zeroizing::new(Vec::new());
+    f.take(MAX_FILE)
+        .read_to_end(&mut out)
+        .map_err(|_| Refused::Missing)?;
+    Ok(out)
+}
+
 /// Reads a secret from a file, or from the standard output of a command. `None` when that fails; the cause is not
 /// reported in detail because the output of the command may be the secret.
 pub async fn read_secret(file: Option<&Path>, command: Option<&[String]>) -> Option<Secret> {
     let raw = if let Some(f) = file {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            // Readable by everyone, or writable by the group: not a place for a secret.
-            if std::fs::metadata(f).ok()?.permissions().mode() & 0o027 != 0 {
-                return None;
-            }
-        }
-        Zeroizing::new(std::fs::read(f).ok()?)
+        // the group may read (Kubernetes), nobody else, and nobody may write
+        read_checked(f, 0o027).ok()?
     } else {
         let (program, args) = command?.split_first()?;
         let out = tokio::process::Command::new(program)
@@ -263,14 +275,12 @@ pub async fn read_secret(file: Option<&Path>, command: Option<&[String]>) -> Opt
 mod tests {
     use super::*;
 
-    const BASE: &str =
-        "[vault]\nurl='https://v.test'\nemail='a@v.test'\nmaster_password_file='/x'\n";
+    const BASE: &str = "[vault]\nurl='https://v.test'\nemail='a@v.test'\nmaster_password_file='/x'\n[browser]\nexecutable='/b'\n";
 
     #[test]
     fn denies_everything_by_default() {
         let c = Config::parse(BASE).unwrap();
         assert!(c.allow.is_empty());
-        assert_eq!(c.browser.mode, BrowserMode::Isolated);
         assert!(c.rule("00000000-0000-4000-8000-000000000001").is_none());
     }
 
@@ -290,6 +300,11 @@ mod tests {
             format!("{BASE}{rule}origins=['https://a.test/path']\n"),
             format!("{BASE}[[allow]]\nitem='a'\nactions=['reveal']\n"),
             BASE.replace("master_password_file='/x'\n", ""),
+            // choices that no longer exist must not pass silently
+            format!("{BASE}mode='shared'\n"),
+            format!("{BASE}allow_remote_cdp=true\n"),
+            format!("{BASE}extra_args=['--no-sandbox']\n"),
+            format!("{BASE}{rule}allow_http=true\n"),
         ] {
             assert!(Config::parse(&bad).is_err(), "{bad}");
         }
@@ -306,7 +321,35 @@ mod tests {
         assert!(c.allow[0].expired(at("2030-01-01T00:00:00Z")));
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn config_file_must_be_ours_and_not_group_writable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("c");
+        std::fs::write(&f, BASE).unwrap();
+        for (mode, ok) in [(0o600, true), (0o644, true), (0o664, false), (0o646, false)] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(Config::load(&f).is_ok(), ok, "{mode:o}");
+        }
+        assert!(matches!(
+            Config::load(d.path()),
+            Err(ConfigError::Unsafe(_))
+        ));
+        // a link is judged by what it points to
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let l = d.path().join("l");
+        std::os::unix::fs::symlink(&f, &l).unwrap();
+        assert!(matches!(Config::load(&l), Err(ConfigError::Unsafe(_))));
+        // a named pipe is refused at once instead of being waited for
+        let p = d.path().join("p");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&p)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert_eq!(read_checked(&p, 0).unwrap_err(), Refused::Unsafe);
+    }
+
     #[tokio::test]
     async fn secret_files_must_be_private() {
         use std::os::unix::fs::PermissionsExt as _;

@@ -1,6 +1,7 @@
 //! Harness of the end-to-end tests. All names, passwords and seeds here are made up.
 #![allow(dead_code)]
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
@@ -82,7 +83,7 @@ impl AgentBrowser {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let file = dir.path().join("DevToolsActivePort");
-        let process = Reaper::spawn(&mut cmd, dir).expect("browser");
+        let process = Reaper::spawn(&mut cmd, dir, None).expect("browser");
         let mut port = None;
         for _ in 0..200 {
             port = std::fs::read_to_string(&file)
@@ -136,12 +137,40 @@ impl AgentBrowser {
         panic!("tab did not load");
     }
 
-    pub async fn cookies(&self) -> String {
-        self.cdp
-            .call(None, "Storage.getCookies", json!({}))
+    /// Every browser context besides the default one.
+    pub async fn contexts(&self) -> Vec<String> {
+        let c = self
+            .cdp
+            .call(None, "Target.getBrowserContexts", json!({}))
             .await
-            .expect("cookies")["cookies"]
-            .to_string()
+            .expect("contexts");
+        c["browserContextIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// The cookies of a context (`None`: the default one) as `name=value@domain`, sorted.
+    pub async fn cookies(&self, context: Option<&str>) -> Vec<String> {
+        let p = context.map_or_else(|| json!({}), |c| json!({"browserContextId": c}));
+        let c = self
+            .cdp
+            .call(None, "Storage.getCookies", p)
+            .await
+            .expect("cookies");
+        let mut out: Vec<String> = c["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let s = |k: &str| c[k].as_str().unwrap().to_owned();
+                format!("{}={}@{}", s("name"), s("value"), s("domain"))
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     pub async fn tabs(&self) -> usize {
@@ -227,28 +256,18 @@ pub struct Server {
 }
 
 impl Server {
-    pub async fn start(v: &TestVault, b: &AgentBrowser, mode: &str, rules: &str) -> Self {
-        Self::start_with(v, &b.endpoint, mode, rules, MASTER).await
+    pub async fn start(v: &TestVault, b: &AgentBrowser, rules: &str) -> Self {
+        Self::start_with(v, &b.endpoint, rules, MASTER).await
     }
 
-    pub async fn start_with(
-        v: &TestVault,
-        endpoint: &str,
-        mode: &str,
-        rules: &str,
-        master: &str,
-    ) -> Self {
+    pub async fn start_with(v: &TestVault, endpoint: &str, rules: &str, master: &str) -> Self {
         let dir = tempfile::tempdir().expect("dir");
         let pw = dir.path().join("master");
         std::fs::write(&pw, format!("{master}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o600)).unwrap();
         let cfg = format!(
             "[vault]\nurl = {:?}\nemail = {:?}\nmaster_password_file = {:?}\n\
-             [browser]\nmode = {mode:?}\ncdp_endpoint = {endpoint:?}\nexecutable = {:?}\nlogin_timeout_seconds = 40\n{rules}",
+             [browser]\ncdp_endpoint = {endpoint:?}\nexecutable = {:?}\nlogin_timeout_seconds = 40\n{rules}",
             v.url,
             v.email,
             pw,
@@ -256,10 +275,15 @@ impl Server {
         );
         let file = dir.path().join("config.toml");
         std::fs::write(&file, cfg).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Nothing listens there: a server that obeyed these would reach nothing.
+        let proxy = "http://127.0.0.1:9";
         let mut child = Command::new(env!("CARGO_BIN_EXE_vaultusher"))
             .args(["serve", "--config"])
             .arg(&file)
             .env("TMPDIR", dir.path())
+            .env("http_proxy", proxy)
+            .env("all_proxy", proxy)
             .env("RUST_LOG", "trace")
             .env("RUST_BACKTRACE", "full")
             .stdin(Stdio::piped())
@@ -298,18 +322,81 @@ impl Server {
             .unwrap();
     }
 
+    /// Directories of private browsers that exist now.
+    pub fn profiles(&self) -> Vec<PathBuf> {
+        Self::profiles_in(self.dir.path())
+    }
+
+    fn profiles_in(dir: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("vaultusher-")
+            })
+            .collect()
+    }
+
+    /// Processes whose command line names the directory of this server: the private browser and its helpers.
+    pub fn browser_processes(&self) -> usize {
+        Self::processes_in(self.dir.path())
+    }
+
+    fn processes_in(dir: &std::path::Path) -> usize {
+        let dir = dir.to_string_lossy().into_owned() + "/vaultusher-";
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| std::fs::read(e.unwrap().path().join("cmdline")).ok())
+            .filter(|c| String::from_utf8_lossy(c).contains(&dir))
+            .count()
+    }
+
     /// Waits until the private browser is running.
-    pub async fn wait_for_profile(&self) {
+    pub async fn wait_for_browser(&self) {
         for _ in 0..100 {
-            let running = std::fs::read_dir(self.dir.path())
-                .unwrap()
-                .any(|e| e.unwrap().path().join("Default").exists());
-            if running {
+            let ready = self
+                .profiles()
+                .iter()
+                .any(|p| p.join("profile/Default").exists());
+            if ready && self.browser_processes() > 0 {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("no private browser");
+    }
+
+    /// Waits until every process of the private browser has ended.
+    pub async fn wait_for_no_browser(&self) {
+        for _ in 0..100 {
+            if self.browser_processes() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{} browser processes still run", self.browser_processes());
+    }
+
+    /// `kill -9`: no destructor runs.
+    pub async fn kill_hard(&mut self) {
+        self.child.start_kill().unwrap();
+        self.child.wait().await.unwrap();
+    }
+
+    /// Runs the program again in the same place, only to check its configuration.
+    pub async fn check_config(&self) {
+        let st = Command::new(env!("CARGO_BIN_EXE_vaultusher"))
+            .args(["check", "--config"])
+            .arg(self.dir.path().join("config.toml"))
+            .env("TMPDIR", self.dir.path())
+            .stdout(Stdio::null())
+            .status()
+            .await
+            .unwrap();
+        assert!(st.success());
     }
 
     pub async fn request(&mut self, method: &str, params: Value) -> Value {
@@ -358,12 +445,10 @@ impl Server {
             .await
             .unwrap();
         let st = self.child.wait().await.unwrap();
+        let left = Self::profiles_in(self.dir.path());
+        let processes = Self::processes_in(self.dir.path());
         assert!(st.success(), "exit {st}: {log}");
-        let left: Vec<_> = std::fs::read_dir(self.dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .filter(|n| n.to_string_lossy().starts_with("vaultusher-"))
-            .collect();
+        assert_eq!(processes, 0, "the private browser outlived the server");
         assert!(
             left.is_empty(),
             "a private profile was left behind: {left:?}"

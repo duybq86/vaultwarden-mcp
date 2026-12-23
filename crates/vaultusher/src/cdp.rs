@@ -1,4 +1,4 @@
-//! A small client for the Chrome DevTools protocol: commands and answers, events are dropped.
+//! A small client for the Chrome DevTools protocol: commands, answers, and one event (`Fetch.requestPaused`).
 //!
 //! Written for this project because messages carry secrets: nothing here logs or stores a message, and an error keeps
 //! neither the text of the browser nor the parameters.
@@ -23,6 +23,9 @@ use crate::error::{AgentError, Result};
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HTTP_ANSWER: u64 = 1 << 20;
 
+/// The event the network gate needs. Every other event is dropped.
+const PAUSED: &str = "Fetch.requestPaused";
+
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
 /// A connection to one browser.
@@ -31,6 +34,7 @@ pub struct Cdp {
     pending: Pending,
     closed: Arc<AtomicBool>,
     next: AtomicU64,
+    events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -42,11 +46,14 @@ impl Drop for Cdp {
     }
 }
 
-fn deliver(pending: &Pending, text: &[u8]) {
+fn deliver(pending: &Pending, events: &mpsc::UnboundedSender<Value>, text: &[u8]) {
     let Ok(mut v) = serde_json::from_slice::<Value>(text) else {
         return;
     };
     let Some(id) = v.get("id").and_then(Value::as_u64) else {
+        if v["method"] == PAUSED {
+            let _ = events.send(v["params"].take());
+        }
         return;
     };
     let slot = pending
@@ -113,6 +120,7 @@ impl Cdp {
         tx: mpsc::UnboundedSender<Zeroizing<String>>,
         pending: Pending,
         closed: Arc<AtomicBool>,
+        events: mpsc::UnboundedReceiver<Value>,
         tasks: Vec<JoinHandle<()>>,
     ) -> Self {
         Cdp {
@@ -120,6 +128,7 @@ impl Cdp {
             pending,
             closed,
             next: AtomicU64::new(1),
+            events: tokio::sync::Mutex::new(events),
             tasks,
         }
     }
@@ -148,6 +157,7 @@ impl Cdp {
             .ok_or(gone)?;
         let (mut sink, mut stream) = ws.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<Zeroizing<String>>();
+        let (etx, events) = mpsc::unbounded_channel();
         let pending = Pending::default();
         let closed = Arc::new(AtomicBool::new(false));
         let (p, c) = (Arc::clone(&pending), Arc::clone(&closed));
@@ -161,22 +171,22 @@ impl Cdp {
         let reader = tokio::spawn(async move {
             while let Some(Ok(m)) = stream.next().await {
                 if let Message::Text(t) = m {
-                    deliver(&p, t.as_bytes());
+                    deliver(&p, &etx, t.as_bytes());
                 }
             }
             hang_up(&p, &c);
         });
-        Ok(Self::new(tx, pending, closed, vec![writer, reader]))
+        Ok(Self::new(tx, pending, closed, events, vec![writer, reader]))
     }
 
     /// Speaks over the pipes of `--remote-debugging-pipe`: messages end with a zero byte.
-    #[cfg(unix)]
     #[must_use]
     pub fn over_pipe(
         mut to: tokio::net::unix::pipe::Sender,
         from: tokio::net::unix::pipe::Receiver,
     ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Zeroizing<String>>();
+        let (etx, events) = mpsc::unbounded_channel();
         let pending = Pending::default();
         let closed = Arc::new(AtomicBool::new(false));
         let (p, c) = (Arc::clone(&pending), Arc::clone(&closed));
@@ -193,13 +203,25 @@ impl Cdp {
             loop {
                 buf.clear();
                 match r.read_until(0, &mut buf).await {
-                    Ok(n) if n > 0 => deliver(&p, buf.strip_suffix(&[0]).unwrap_or(&buf)),
+                    Ok(n) if n > 0 => deliver(&p, &etx, buf.strip_suffix(&[0]).unwrap_or(&buf)),
                     _ => break,
                 }
             }
             hang_up(&p, &c);
         });
-        Self::new(tx, pending, closed, vec![writer, reader])
+        Self::new(tx, pending, closed, events, vec![writer, reader])
+    }
+
+    /// The next request the browser holds back. `None` when the browser is gone.
+    pub async fn paused(&self) -> Option<Value> {
+        self.events.lock().await.recv().await
+    }
+
+    /// Sends a command without waiting for its answer.
+    pub fn post(&self, method: &str, params: &Value) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let m = json!({"id": id, "method": method, "params": params});
+        let _ = self.tx.send(Zeroizing::new(m.to_string()));
     }
 
     /// Sends a command and waits for its answer.
@@ -247,14 +269,21 @@ pub struct Page<'a> {
 }
 
 impl<'a> Page<'a> {
-    /// Opens an empty tab.
+    /// Opens an empty tab, in the given browser context or in the default one.
     ///
     /// # Errors
     /// See [`Cdp::call`].
-    pub async fn open(cdp: &'a Cdp) -> Result<Page<'a>> {
+    pub async fn open(cdp: &'a Cdp, context: Option<&str>) -> Result<Page<'a>> {
         let bad = AgentError::BrowserCommand;
         let t = cdp
-            .call(None, "Target.createTarget", json!({"url": "about:blank"}))
+            .call(
+                None,
+                "Target.createTarget",
+                context.map_or_else(
+                    || json!({"url": "about:blank"}),
+                    |c| json!({"url": "about:blank", "browserContextId": c}),
+                ),
+            )
             .await?;
         let target = t["targetId"].as_str().ok_or(bad)?.to_owned();
         let s = cdp
@@ -336,14 +365,6 @@ impl<'a> Page<'a> {
                 "Target.detachFromTarget",
                 json!({"sessionId": self.session}),
             )
-            .await;
-    }
-
-    /// Closes the tab.
-    pub async fn close(&self) {
-        let _ = self
-            .cdp
-            .call(None, "Target.closeTarget", json!({"targetId": self.target}))
             .await;
     }
 }

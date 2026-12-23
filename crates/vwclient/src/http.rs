@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): user agent.
+// Changed for Vaultusher in 2026 (see NOTICE): user agent; proxies are never used.
 
 //! HTTP transport: no redirects, bounded response size, request and response bodies in wiped buffers.
 
@@ -60,6 +60,8 @@ impl Transport {
         let mut b = reqwest::Client::builder()
             // Redirects would carry the Authorization header to another place: any 3xx is an error.
             .redirect(redirect::Policy::none())
+            // A proxy from the environment would see the login of a plain http server on loopback.
+            .no_proxy()
             .timeout(c.timeout)
             .connect_timeout(Duration::from_secs(15))
             .pool_idle_timeout(Duration::from_secs(30))

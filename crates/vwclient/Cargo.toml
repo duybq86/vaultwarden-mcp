@@ -1,4 +1,4 @@
-# Changed for Vaultusher in 2026 (see NOTICE): description, author entry.
+# Changed for Vaultusher in 2026 (see NOTICE): description, author entry, dependencies.
 [package]
 name = "vwclient"
 description = "Vaultwarden/Bitwarden protocol client (from vaultwarden-mcp-broker, modified)"
@@ -43,7 +43,7 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "zero
 hkdf = "0.13"
 rsa = { version = "0.10", features = ["sha1"] }
 tokio = { version = "1", features = ["sync", "time", "rt"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 tokio-rustls = { version = "0.26", optional = true }
 
 [dev-dependencies]

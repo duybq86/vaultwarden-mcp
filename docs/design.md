@@ -14,7 +14,8 @@ to wait for a person.
 | Vault access | Own Rust client, no `bw` program, read only |
 | Default policy | Everything denied; each item needs a rule in a file the agent cannot change through MCP |
 | Page binding | Exact origin of a URI stored in the item; the policy can narrow it, never widen it |
-| Browser | **Isolated** by default: sign in inside a private browser, then hand over the session |
+| Browser | Always a private browser for the sign-in; then only the session is handed over |
+| Options | Few. A choice that weakens the protection is left out, not offered with a warning |
 | Revealing values | No tool returns a value, and there is no switch to turn that on |
 
 ## 2. Threat model
@@ -26,35 +27,41 @@ transcript, MCP results, error texts or logs.
 
 ### Who we defend against
 
-| Case | Isolated mode | Shared mode |
-|---|---|---|
-| The agent reads a value by accident (page snapshot, request list) | Protected | **Not protected** |
-| A web page tells the agent to sign in somewhere else (prompt injection) | Protected by origin binding | Protected by origin binding |
-| An injected agent uses its browser tools to steal the password | Protected | **Not protected** |
-| An injected agent misuses the signed-in session | **Not protected** | **Not protected** |
-| A look-alike site | Protected | Protected |
-| The real site is compromised, or has script injection on its login page | **Not protected** | **Not protected** |
-| A hostile process of the same operating system user | **Not protected** | **Not protected** |
+| Case | Protected |
+|---|---|
+| The agent reads a value by accident (page snapshot, request list) | Yes |
+| A web page tells the agent to sign in somewhere else (prompt injection) | Yes, by page binding |
+| An injected agent uses its browser tools to steal the password | Yes |
+| A look-alike site | Yes |
+| The login form or a redirect of the real site sends the password to another host | Yes, by the network gate |
+| Third-party scripts on the login page copy the input to another host | Yes for the paths in section 6 |
+| An injected agent misuses the signed-in session | **No** |
+| The real site is compromised, or puts the secret into its own pages or cookies | **No** |
+| A hostile process of the same operating system user | **No** |
 
 ### Limits, stated plainly
 
 1. **Same user, no wall.** An agent with a shell that runs as the same user as Vaultusher can read the master password
-   file, run the password command, start its own copy, change the configuration, or attach to the private browser.
+   file, run the password command, start its own copy, change the configuration, or attach a debugger to the private
+   browser.
    Vaultusher turns off core dumps and, on Linux, memory reading of its own process, but that only raises the effort. A
    real boundary needs another user, a container, or another machine (section 7).
 2. **The session is the prize.** After a sign-in the agent holds session cookies and can do what the account can do,
    including changing the password on sites that do not ask for the old one. Give agents accounts with few rights.
-3. **The site gets the password.** Any script on the login page can read it. Origin binding proves the address, not that
-   the page is honest.
+3. **The site gets the password.** Any script on the login page can read it, and the site can send it back. A copy in an
+   unknown form inside a session cookie, or on a page the agent opens later, cannot be recognised. Vaultusher therefore
+   hands over as little as possible: cookies, and nothing else (section 6).
 4. **The vault server is trusted for integrity.** Bitwarden fields are encrypted one by one, and the format does not tie a
    URI to a password. A hostile server that knows which ciphertext is which could swap fields under the same key.
 5. **Shared items.** Anyone who can edit an organization item can add a URI and so widen the binding. Use `origins` in the
    rule for such items.
-6. **Memory.** Keys and values sit in buffers that are wiped, but copies made by the TLS, JSON and WebSocket libraries and
-   by the browser are not.
+6. **Memory.** Every heap buffer is overwritten when it is freed, and the secrets of a sign-in are freed when it ends.
+   Not covered: stack and registers, the memory of the browser until it is killed, and swap. The vault key stays in memory
+   while the vault is open.
 7. **Scrubbing is the second line.** Results are built from fixed texts and metadata. The scrubber catches mistakes in
-   about 40 encodings; it cannot catch every transformation, and it ignores values shorter than four bytes.
-8. **Kill -9.** The private browser ends when its pipes close, but its temporary profile (mode 0700) stays on disk.
+   about 40 encodings plus any percent encoding; it cannot catch every change, and it ignores values under four bytes.
+8. **Kill -9.** The private browser ends when its pipes close. Its directory stays until the next start or sign-in removes
+   it. It holds no cookies or storage of the site, because the sign-in runs in an in-memory browser context.
 
 The most useful measure is outside this program: **a separate Vaultwarden account for agents** that sees only the items
 agents need, through an organization collection with read-only access.
@@ -71,10 +78,10 @@ Licenses were read in the repositories on 2026-12-23.
 | icoretech/warden-mcp | MIT | Ideas: tests against a real Vaultwarden container, layout of the threat model | TypeScript around `bw`; can reveal values |
 | metodex-tech/vaultwarden-mcp | MIT | Ideas: deny by default, `max_uses`, `expires` | TypeScript around `bw` |
 | bitwarden/agent-access | Apache-2.0 | Nothing | Early preview. It hands a credential to the remote side, which is what we avoid. Worth another look as a source for single items |
-| bitwarden/clients, vaultwarden | GPL / AGPL | No code; read to learn data formats | License |
+| bitwarden/clients, vaultwarden, Bitwarden SDK | GPL / AGPL / SDK license | No code; read to learn data formats | License. Two test vectors that upstream had taken from the SDK were replaced by our own |
 
-Written new: page binding, policy, DevTools client, private browser and hand-over, sign-in logic, MCP server, passkey
-conversion.
+Written new: page binding, policy, DevTools client, network gate, private browser and hand-over, sign-in logic, MCP
+server, passkey conversion.
 
 Two parts are small on purpose instead of using a library. The DevTools client (`cdp.rs`) carries passwords, and general
 libraries log or keep messages. The MCP layer (`mcp.rs`) needs four methods, and one exit for all output is easier to
@@ -84,9 +91,9 @@ check. The official Rust MCP SDK should be considered again for HTTP in phase 2.
 
 | Tool | Phase | Returns |
 |---|---|---|
-| `status` | 1 | Version, locked or not, browser mode and endpoint, number of rules |
+| `status` | 1 | Version, locked or not, browser endpoint, number of rules |
 | `find_items(query?)` | 1 | Id, name, origins, which sign-in methods exist. Only items with a rule |
-| `web_login(item_id, url?)` | 1 | `signed_in`, tab id, address without query, browser endpoint |
+| `web_login(item_id, url?)` | 1 | `signed_in`, tab id, root address of the site, browser endpoint |
 | `web_login` with passkeys | 2 | The same |
 | `ssh_identities`, `ssh_agent_info` | 3 | Public keys and the socket path |
 | `tls_export(item_id)` | 3 | Paths of the written files, never their content |
@@ -97,10 +104,12 @@ Rules for every tool:
 - **Arguments are never echoed.** Scrubbing an echoed argument would tell the caller whether a guess equals a secret.
 - An item without a rule gives the same answer as an item that does not exist.
 - User names are not returned, but they are not treated as secret: the agent can see them on the page.
+- Only items with a rule are decrypted, and without any rule the vault is not opened at all.
 
 ## 5. Policy
 
-One TOML file, read at start (`config.example.toml`). It refuses unknown fields, so a misspelt rule is an error and not a
+One TOML file, read at start (`config.example.toml`). It must belong to the user or root, and nobody else may be able to
+change it. The file is opened once and the open file is checked, so it cannot be swapped in between. It refuses unknown fields, so a misspelt rule is an error and not a
 silent gap. A rule names one item id, its actions, and optionally `origins`, `expires` and `max_uses` (default 20 per run).
 A restart resets the count, so `max_uses` limits runaway loops and is not a hard quota.
 
@@ -109,13 +118,17 @@ Page binding (`origin.rs`):
 - A URI allows its own scheme, host and port. Bitwarden's default, the whole base domain, is **not** followed: on
   `example.com` it would also cover every user-controlled subdomain.
 - "Starts with" and "exact" are honoured. "Regular expression" and "never" allow nothing.
-- Plain `http` works on loopback only, unless the rule sets `allow_http`.
+- Plain `http` works on loopback only.
 - If the site signs in on another host, add that host to the item as a URI.
 
-The address is checked before opening the page, on every look at the page, and once more **inside the page in the same
-script turn that writes the value**, so a navigation cannot slip in between. The script runs in an isolated world, where
-page scripts cannot replace the built-ins it uses. It also refuses a form that posts to a foreign origin, a form with
-`method=get`, pages with several password fields, and frames.
+The rule is checked before opening the page, on every look at the page, and once more **inside the page, after the field got
+the focus and in the same script turn that writes the value**, so neither a navigation nor a script of the page can slip in
+between. The check runs in an isolated world, where page scripts cannot replace the built-ins it uses.
+
+Before a secret is written, the form is judged the way the browser would send it: relative addresses count from the
+document's base address, and the button can override the form. A form that points to a foreign origin or names `get` is
+refused. A form that names no valid method would be sent with GET; many pages leave the method out because a script sends the
+form, so Vaultusher sets it to POST. Pages with several password fields are refused, and frames are ignored.
 
 ## 6. Web sign-in
 
@@ -123,13 +136,55 @@ The sign-in looks at the page, takes one step, and looks again. It handles user 
 other, a one-time code on the same or the next page, and pages without a `<form>`. The password and the code are each sent
 **at most once** per call, to avoid locking accounts.
 
-Success means: the values were sent, and for 1.2 seconds the page shows no login field. That is a heuristic. A site that
-shows an error page without a form would be reported as signed in, so the agent should check the page.
+Success means three things: the values were sent, the page then shows no login field for 1.2 seconds, and the same holds
+in the agent's browser after the hand-over. That is a heuristic; the agent should look at the page.
 
-### Shared mode and why it is not the default
+### Steps
 
-Vaultusher and the agent use the same browser over the DevTools protocol, for example with Playwright MCP
-(`--cdp-endpoint`). We tested what Playwright MCP 0.0.88 sees when another client fills in a password:
+1. Vaultusher starts its own browser with an empty temporary profile, controlled through two pipes
+   (`--remote-debugging-pipe`). There is no port that another program could connect to. The sign-in runs in an in-memory
+   browser context.
+2. The sign-in happens there, behind the network gate.
+3. The session cookies are put into a **new browser context** of the agent's browser, like a private window, and a tab is
+   opened on the root address of the site.
+4. If that tab still asks for a sign-in, the context is removed again and the call fails.
+5. The private browser is killed and its directory removed.
+
+### Network gate
+
+Checking the form is not enough: a server can answer the POST with a 307 or 308 redirect, and the browser then sends the
+password on. So the browser holds back every request until Vaultusher has judged it (DevTools `Fetch`, enabled on the
+browser and not on the tab). Before the first secret is written, everything passes. After that:
+
+- requests to origins other than those of the item are stopped; a stopped document also ends the sign-in;
+- a request whose address contains a secret is stopped, also on the right site, and ends the sign-in.
+
+We tested which requests pass through the gate in Chrome 159: redirects, frames, popups, beacons, images, dedicated, shared
+and service workers do. Enabled on the tab only, it missed popups and shared and service workers. WebSockets never pass
+through it, so the private browser cannot open any: a proxy setting sends them to a closed port. Not covered: DNS lookups
+and WebRTC, which a hostile script on the login page could use.
+
+Consequences: a site that signs in through another host needs that host as a URI in the item. Third-party scripts that load
+after the password was typed are missing, which can break some sites. HTTP proxies are not supported.
+
+### What is handed over
+
+Only cookies of the item's own hosts. Cookies that contain a secret in a known encoding stay behind. Not handed over, because
+the site may have put the secret there in a form nobody recognises: the address the site ended on, local and session storage,
+and the page itself. A session cookie can contain such a copy too; that risk remains, since the cookie is the session.
+
+The separate context means that sessions the agent's browser already has are not changed, and that a cookie for a parent
+domain does not reach other tabs. The price: tabs the agent opens itself do not share the session. It has to go on in the tab
+it was given. Playwright MCP 0.0.88 lists and drives such a tab.
+
+Known weak points: sites that keep the session in web storage only (reported as `session_not_transferred`), sites that tie a
+session to the device, and bot detection against headless browsers (`headless = false` can help). The private browser uses
+the user agent text of the agent's browser.
+
+### Why there is no shared mode
+
+An earlier version could sign in inside the agent's own browser. We tested what Playwright MCP 0.0.88 sees when another client
+fills in a password there:
 
 | Playwright MCP tool | Sees the password |
 |---|---|
@@ -138,29 +193,15 @@ Vaultusher and the agent use the same browser over the DevTools protocol, for ex
 | `browser_network_requests` (list) | No |
 | `browser_network_request`, part `request-body`, **after** the sign-in | **Yes** |
 
-Clearing the field afterwards does not help with the last row. Vaultusher cannot filter the output of another MCP server.
-An injected agent can go further: record keys with an init script, or answer requests itself and show a fake page at the
-right address. Shared mode is therefore only for cases where the hand-over fails and the owner accepts the risk.
-
-### Isolated mode (default)
-
-1. Vaultusher starts its own browser with an empty temporary profile, controlled through two pipes
-   (`--remote-debugging-pipe`). There is no port that another program could connect to.
-2. The sign-in happens there.
-3. The cookies of the item's hosts, and local and session storage of the final origin, are copied into a new tab of the
-   agent's browser. Entries that contain the password or the code are left out.
-4. The private browser is killed and its profile removed.
-
-Known weak points: sites that tie a session to the device (device-bound session credentials, strict fingerprinting), sites
-that keep the session in IndexedDB, and bot detection against headless browsers (`headless = false` can help). The private
-browser uses the user agent text of the agent's browser. Windows needs another way to pass the pipes and is not supported
-yet.
+Vaultusher cannot filter the output of another MCP server, and an injected agent could also answer requests itself and show a
+fake page at the right address. The mode was removed.
 
 ### Setting up the agent's browser
 
 Start it with `--remote-debugging-port=9222 --user-data-dir=<separate directory>`; Chrome ignores the port for the default
 profile. On Linux without an unlocked desktop keyring, add `--password-store=basic`, or cookie access can hang. The endpoint
-comes from the configuration and never from the agent: a browser chosen by the caller would receive the session.
+comes from the configuration and never from the agent: a browser chosen by the caller would receive the session. The
+connection is not encrypted, so only a loopback address written as a number is accepted.
 
 ## 7. Ways to run, unlock, and where the key lives
 
@@ -177,9 +218,11 @@ comes from the configuration and never from the agent: a browser chosen by the c
 Notes:
 
 - Secrets are not accepted in environment variables or arguments: both are visible to other processes and end up in MCP
-  client configuration files. World-readable secret files are refused. In Kubernetes set `defaultMode: 0440` with `fsGroup`.
+  client configuration files. Secret files must belong to the user or root, and
+  only the owner and group may read them. In Kubernetes set `defaultMode: 0440` with `fsGroup`.
 - An account with two-factor login needs its personal API key (`client_id`, `client_secret_*`).
 - A refused master password is not tried again until restart.
+- The connection to the vault never uses a proxy, whatever the environment says.
 - HTTP mode must also check the `Origin` and `Host` headers against DNS rebinding, and keep `max_uses` per caller.
 - For the desktop, the recommended target is the daemon under its own user. Stdio is the quick start.
 
@@ -201,7 +244,7 @@ challenge, origin, relying party, flags and signature. Chrome 159, Vaultwarden 1
 What it means:
 
 - The conversion is simple: `keyValue` is a base64url PKCS#8 key, `credentialId` is a UUID or `b64.` text.
-- Passkey sign-in must run in **isolated mode only**. In a shared browser the agent could take the private key.
+- Passkey sign-in must run in the private browser only. In a shared browser the agent could take the private key.
 - Not tested: a passkey created by a real Bitwarden client. The test builds the item itself, from the published client
   source. This has to be checked before phase 2 ships.
 - Only ECDSA P-256 works. Newer clients also know ML-DSA keys; those are refused.
@@ -237,21 +280,31 @@ site, a fake attacker site and a throwaway Vaultwarden 1.38.0 container on loopb
 
 The end-to-end tests check that:
 
-- sign-in works in both modes, also step by step without a form, and the agent's own browser is signed in afterwards;
+- sign-in works, also step by step without a form and with forms that name no method, and the tab in the agent's browser is
+  signed in afterwards;
+- the agent's existing sessions stay as they were, and address, storage and cookies of the new tab hold no copy of the
+  password, also when the site makes one in an unknown form;
 - the password, the TOTP seed, codes and the master password appear nowhere in MCP output or logs, in any encoding the
-  scrubber knows. This was confirmed by planting a leak, which the tests caught;
-- copies of the password that a careless site puts into its address and cookies do not reach the agent's browser;
-- a foreign origin, a redirect to one, a form that posts to one, and `method=get` are refused, and the attacker's server
-  receives nothing;
-- a refused password is sent once, uses are counted, and a client that hangs up leaves no browser and no profile behind.
+  scrubber knows;
+- foreign origins, forms that point to one (also through `<base>`) and `get` forms are refused before anything is filled in;
+- 307 and 308 redirects, a redirect after the sign-in, and a script that puts the password into an address are stopped. The
+  attacker's server records every request and receives none; the same for a page that copies its input through fetch,
+  beacon, image, WebSocket and worker;
+- a page that changes its address when the field gets the focus gets nothing;
+- a refused password is sent once, and uses are counted;
+- after a client hangs up, and after `kill -9`, no process of the private browser is left. Its directory is gone at once in
+  the first case, and at the next start in the second.
 
-The leak check uses the same encoder list as the scrubber, so an encoding unknown to both would be missed.
+`tests/memory.rs` searches the memory of its own process for a secret after use. The gate, the check at the moment of filling
+in, the base address, the WebSocket block, the allocator and the killing of the browser were each removed once to see that a
+test fails.
+
+The leak check for MCP output uses the same encoder list as the scrubber, so an encoding unknown to both would be missed.
 
 ## 13. Phases
 
-1. **Done:** workspace, stdio server, vault client, policy, sign-in with password and TOTP in both modes, tests, passkey
-   experiment.
-2. Passkey sign-in in isolated mode; daemon; HTTP with required authentication; container image; idle lock; CI with
+1. **Done:** workspace, stdio server, vault client, policy, sign-in with password and TOTP, tests, passkey experiment.
+2. Passkey sign-in; daemon; HTTP with required authentication; container image; idle lock; CI with
    dependency and license checks; codes split over several boxes; login forms in frames.
 3. SSH agent; TLS files; attachments; approval by a person for chosen items.
 4. HTTP API and command line; Windows and macOS builds; outside security review before a stable release.

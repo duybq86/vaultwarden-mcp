@@ -1,13 +1,12 @@
 //! Lazy unlock and sync on top of `vwclient`.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex;
 use vwclient::{Client, Config as ClientConfig, Credentials, Error, ItemInfo, ItemRef, Secret};
 
-use crate::config::{VaultConfig, read_secret};
+use crate::config::{VaultConfig, read_checked, read_secret};
 use crate::error::{AgentError, Result};
 use crate::guard::Guard;
 
@@ -24,7 +23,6 @@ struct State {
 pub struct Vault {
     cfg: VaultConfig,
     client: Client,
-    guard: Arc<Guard>,
     state: Mutex<State>,
 }
 
@@ -60,17 +58,18 @@ impl Vault {
     ///
     /// # Errors
     /// The text of the configuration problem, for the operator.
-    pub fn new(cfg: VaultConfig, guard: Arc<Guard>) -> std::result::Result<Self, String> {
+    pub fn new(cfg: VaultConfig) -> std::result::Result<Self, String> {
         let mut c = ClientConfig::new(cfg.url.clone());
         c.device_id = Some(device_id(&cfg));
         if let Some(f) = &cfg.ca_file {
-            c.root_ca_pem = Some(std::fs::read(f).map_err(|_| "cannot read ca_file".to_string())?);
+            let pem = read_checked(f, 0o022)
+                .map_err(|_| "ca_file is missing, or others can change it".to_string())?;
+            c.root_ca_pem = Some(pem.to_vec());
         }
         let client = Client::new(c).map_err(|e| e.to_string())?;
         Ok(Vault {
             cfg,
             client,
-            guard,
             state: Mutex::new(State::default()),
         })
     }
@@ -93,8 +92,6 @@ impl Vault {
         )
         .await
         .ok_or(AgentError::UnlockFailed)?;
-        self.guard
-            .protect(password.expose(), "vault:master-password");
         let mut cr = Credentials::new(c.email.clone(), password);
         if let Some(id) = &c.client_id {
             let s = read_secret(
@@ -103,7 +100,6 @@ impl Vault {
             )
             .await
             .ok_or(AgentError::UnlockFailed)?;
-            self.guard.protect(s.expose(), "vault:client-secret");
             cr = cr.with_api_key(id.clone(), s);
         }
         self.client.unlock(cr).await.map_err(map)
@@ -139,13 +135,16 @@ impl Vault {
         Ok(())
     }
 
-    /// Metadata of every item.
+    /// Metadata of the items with these ids. Other items are not decrypted, not even their names.
     ///
     /// # Errors
     /// See [`Vault::ready`].
-    pub async fn items(&self) -> Result<Vec<ItemInfo>> {
+    pub async fn items(&self, ids: impl Iterator<Item = &str>) -> Result<Vec<ItemInfo>> {
         self.ready().await?;
-        self.client.list_items().map_err(map)
+        Ok(ids
+            .filter_map(|id| self.client.find_by_id(id).ok())
+            .filter_map(|r| self.client.item_info(&r).ok())
+            .collect())
     }
 
     /// One item by id; `None` when it does not exist.
@@ -165,10 +164,9 @@ impl Vault {
     ///
     /// # Errors
     /// [`AgentError::MissingField`], [`AgentError::BadVaultData`].
-    pub fn secret(&self, item: &ItemRef, field: &str) -> Result<Secret> {
+    pub fn secret(&self, item: &ItemRef, field: &str, guard: &Guard) -> Result<Secret> {
         let v = self.client.resolve(item, field).map_err(map)?;
-        self.guard
-            .protect(v.expose(), &format!("{}:{field}", item.id));
+        guard.protect(v.expose(), &format!("{}:{field}", item.id));
         Ok(v)
     }
 

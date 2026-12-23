@@ -9,8 +9,9 @@ The agent asks to sign in to a vault item. Vaultusher checks that the page belon
 ## What works
 
 - MCP server over stdio with three tools: `status`, `find_items`, `web_login`
-- Web sign-in with a password and one-time code, in a private browser the agent cannot reach; the session is then handed to the agent's browser
+- Web sign-in with a password and one-time code, in a private browser the agent cannot reach; only the session cookies are then handed to the agent's browser, in a private window of their own
 - Everything is denied until you add a rule for an item
+- From the moment a secret is filled in, the private browser can only reach the addresses stored in the item
 
 Linux only so far. Tested with Vaultwarden 1.38.0 and Chrome 159.
 
@@ -24,7 +25,7 @@ Linux only so far. Tested with Vaultwarden 1.38.0 and Chrome 159.
 ## Try it
 
 1. Build: `cargo build --release`
-2. Copy `config.example.toml`, fill it in, and check it: `vaultusher check --config <file>`
+2. Copy `config.example.toml`, fill it in, run `chmod 600` on it, and check it: `vaultusher check --config <file>`
 3. Start the browser the agent will use: `google-chrome --remote-debugging-port=9222 --user-data-dir=<separate directory>`
 4. Register the MCP server, for example: `claude mcp add vaultusher -- vaultusher serve --config <file>`
 5. Connect the agent's browser tool to the same browser, for example Playwright MCP with `--cdp-endpoint http://127.0.0.1:9222`

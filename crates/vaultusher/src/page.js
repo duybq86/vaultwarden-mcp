@@ -1,6 +1,6 @@
 // Runs in an isolated world. Built-ins are pristine here; prototype getters are used where a form control or an image
 // with a chosen name could shadow a property of the form or of the document.
-function (op, allowed, value) {
+function (op, rules, value) {
   const attr = (e, n) => Element.prototype.getAttribute.call(e, n);
   const all = (root, sel) =>
     Array.from((root === document ? Document : Element).prototype.querySelectorAll.call(root, sel));
@@ -39,18 +39,36 @@ function (op, allowed, value) {
     const b = all(root, "button, input[type=submit], input[type=image]").filter(usable);
     return b.find((x) => x.type === "submit" || x.type === "image") || (b.length === 1 ? b[0] : undefined);
   };
-  // Where the browser itself would send the form.
+  const here = () =>
+    self === top &&
+    self.origin === location.origin &&
+    rules.some(
+      (r) =>
+        r.origin === location.origin &&
+        (r.kind === "origin" || (r.kind === "exact" ? location.href === r.url : location.href.startsWith(r.url))),
+    );
+  // Where the browser itself would send the form, judged the way the browser does it: a relative address counts from the
+  // base address of the document, an empty one means the document, and a missing or unknown method means GET.
   const unsafe = (e) => {
-    if (!e.form) return false;
+    const form = e.form;
+    if (!form) return false;
     const b = buttonOf(e);
-    const own = (n, f) => (b && b.form === e.form && attr(b, f)) || attr(e.form, n);
+    const from = (n, f) => (b && b.form === form && Element.prototype.hasAttribute.call(b, f) ? [b, f] : [form, n]);
+    const base = Object.getOwnPropertyDescriptor(Node.prototype, "baseURI").get.call(document);
     let to;
     try {
-      to = new URL(own("action", "formaction") || location.href, location.href);
+      to = new URL((attr(...from("action", "formaction")) || "").trim() || location.href, base);
     } catch {
       return true;
     }
-    return !allowed.includes(to.origin) || (own("method", "formmethod") || "").toLowerCase() === "get";
+    if (!rules.some((r) => r.origin === to.origin)) return true;
+    const [owner, name] = from("method", "formmethod");
+    const method = (attr(owner, name) || "").toLowerCase();
+    if (method === "get" || method === "dialog") return true;
+    // Pages that send with a script often name no method. Should the script fail, the browser would put the password in
+    // the address; naming POST prevents that and changes nothing for the script.
+    if (method !== "post") Element.prototype.setAttribute.call(owner, name, "post");
+    return false;
   };
 
   if (op === "probe") {
@@ -63,25 +81,22 @@ function (op, allowed, value) {
       marked: globalThis.vaultusherMark || 0,
     };
   }
-  if (op === "clear") {
-    for (const e of all(document, "input"))
-      if (e.type === "password" || isOtp(e) || e.vaultusher) e.value = "";
-    return true;
-  }
-  // This check and the write below happen in one turn of the event loop: the document cannot change in between.
-  if (self !== top || self.origin !== location.origin || !allowed.includes(location.origin)) return "origin";
-  const [what, secret] = op.split(":")[1] === "username" ? ["username", false] : [op.split(":")[1], true];
+  const what = op.split(":")[1];
+  const secret = what !== "username";
   const e = pick[what];
-  if (!e) return "gone";
-  if (secret && unsafe(e)) return "unsafe";
+  if (!e) return here() ? "gone" : "origin";
   if (op.startsWith("fill:")) {
+    // Focus first: it runs scripts of the page. From the checks to the write no other code runs.
     e.focus();
+    if (!here()) return "origin";
+    if (secret && unsafe(e)) return "unsafe";
     e.value = value;
-    e.vaultusher = true;
     e.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText" }));
     e.dispatchEvent(new Event("change", { bubbles: true }));
     return "ok";
   }
+  if (!here()) return "origin";
+  if (secret && unsafe(e)) return "unsafe";
   if (op.startsWith("submit:")) {
     globalThis.vaultusherMark = (globalThis.vaultusherMark || 0) + 1;
     const b = buttonOf(e);
