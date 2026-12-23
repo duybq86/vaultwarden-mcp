@@ -1,7 +1,6 @@
 //! What the tools do, independent of the transport.
 
 use std::collections::HashMap;
-use std::sync::PoisonError;
 
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -10,13 +9,14 @@ use url::Url;
 use vwclient::ItemType;
 
 use crate::browser;
-use crate::cdp::{Cdp, Page};
+use crate::cdp::Page;
 use crate::config::{Action, AllowRule, Config};
 use crate::error::{AgentError, Result};
 use crate::gate::Gate;
 use crate::guard::Guard;
 use crate::login::Login;
 use crate::origin::Binding;
+use crate::passkey::{self, Authenticator};
 use crate::vault::Vault;
 
 const MAX_FOUND: usize = 50;
@@ -26,8 +26,6 @@ pub struct Service {
     vault: Vault,
     /// Address of the agent's browser as agents see it: scheme, host and port.
     endpoint: String,
-    /// Connections that keep the sessions handed over so far alive. The browser removes the sessions when they end.
-    handed: std::sync::Mutex<Vec<Cdp>>,
     /// Uses per item in this run. Held during a sign-in: one at a time.
     uses: Mutex<HashMap<String, u32>>,
 }
@@ -47,7 +45,6 @@ impl Service {
             cfg,
             vault,
             endpoint,
-            handed: std::sync::Mutex::default(),
             uses: Mutex::default(),
         })
     }
@@ -98,7 +95,7 @@ impl Service {
                 "origins": origins,
                 "has_password": has("password"),
                 "has_totp": has("totp"),
-                "passkeys": i.passkeys,
+                "has_passkey": i.passkeys > 0,
                 "usable": !rule.expired(OffsetDateTime::now_utc()),
             }));
         }
@@ -129,7 +126,8 @@ impl Service {
 
     async fn try_login(&self, id: &str, url: Option<&str>, guard: &Guard) -> Result<Value> {
         let rule = self.cfg.rule(id).ok_or(AgentError::NotAllowed)?;
-        if !rule.actions.contains(&Action::WebLogin) {
+        let by_passkey = rule.actions.contains(&Action::PasskeyLogin);
+        if !by_passkey && !rule.actions.contains(&Action::WebLogin) {
             return Err(AgentError::NotAllowed);
         }
         if rule.expired(OffsetDateTime::now_utc()) {
@@ -152,6 +150,15 @@ impl Service {
         if !binding.allows(&start) {
             return Err(AgentError::OriginMismatch);
         }
+        // Judged before a browser starts: a key that does not belong here never leaves this process.
+        let key = if by_passkey {
+            Some(passkey::choose(
+                self.vault.passkeys(&item, guard)?,
+                &binding,
+            )?)
+        } else {
+            None
+        };
         *used += 1;
         let agent = browser::agent_browser(&self.cfg.browser).await?;
         let ua = browser::user_agent(&agent).await;
@@ -167,19 +174,31 @@ impl Service {
             guard,
             gate: &gate,
         };
-        tokio::select! {
-            r = tokio::time::timeout(self.cfg.browser.timeout(), login.run(&start)) =>
-                r.unwrap_or(Err(AgentError::Timeout))?,
-            () = gate.run(&private.cdp) => return Err(AgentError::BrowserUnavailable),
+        let auth = match &key {
+            Some(k) => Some((k, Authenticator::add(&private.cdp, &page).await?)),
+            None => None,
+        };
+        let sign_in = async {
+            match &auth {
+                Some((key, auth)) => login.run_passkey(&start, auth, key).await,
+                None => login.run(&start).await,
+            }
+        };
+        let done = tokio::select! {
+            r = tokio::time::timeout(self.cfg.browser.timeout(), sign_in) =>
+                r.unwrap_or(Err(AgentError::Timeout)),
+            () = gate.run(&private.cdp) => Err(AgentError::BrowserUnavailable),
+        };
+        if let (Err(_), Some((_, auth))) = (&done, &auth) {
+            // After a signature it is already gone. A cancelled call does not get here: dropping `private` kills the
+            // browser, and the key only ever was in its memory.
+            let _ = auth.remove().await;
         }
+        done?;
         // Not the address the site ended on: it was made after the site knew the secret, and may carry it in a form
         // nobody can recognise.
         let at = start.join("/").map_err(|_| AgentError::BadArguments)?;
-        let tab = browser::hand_over(&private, &agent, &at, &start, &binding, guard).await?;
-        self.handed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(agent);
+        let tab = browser::hand_over(&private, agent, &at, &start, &binding, guard).await?;
         Ok(json!({
             "status": "signed_in",
             "target_id": tab,

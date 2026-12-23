@@ -1,4 +1,4 @@
-//! A small client for the Chrome DevTools protocol: commands, answers, and one event (`Fetch.requestPaused`).
+//! A small client for the Chrome DevTools protocol: commands, answers, and three events.
 //!
 //! Written for this project because messages carry secrets: nothing here logs or stores a message, and an error keeps
 //! neither the text of the browser nor the parameters.
@@ -12,7 +12,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
@@ -23,8 +23,19 @@ use crate::error::{AgentError, Result};
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HTTP_ANSWER: u64 = 1 << 20;
 
-/// The event the network gate needs. Every other event is dropped.
+/// The network gate judges a request. Events other than the three here are dropped.
 const PAUSED: &str = "Fetch.requestPaused";
+/// A virtual authenticator signed. Its parameters hold the private key, so only the fact is passed on.
+const SIGNED: &str = "WebAuthn.credentialAsserted";
+/// A tab was closed.
+const CLOSED: &str = "Target.targetDestroyed";
+
+/// Wakes those who wait for an event. A signal that nobody waits for yet is kept.
+#[derive(Default)]
+struct Signals {
+    signed: Notify,
+    closed: Notify,
+}
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
@@ -35,6 +46,7 @@ pub struct Cdp {
     closed: Arc<AtomicBool>,
     next: AtomicU64,
     events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
+    signals: Arc<Signals>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -46,13 +58,23 @@ impl Drop for Cdp {
     }
 }
 
-fn deliver(pending: &Pending, events: &mpsc::UnboundedSender<Value>, text: &[u8]) {
+fn deliver(
+    pending: &Pending,
+    events: &mpsc::UnboundedSender<Value>,
+    signals: &Signals,
+    text: &[u8],
+) {
     let Ok(mut v) = serde_json::from_slice::<Value>(text) else {
         return;
     };
     let Some(id) = v.get("id").and_then(Value::as_u64) else {
-        if v["method"] == PAUSED {
-            let _ = events.send(v["params"].take());
+        match v["method"].as_str() {
+            Some(PAUSED) => {
+                let _ = events.send(v["params"].take());
+            }
+            Some(SIGNED) => signals.signed.notify_one(),
+            Some(CLOSED) => signals.closed.notify_one(),
+            _ => {}
         }
         return;
     };
@@ -70,12 +92,13 @@ fn deliver(pending: &Pending, events: &mpsc::UnboundedSender<Value>, text: &[u8]
 }
 
 /// Marks the connection as gone and fails every waiting call.
-fn hang_up(pending: &Pending, closed: &AtomicBool) {
+fn hang_up(pending: &Pending, closed: &AtomicBool, signals: &Signals) {
     closed.store(true, Ordering::SeqCst);
     pending
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
+    signals.closed.notify_one();
 }
 
 /// `GET` of a small JSON document from the DevTools endpoint.
@@ -121,6 +144,7 @@ impl Cdp {
         pending: Pending,
         closed: Arc<AtomicBool>,
         events: mpsc::UnboundedReceiver<Value>,
+        signals: Arc<Signals>,
         tasks: Vec<JoinHandle<()>>,
     ) -> Self {
         Cdp {
@@ -129,6 +153,7 @@ impl Cdp {
             closed,
             next: AtomicU64::new(1),
             events: tokio::sync::Mutex::new(events),
+            signals,
             tasks,
         }
     }
@@ -160,7 +185,12 @@ impl Cdp {
         let (etx, events) = mpsc::unbounded_channel();
         let pending = Pending::default();
         let closed = Arc::new(AtomicBool::new(false));
-        let (p, c) = (Arc::clone(&pending), Arc::clone(&closed));
+        let signals = Arc::new(Signals::default());
+        let (p, c, s) = (
+            Arc::clone(&pending),
+            Arc::clone(&closed),
+            Arc::clone(&signals),
+        );
         let writer = tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
                 if sink.send(Message::text(m.as_str())).await.is_err() {
@@ -171,12 +201,19 @@ impl Cdp {
         let reader = tokio::spawn(async move {
             while let Some(Ok(m)) = stream.next().await {
                 if let Message::Text(t) = m {
-                    deliver(&p, &etx, t.as_bytes());
+                    deliver(&p, &etx, &s, t.as_bytes());
                 }
             }
-            hang_up(&p, &c);
+            hang_up(&p, &c, &s);
         });
-        Ok(Self::new(tx, pending, closed, events, vec![writer, reader]))
+        Ok(Self::new(
+            tx,
+            pending,
+            closed,
+            events,
+            signals,
+            vec![writer, reader],
+        ))
     }
 
     /// Speaks over the pipes of `--remote-debugging-pipe`: messages end with a zero byte.
@@ -189,7 +226,12 @@ impl Cdp {
         let (etx, events) = mpsc::unbounded_channel();
         let pending = Pending::default();
         let closed = Arc::new(AtomicBool::new(false));
-        let (p, c) = (Arc::clone(&pending), Arc::clone(&closed));
+        let signals = Arc::new(Signals::default());
+        let (p, c, s) = (
+            Arc::clone(&pending),
+            Arc::clone(&closed),
+            Arc::clone(&signals),
+        );
         let writer = tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
                 if to.write_all(m.as_bytes()).await.is_err() || to.write_all(&[0]).await.is_err() {
@@ -203,13 +245,23 @@ impl Cdp {
             loop {
                 buf.clear();
                 match r.read_until(0, &mut buf).await {
-                    Ok(n) if n > 0 => deliver(&p, &etx, buf.strip_suffix(&[0]).unwrap_or(&buf)),
+                    Ok(n) if n > 0 => deliver(&p, &etx, &s, buf.strip_suffix(&[0]).unwrap_or(&buf)),
                     _ => break,
                 }
             }
-            hang_up(&p, &c);
+            hang_up(&p, &c, &s);
         });
-        Self::new(tx, pending, closed, events, vec![writer, reader])
+        Self::new(tx, pending, closed, events, signals, vec![writer, reader])
+    }
+
+    /// Waits until a virtual authenticator of this browser signed something.
+    pub async fn signed(&self) {
+        self.signals.signed.notified().await;
+    }
+
+    /// Waits until a tab closed (after `Target.setDiscoverTargets`) or the browser is gone.
+    pub async fn tab_closed(&self) {
+        self.signals.closed.notified().await;
     }
 
     /// The next request the browser holds back. `None` when the browser is gone.

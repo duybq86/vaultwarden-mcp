@@ -10,6 +10,7 @@ The agent asks to sign in to a vault item. Vaultusher checks that the page belon
 
 - MCP server over stdio with three tools: `status`, `find_items`, `web_login`
 - Web sign-in with a password and one-time code, in a separate browser that opens no port and is not offered to the agent; only session cookies are then handed to the agent's browser, in a private window that closes when Vaultusher stops
+- Web sign-in with a passkey stored in the item, for items whose rule says `passkey_login`; the private key stays in the separate browser and is removed after one signature
 - Everything is denied until you add a rule for an item
 - From the moment a secret is filled in, web requests of the separate browser go only to the origins stored in the item; this is not a full network sandbox (see Limits)
 
@@ -17,7 +18,6 @@ Linux only so far. Tested with Vaultwarden 1.38.0 and Chrome 159.
 
 ## Planned
 
-- Web sign-in with passkeys stored in the vault
 - SSH keys, used through an SSH agent
 - TLS certificates and keys, written to restricted files
 - HTTP mode with authentication, for Docker and Kubernetes
@@ -36,6 +36,7 @@ Vaultusher aims to keep secrets out of an agent's context, transcripts and logs.
 
 - **Same user:** any process of the same operating system user can get at the secrets, and so can an agent with an unrestricted shell. For a real boundary, run Vaultusher as another user or on another machine than the agent. Phase 1 only offers stdio, so you have to arrange that yourself.
 - **The site:** the site and every script on its login page see the password. They can send it out in ways that are not web requests (name lookups, WebRTC over TCP), or put a changed copy of it into a cookie or a page the agent then sees.
+- **Passkeys:** only P-256 keys without a use counter, which is what Bitwarden clients create today. The site has to show a passkey button, ask for the user name first, or ask by itself when the page loads.
 - **The session:** an agent can do everything the signed-in account can do.
 
 Before you use it:

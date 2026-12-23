@@ -27,6 +27,9 @@ cdp_endpoint = "http://127.0.0.1:9222"
 # Everything is denied unless a rule allows it. The id is in the address of the item in the web vault.
 [[allow]]
 item = "00000000-0000-4000-8000-000000000001"
+# How web_login signs in with this item. Exactly one of:
+#   "web_login"      password, and the one-time code if the site asks
+#   "passkey_login"  the passkey stored in the item; the password is never used
 actions = ["web_login"]
 # Optional: keep only some of the addresses stored in the item.
 # origins = ["https://login.example.com"]

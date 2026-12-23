@@ -253,6 +253,8 @@ pub struct Server {
     transcript: String,
     next: u64,
     dir: tempfile::TempDir,
+    /// Further values that must not appear in anything the server writes.
+    pub secrets: Vec<Vec<u8>>,
 }
 
 impl Server {
@@ -310,6 +312,7 @@ impl Server {
             transcript: String::new(),
             next: 1,
             dir,
+            secrets: Vec::new(),
         };
         let r = s
             .request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}))
@@ -463,8 +466,14 @@ impl Server {
             left.is_empty(),
             "a private profile was left behind: {left:?}"
         );
-        assert_clean("MCP output", &(self.transcript + &rest));
+        let output = self.transcript + &rest;
+        assert_clean("MCP output", &output);
         assert_clean("log", &log);
+        for s in self.secrets {
+            let one = Scrubber::new();
+            one.add(&s, "secret");
+            assert!(!one.contains(output.as_bytes()) && !one.contains(log.as_bytes()));
+        }
         log
     }
 }

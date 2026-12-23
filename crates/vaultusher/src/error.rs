@@ -44,6 +44,18 @@ pub enum AgentError {
     PasswordRejected,
     #[error("the site did not accept the one-time code")]
     OtpRejected,
+    #[error("the item holds no passkey")]
+    NoPasskey,
+    #[error("the passkey belongs to a site that is not among the allowed addresses of this item")]
+    PasskeyMismatch,
+    #[error(
+        "the passkey cannot be used here: only one P-256 key without a use counter is supported"
+    )]
+    UnsupportedPasskey,
+    #[error("the page did not ask for the passkey in a way that is recognised; it was not used")]
+    NoPasskeyRequest,
+    #[error("the site did not accept the passkey; it was used once")]
+    PasskeyRejected,
     #[error("the sign-in did not finish in time")]
     Timeout,
     #[error("the page could not be opened")]
@@ -79,6 +91,11 @@ impl AgentError {
             Self::MissingField => "missing_field",
             Self::PasswordRejected => "password_rejected",
             Self::OtpRejected => "otp_rejected",
+            Self::NoPasskey => "no_passkey",
+            Self::PasskeyMismatch => "passkey_mismatch",
+            Self::UnsupportedPasskey => "unsupported_passkey",
+            Self::NoPasskeyRequest => "no_passkey_request",
+            Self::PasskeyRejected => "passkey_rejected",
             Self::Timeout => "timeout",
             Self::NavigationFailed => "navigation_failed",
             Self::BrowserUnavailable => "browser_unavailable",

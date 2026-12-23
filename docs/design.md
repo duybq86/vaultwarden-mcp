@@ -1,6 +1,6 @@
 # Vaultusher design
 
-Status: phase 1 works and is tested with fake data. No security audit has been done.
+Status: sign-in with password, one-time code and passkey works and is tested with fake data. No security audit has been done.
 
 Vaultusher lets an AI agent (Claude Code, Codex, Orca and others) use credentials from a Vaultwarden vault without
 putting their values into the agent's context. The main case is signing in to web sites, so that the agent does not have
@@ -93,8 +93,7 @@ check. The official Rust MCP SDK should be considered again for HTTP in phase 2.
 |---|---|---|
 | `status` | 1 | Version, locked or not, browser endpoint, number of rules |
 | `find_items(query?)` | 1 | Id, name, origins, which sign-in methods exist. Only items with a rule |
-| `web_login(item_id, url?)` | 1 | `signed_in`, tab id, root address of the site, browser endpoint |
-| `web_login` with passkeys | 2 | The same |
+| `web_login(item_id, url?)`, with password or passkey | 1, 2 | `signed_in`, tab id, root address of the site, browser endpoint |
 | `ssh_identities`, `ssh_agent_info` | 3 | Public keys and the socket path |
 | `tls_export(item_id)` | 3 | Paths of the written files, never their content |
 
@@ -110,7 +109,7 @@ Rules for every tool:
 
 One TOML file, read at start (`config.example.toml`). It must belong to the user or root, and nobody else may be able to
 change it. The file is opened once and the open file is checked, so it cannot be swapped in between. It refuses unknown fields, so a misspelt rule is an error and not a
-silent gap. A rule names one item id, its actions, and optionally `origins`, `expires` and `max_uses` (default 20 per run).
+silent gap. A rule names one item id, how to sign in (`web_login` or `passkey_login`, section 8), and optionally `origins`, `expires` and `max_uses` (default 20 per run).
 A restart resets the count, so `max_uses` limits runaway loops and is not a hard quota.
 
 Page binding (`origin.rs`):
@@ -154,11 +153,13 @@ in the agent's browser after the hand-over. That is a heuristic; the agent shoul
 5. The private browser is killed and its directory removed.
 
 The context in step 3 is bound to the DevTools connection that made it (`disposeOnDetach`): the agent's browser removes it,
-with its cookies, when that connection ends. Vaultusher keeps the connection only after success. So a failed or cancelled call
+with its cookies, when that connection ends. Vaultusher keeps the connection only after success, and only until the last tab
+of the context is closed. So a failed or cancelled call
 and a killed Vaultusher leave no session behind, without any clean-up code that would have to run.
 
 Directories of private browsers that were left behind are recognised by name, owner, mode 0700, a marked lock file nobody
-holds, and no foreign content. They are removed by `serve` and before a sign-in; `check` removes nothing.
+holds, and no foreign content. One that was given up before its lock file was complete is empty but for that file; it is
+removed when it is ten minutes old. They are removed by `serve` and before a sign-in; `check` removes nothing.
 
 ### Network gate
 
@@ -198,7 +199,7 @@ and the page itself. A session cookie can contain such a copy too; that risk rem
 The separate context means that sessions the agent's browser already has are not changed, and that a cookie for a parent
 domain does not reach other tabs. The price: tabs the agent opens itself do not share the session. It has to go on in the tab
 it was given. Playwright MCP 0.0.88 lists and drives such a tab. The session also ends when the MCP server stops, which for
-stdio means with the agent's own session; a later one signs in again.
+stdio means with the agent's own session, or when the agent closes its last tab in that window; a later one signs in again.
 
 Known weak points: sites that keep the session in web storage only (reported as `session_not_transferred`), sites that tie a
 session to the device, and bot detection against headless browsers (`headless = false` can help). The private browser uses
@@ -252,30 +253,69 @@ Notes:
 
 ## 8. Passkeys
 
-Question: can a passkey stored by Bitwarden clients be used through the virtual authenticator of the DevTools protocol?
+A passkey stored in an item signs in through the virtual authenticator of the DevTools protocol, in the private browser. The
+hand-over is the same as for a password (section 6).
 
-**Result: yes**, for the stored format as we understand it. `crates/vaultusher/tests/passkey.rs` stores a passkey in an
-item, reads it back through the client, passes it to `WebAuthn.addCredential`, and signs in to a page whose server checks
-challenge, origin, relying party, flags and signature. Chrome 159, Vaultwarden 1.38.0.
+### Which way to sign in
 
-| Case | Result |
-|---|---|
-| Discoverable, UUID credential id, empty `allowCredentials` | Signed in |
-| Not discoverable, `b64.` credential id, listed in `allowCredentials` | Signed in |
-| Control: the site knows another public key | Refused, bad signature |
-| Another DevTools client of the same browser calls `WebAuthn.getCredentials` | **Gets the private key** |
+The rule of the item decides, and nothing else: `actions = ["web_login"]` uses the password and the one-time code,
+`actions = ["passkey_login"]` uses the passkey. A rule with both is refused at start. There is no fallback from one to the
+other, neither on failure nor because the page offers it, and the agent cannot choose. So for an item that holds both, the
+operator can tell from the rule what a site will get. A rule written before passkeys were supported still means the password.
 
-What it means:
+### Checks before the key is used
 
-- The conversion is simple: `keyValue` is a base64url PKCS#8 key, `credentialId` is a UUID or `b64.` text.
-- Passkey sign-in must run in the private browser only. In a shared browser the agent could take the private key.
-- Not tested: a passkey created by a real Bitwarden client. The test builds the item itself, from the published client
-  source. This has to be checked before phase 2 ships.
-- Only ECDSA P-256 works. Newer clients also know ML-DSA keys; those are refused.
-- Keys with a counter above zero need the new counter written back, which a read-only client cannot do. Bitwarden creates
-  passkeys with counter 0.
-- Playwright 1.61 and later offers `context.credentials` for the same purpose. We do not need it: the protocol calls are
-  enough and avoid a Node.js dependency.
+These run before a browser starts:
+
+- The relying party id of the passkey must be the host of an allowed address, or a parent domain of one:
+  otherwise `passkey_mismatch`. The browser checks once more, for each request, that the page may use this id; it also knows
+  the public suffixes. Passkeys that a site uses across unrelated domains (related origins) are not supported.
+- The key must be ECDSA on P-256, in the fields of the item and in the key itself, with a use counter of 0, and there must be
+  one such passkey only: otherwise `unsupported_passkey`. A counter would have to be written back to the vault, which is
+  read only here. An unreadable counter is `bad_vault_data`.
+- An item without a passkey gives `no_passkey`.
+
+`find_items` tells whether an item has a passkey (`has_passkey`), and nothing about it.
+
+### Steps
+
+1. The private browser gets an empty authenticator, since many sites offer passkeys only when there is one. The page loads.
+2. If there is a passkey button, the user name is filled in where asked, and the button is pressed. If the page wants only a user
+   name, that is sent. If there is neither, the page is loaded once more: a page that asks by itself did so before the key was
+   there.
+3. The key goes in right before that step, and with it the network gate closes, as for a password.
+4. Chrome reports the first signature. The authenticator is then removed with the key. A page that wants a second signature, or
+   wants to create a new passkey, gets nothing.
+5. The authenticator is also removed when the sign-in fails or runs out of time. When a call is cancelled or Vaultusher is
+   killed, the private browser is killed. The key was only in its memory: a test searches the files it left behind.
+
+The signature is made with the counter 0 and marked as backed up, as Bitwarden clients do. Chrome would count up by itself. A
+site that compares counters would then refuse the next sign-in with the same passkey, also from Bitwarden.
+
+### Why only in the private browser
+
+Any DevTools client of a browser can call `WebAuthn.getCredentials` and **gets the private key**. In the agent's browser there
+is no authenticator of ours and no key; the tests look for it there.
+
+### Tried with a real Bitwarden client
+
+On 2026-12-23 the official browser extension 2026.11.2, connected to a throwaway Vaultwarden 1.38.0, created a passkey for a test
+site and stored it in a new item. Vaultusher signed in with it twice. The site saw the same flags (`1d`), counter (0) and user
+as in a signature made by the extension itself, and the extension could still sign in afterwards. This was done by hand and is
+not part of the test suite. Not tried: passkeys made by the mobile or desktop clients, and real web sites.
+
+### Limits
+
+- A script on the login page can ask for the one signature itself. The signature is valid only for this site and this challenge,
+  but whoever can send it to the site first gets the session. The gate stops that as far as it stops anything (section 6).
+- A site can ask for a signature more than once in the moment before the authenticator is removed.
+- The passkey button is found by its words ("passkey", "security key", "WebAuthn", "FIDO"), in English only.
+- Pages that ask by themselves work if they load without scripts from other origins, because the gate is closed when they are
+  loaded again.
+- A passkey as a second step after a password is not supported.
+- A start page that also shows a passkey button to signed-in users is taken for a refusal. Give `url` or store the address
+  of the login page.
+- Keys of other kinds, such as ML-DSA, are refused.
 
 ## 9. SSH keys (phase 3)
 
@@ -323,17 +363,24 @@ The end-to-end tests check that:
 - in the same cases no process of the private browser is left. Its directory is gone at once in
   the first case, and at the next start in the second.
 
+`tests/passkey.rs` does the same for passkeys, with a site that checks challenge, origin, relying party, flags, counter, user and
+signature: pages with a button, with the user name first, and that ask by themselves; keys that must be refused before a
+browser starts; a password rule on a passkey page and the reverse; a site that refuses; a site that wants more than one
+signature; a script that sends the signature elsewhere; a call that is cancelled or killed while the key is loaded; and an agent
+that looks for the key in its own browser.
+
 `tests/memory.rs` searches the memory of its own process for a secret after use. The gate, the check at the moment of filling
 in, the order of the last check, the base address, the WebSocket block, the WebRTC flag, the bare environment, the binding of
-the session to the connection, the allocator and the killing of the browser were each removed once to see that a
+the session to the connection, its end with the last tab, the check of the relying party, the removal of the key, the gate for
+passkeys, the counter, the flags, the allocator and the killing of the browser were each removed once to see that a
 test fails.
 
 The leak check for MCP output uses the same encoder list as the scrubber, so an encoding unknown to both would be missed.
 
 ## 13. Phases
 
-1. **Done:** workspace, stdio server, vault client, policy, sign-in with password and TOTP, tests, passkey experiment.
-2. Passkey sign-in; daemon; HTTP with required authentication; container image; idle lock; CI with
+1. **Done:** workspace, stdio server, vault client, policy, sign-in with password and TOTP, tests.
+2. **Done:** passkey sign-in. Next: daemon; HTTP with required authentication; container image; idle lock; CI with
    dependency and license checks; codes split over several boxes; login forms in frames.
 3. SSH agent; TLS files; attachments; approval by a person for chosen items.
 4. HTTP API and command line; Windows and macOS builds; outside security review before a stable release.

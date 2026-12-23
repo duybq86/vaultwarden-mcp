@@ -161,6 +161,20 @@ impl Binding {
         self.0.first().map(|r| &r.url)
     }
 
+    /// Whether a page at one of the origins may use a passkey of this relying party: its host is the relying party id or a
+    /// subdomain of it. That the id is not a public suffix such as `co.uk` is checked by the browser when a page asks.
+    #[must_use]
+    pub fn matches_rp(&self, rp_id: &str) -> bool {
+        let rp = rp_id.to_lowercase();
+        !rp.is_empty()
+            && self.0.iter().any(|r| match r.url.host() {
+                Some(Host::Domain(h)) => {
+                    h == rp || (rp.contains('.') && h.ends_with(&format!(".{rp}")))
+                }
+                _ => false, // WebAuthn knows no addresses
+            })
+    }
+
     /// Whether a cookie of this domain belongs to one of the allowed hosts.
     #[must_use]
     pub fn owns_cookie(&self, domain: &str) -> bool {
@@ -250,6 +264,27 @@ mod tests {
         ];
         let b = Binding::new(&uris, &["https://b.test".into(), "https://c.test".into()]);
         assert_eq!(b.origins(), ["https://b.test"]);
+    }
+
+    #[test]
+    fn relying_parties() {
+        let b = bind("https://login.a.test", UriMatch::Default);
+        for ok in ["login.a.test", "a.test", "A.test"] {
+            assert!(b.matches_rp(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "test",
+            ".a.test",
+            "b.test",
+            "x.login.a.test",
+            "in.a.test",
+            "https://a.test",
+        ] {
+            assert!(!b.matches_rp(bad), "{bad}");
+        }
+        assert!(bind("http://localhost:81", UriMatch::Default).matches_rp("localhost"));
+        assert!(!bind("http://127.0.0.1:81", UriMatch::Default).matches_rp("127.0.0.1"));
     }
 
     #[test]

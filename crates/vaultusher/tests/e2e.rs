@@ -560,6 +560,30 @@ async fn an_interrupted_hand_over_leaves_no_session() {
     }
 }
 
+/// A session lasts as long as the agent has a tab in it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser"]
+async fn closing_the_last_tab_ends_the_session() {
+    let w = world().await;
+    let (mut s, _) = w.server().await;
+    let r = w.login(&mut s, "/nomethod").await.unwrap();
+    let context = w.agent.contexts().await.remove(0);
+    let more = json!({"url": "about:blank", "browserContextId": context});
+    let call = |m: &'static str, p| w.agent.cdp.call(None, m, p);
+    let second = call("Target.createTarget", more).await.unwrap();
+    call("Target.closeTarget", json!({"targetId": r["target_id"]}))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(w.agent.contexts().await, [context], "another tab is open");
+    call("Target.closeTarget", second).await.unwrap();
+    w.assert_no_session().await;
+    // the server still works
+    let r = w.login(&mut s, "/nomethod").await;
+    assert_eq!(r.unwrap()["status"], "signed_in");
+    s.finish().await;
+}
+
 /// What the private browser is started with, and what a page can do besides requests.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser"]
