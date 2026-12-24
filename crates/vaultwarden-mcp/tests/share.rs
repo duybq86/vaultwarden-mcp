@@ -16,10 +16,22 @@ use signature::Verifier as _;
 use ssh_key::{Algorithm, EcdsaCurve, HashAlg, PrivateKey};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
+use vaultwarden_mcp::config::Config;
+use vaultwarden_mcp::service::Service;
 use vwclient::testkit::field;
 
 const NOWHERE: &str = "http://127.0.0.1:9";
 const RSA: Algorithm = Algorithm::Rsa { hash: None };
+
+/// A directory that nobody else can write to, whatever the umask is.
+fn private_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::Permissions::from_mode(0o700);
+    tempfile::Builder::new()
+        .permissions(mode)
+        .tempdir()
+        .unwrap()
+}
 
 fn share(dir: &Path) -> String {
     format!("[share]\ndirectory = {dir:?}\n")
@@ -92,7 +104,7 @@ async fn signs_only_sign_ins_at_listed_servers() {
         ssh_item("late", &pem(&other), &line(&other)),
     ])
     .await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let ids = &vault.ids;
     let rules = [
         share(dir.path()),
@@ -249,17 +261,27 @@ async fn signs_only_sign_ins_at_listed_servers() {
         &[19],
         &[22, 0, 0, 0, 0],
         &[27, 0, 0, 0, 1, b'x'],
-        &[13, 9],
         &[11, 1],
         &[0],
     ] {
         assert_eq!(c.ask(m).await, [5], "{m:?}");
+    }
+    // sign requests that are cut off, or have something behind them
+    let mut long = vec![13];
+    for part in [&blob(&ed)[..], &good] {
+        string(&mut long, part);
+    }
+    long.extend([0; 5]);
+    for m in [&[13u8][..], &[13, 9], &long[..long.len() - 2], &long] {
+        assert_eq!(c.ask(m).await, [5]);
+        refused.push("malformed");
     }
     // a message that is too long ends the connection
     c.0.write_all(&(1u32 << 20).to_be_bytes()).await.unwrap();
     let mut rest = [0; 8];
     let end = tokio::time::timeout(Duration::from_secs(5), c.0.read(&mut rest)).await;
     assert_eq!(end.expect("in time").unwrap(), 0);
+    refused.push("bad_length");
 
     let log = s.finish().await;
     refused.sort_unstable();
@@ -276,9 +298,120 @@ async fn signs_only_sign_ins_at_listed_servers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn signatures_at_the_same_time_do_not_exceed_max_uses() {
+    const ID: &[u8] = b"session-1-session-1-session-1-32";
+    let (key, host) = (make_key(RSA), make_key(Algorithm::Ed25519));
+    let vault = TestVault::with(&[ssh_item("rsa", &pem(&key), &line(&key))]).await;
+    let dir = private_dir();
+    let rules = share(dir.path()) + &ssh_rule(&vault.ids[0], &[&host], "max_uses = 5");
+    let mut s = Server::start_with(&vault, NOWHERE, &rules, MASTER).await;
+    let info = s.tool("ssh_agent_info", json!({})).await.unwrap();
+    let socket = info["socket"].as_str().unwrap();
+    let mut clients = Vec::new();
+    for _ in 0..15 {
+        let mut c = Client::new(socket).await;
+        assert!(c.bind(&host, &host, ID, 0).await);
+        clients.push(c);
+    }
+    let data = sign_in(ID, &key, "rsa-sha2-512", None);
+    // The vault is still closed. All requests are written before the first one can be answered.
+    let all = clients.iter_mut().map(|c| c.sign(&key, &data, 4));
+    let signed = futures_util::future::join_all(all).await;
+    assert_eq!(signed.iter().flatten().count(), 5);
+    drop(clients);
+    let log = s.finish().await;
+    let got = results(&log, "ssh_sign");
+    let count = |r: &str| got.iter().filter(|g| *g == r).count();
+    assert_eq!(
+        (count("signed"), count("no_uses_left"), got.len()),
+        (5, 10, 15)
+    );
+}
+
+/// Only what succeeds keeps the vault open: not listing keys, and not requests that are refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_requests_do_not_keep_the_vault_open() {
+    const ID: &[u8] = b"session-1-session-1-session-1-32";
+    let (key, host) = (make_key(Algorithm::Ed25519), make_key(Algorithm::Ed25519));
+    let vault = TestVault::with(&[
+        ssh_item("ed", &pem(&key), &line(&key)),
+        note("not a certificate", "hello"),
+    ])
+    .await;
+    let dir = private_dir();
+    let master = dir.path().join("master");
+    std::fs::write(&master, MASTER).unwrap();
+    std::fs::set_permissions(&master, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let text = format!(
+        "[vault]\nurl = {:?}\nemail = {:?}\nmaster_password_file = {master:?}\n[browser]\nexecutable = '/bin/false'\n\
+         cdp_endpoint = {NOWHERE:?}\n{}{}{}",
+        vault.url,
+        vault.email,
+        share(&dir.path().join("share")),
+        ssh_rule(&vault.ids[0], &[&host], ""),
+        tls_rule(&vault.ids[1], ""),
+    );
+    let s = Arc::new(Service::new(Config::parse(&text).unwrap()).unwrap());
+    let listener = s.open_share().unwrap().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+    let agent = tokio::spawn(vaultwarden_mcp::ssh::serve(Arc::clone(&s), listener));
+    let limit = Duration::from_millis(1500);
+    let l = Arc::clone(&s);
+    let locker = tokio::spawn(async move { l.lock_when_idle(limit).await });
+    let unlocked = || s.status()["vault_unlocked"] == true;
+    let socket = s.ssh_agent_info().unwrap()["socket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut silent = Client::new(&socket).await;
+    let since = std::time::Instant::now();
+    let mut c = Client::new(&socket).await;
+    assert!(c.bind(&host, &host, ID, 0).await);
+    let good = sign_in(ID, &key, "ssh-ed25519", None);
+    // the first question opens the vault
+    assert_eq!(c.keys().await, [blob(&key)]);
+    assert!(unlocked());
+    let mut locked = false;
+    for _ in 0..100 {
+        assert!(s.tls_export(&vault.ids[1]).await.is_err());
+        assert!(c.sign(&host, &good, 0).await.is_none());
+        assert!(c.sign(&key, b"text", 0).await.is_none());
+        assert_eq!(c.keys().await, [blob(&key)]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // the refused export opens it again, so stop there
+        if !unlocked() {
+            locked = true;
+            break;
+        }
+    }
+    assert!(locked, "refused requests kept it open");
+    // while it is locked, none of these opens it
+    assert!(c.sign(&host, &good, 0).await.is_none());
+    assert!(c.sign(&key, b"text", 0).await.is_none());
+    assert_eq!(c.keys().await, [blob(&key)]);
+    assert!(!unlocked());
+    // a good request does, and keeps it open
+    for _ in 0..5 {
+        assert!(c.sign(&key, &good, 0).await.is_some());
+        assert!(unlocked());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(unlocked(), "in use");
+    }
+    // a client that says nothing is sent away
+    let end = tokio::time::timeout(Duration::from_secs(20), silent.0.read_u8()).await;
+    assert!(end.expect("in time").is_err());
+    assert!(since.elapsed() >= Duration::from_secs(4));
+    agent.abort();
+    locker.abort();
+    s.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn without_a_rule_there_is_no_socket_and_no_file() {
     let vault = TestVault::with(&[note("n", "hello")]).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let mut s = Server::start_with(&vault, NOWHERE, &share(dir.path()), "Wrong-Master-5512").await;
     assert_eq!(entries(dir.path()), 0);
     let r = s.tool("ssh_agent_info", json!({})).await;
@@ -339,14 +472,14 @@ async fn exports_go_away_and_never_show_the_key() {
     ])
     .await;
     let ids = vault.ids.clone();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let soon = time::OffsetDateTime::now_utc() + time::Duration::seconds(12);
     let soon = soon
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
     let rules = [
         share(dir.path()),
-        tls_rule(&ids[0], "max_uses = 2"),
+        tls_rule(&ids[0], "max_uses = 3"),
         tls_rule(&ids[1], ""),
         tls_rule(&ids[2], ""),
         tls_rule(&ids[3], ""),
@@ -398,7 +531,6 @@ async fn exports_go_away_and_never_show_the_key() {
         .unwrap();
     assert_ne!(again["key_file"], r["key_file"]);
     for (id, want) in [
-        (&ids[0], "no_uses_left"),
         (&ids[1], "bad_tls_item"),
         (&ids[2], "bad_tls_item"),
         (&ids[3], "bad_tls_item"),
@@ -419,6 +551,15 @@ async fn exports_go_away_and_never_show_the_key() {
     }
     assert!(!short.parent().unwrap().exists(), "the rule has expired");
     assert!(file("key_file").exists());
+    // the path that was given out for one item never leads to the key of another
+    let later = s
+        .tool("tls_export", json!({"item_id": ids[0]}))
+        .await
+        .unwrap();
+    assert_ne!(later["key_file"].as_str(), short.to_str());
+    assert!(!short.exists());
+    let r = s.tool("tls_export", json!({"item_id": ids[0]})).await;
+    assert_eq!(r.unwrap_err(), "no_uses_left");
     let log = s.finish().await;
     assert!(log.contains("exported_files_removed"), "{log}");
     assert_eq!(entries(dir.path()), 0);
@@ -431,7 +572,7 @@ async fn a_signal_removes_the_files_and_so_does_the_next_start_after_a_kill() {
     let vault =
         TestVault::with(&[note("n", &format!("{}{}", cert.pem(), key.serialize_pem()))]).await;
     let id = &vault.ids[0];
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let rules = format!("{}{}", share(dir.path()), tls_rule(id, ""));
     for signal in ["TERM", "INT", "HUP"] {
         let mut s = Server::start_with(&vault, NOWHERE, &rules, MASTER).await;
@@ -451,6 +592,20 @@ async fn a_signal_removes_the_files_and_so_does_the_next_start_after_a_kill() {
     assert_eq!(entries(dir.path()), 1, "check removes nothing");
     s.run_again("serve").await;
     assert_eq!(entries(dir.path()), 0);
+
+    // the rule is gone at the next start, and somebody put a file next to the key
+    let mut s = Server::start_with(&vault, NOWHERE, &rules, MASTER).await;
+    let r = s.tool("tls_export", json!({"item_id": id})).await.unwrap();
+    let key_file = PathBuf::from(r["key_file"].as_str().unwrap());
+    let foreign = key_file.with_file_name("note");
+    std::fs::write(&foreign, "x").unwrap();
+    s.kill_hard().await;
+    let text = std::fs::read_to_string(s.config_file()).unwrap();
+    let (before, _) = text.split_once("[[allow]]").unwrap();
+    std::fs::write(s.config_file(), before).unwrap();
+    s.run_again("serve").await;
+    assert!(!key_file.exists() && foreign.exists());
+    assert_eq!(entries(key_file.parent().unwrap()), 1);
 }
 
 /// A server that asks for a certificate of `ca` and answers with "hello".
@@ -507,7 +662,7 @@ async fn curl_signs_in_with_an_exported_certificate() {
         note("n", &format!("{}{}", cert.pem(), key.serialize_pem()))
     };
     let vault = TestVault::with(&[item(&ca), item(&stranger)]).await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let rules = [
         share(dir.path()),
         tls_rule(&vault.ids[0], ""),
@@ -567,7 +722,7 @@ struct Sshd {
 
 impl Sshd {
     async fn start(host: &PrivateKey, users: &[&PrivateKey]) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let file = |name: &str, text: &str| {
             let p = dir.path().join(name);
             let mut f = std::fs::File::create(&p).unwrap();
@@ -688,7 +843,7 @@ async fn ssh_and_git_sign_in() {
     )
     .unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_dir();
     let mut rules = share(dir.path());
     rules += &ssh_rule(&ids[0], &[&host], "max_uses = 5");
     for id in &ids[1..] {

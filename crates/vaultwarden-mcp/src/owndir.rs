@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustix::fs::{FlockOperation, OFlags, flock};
@@ -10,7 +10,7 @@ use rustix::fs::{FlockOperation, OFlags, flock};
 /// The name of the lock file.
 pub const LOCK: &str = "lock";
 /// Its name until it is locked and complete.
-const NEW_LOCK: &str = "lock.new";
+pub const NEW_LOCK: &str = "lock.new";
 /// Making a directory takes milliseconds. One that is unfinished for this long was given up.
 const UNFINISHED: Duration = Duration::from_secs(600);
 
@@ -19,17 +19,23 @@ pub struct Kind {
     pub prefix: &'static str,
     /// The content of the lock file. It tells our directories from others that happen to have the same name.
     pub mark: &'static [u8],
-    /// Whether an entry with this name can be ours. A directory with anything else in it is left alone.
+    /// Whether an entry with this name can be ours. [`Kind::sweep`] leaves a directory with anything else in it alone.
     pub holds: fn(&str) -> bool,
 }
 
-/// The metadata of a private directory of this user.
+/// The metadata of a directory of this user.
 fn ours(dir: &Path) -> Option<std::fs::Metadata> {
     use std::os::unix::fs::MetadataExt as _;
     let me = rustix::process::geteuid().as_raw();
     std::fs::symlink_metadata(dir)
         .ok()
-        .filter(|m| m.is_dir() && m.uid() == me && m.mode() & 0o077 == 0)
+        .filter(|m| m.is_dir() && m.uid() == me)
+}
+
+/// Whether nobody else may use it.
+fn private(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    m.mode() & 0o077 == 0
 }
 
 impl Kind {
@@ -62,7 +68,7 @@ impl Kind {
             .file_name()
             .and_then(|n| n.to_str()?.strip_prefix(self.prefix))
             .is_some_and(|r| r.len() == 6 && r.bytes().all(|b| b.is_ascii_alphanumeric()));
-        if random && ours(dir).as_ref().is_some_and(old) {
+        if random && ours(dir).is_some_and(|m| private(&m) && old(&m)) {
             let _ = std::fs::remove_dir(dir); // fails if there is anything in it
         }
     }
@@ -90,33 +96,51 @@ impl Kind {
         }
         // Only now: a file without the mark may be one that its maker is about to lock.
         flock(&lock, FlockOperation::NonBlockingLockExclusive).ok()?;
-        let only_ours = std::fs::read_dir(dir).ok()?.all(|e| {
-            e.is_ok_and(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n == name || (self.holds)(n))
+        Some(lock)
+    }
+
+    /// The directories that were made by [`Kind::make`] and that nobody uses any more, whatever is in them by now. The file holds
+    /// the lock of its directory.
+    pub fn dead(&self, base: &Path) -> Vec<(PathBuf, File)> {
+        self.all(base)
+            .filter_map(|dir| {
+                let lock = [LOCK, NEW_LOCK]
+                    .iter()
+                    .find_map(|n| self.abandoned(&dir, n))?;
+                Some((dir, lock))
             })
-        });
-        only_ours.then_some(lock)
+            .collect()
+    }
+
+    fn all(&self, base: &Path) -> impl Iterator<Item = PathBuf> {
+        std::fs::read_dir(base)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(self.prefix))
+            .map(|e| e.path())
+    }
+
+    /// Whether nothing is in a directory but what belongs there.
+    fn only_ours(&self, dir: &Path) -> bool {
+        let known = |n: &str| [LOCK, NEW_LOCK].contains(&n) || (self.holds)(n);
+        ours(dir).as_ref().is_some_and(private)
+            && std::fs::read_dir(dir).is_ok_and(|mut d| {
+                d.all(|e| e.is_ok_and(|e| e.file_name().to_str().is_some_and(known)))
+            })
     }
 
     /// Removes directories whose Vaultwarden MCP was killed before it could do so.
     pub fn sweep(&self, base: &Path) {
-        for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
-            if !e.file_name().to_string_lossy().starts_with(self.prefix) {
-                continue;
-            }
-            let dir = e.path();
-            // The mark is written under the lock. So a file that has it and is not locked belongs to a dead process, also under
-            // its first name.
-            if let Some(_lock) = [LOCK, NEW_LOCK]
-                .iter()
-                .find_map(|n| self.abandoned(&dir, n))
-            {
+        // The mark is written under the lock. So a file that has it and is not locked belongs to a dead process, also under
+        // its first name.
+        for (dir, _lock) in self.dead(base) {
+            if self.only_ours(&dir) {
                 let _ = std::fs::remove_dir_all(&dir);
-            } else {
-                self.sweep_empty(&dir);
             }
+        }
+        for dir in self.all(base) {
+            self.sweep_empty(&dir);
         }
     }
 }

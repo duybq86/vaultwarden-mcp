@@ -15,6 +15,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 
 use crate::error::{AgentError, Result};
+use crate::guard::Guard;
 use crate::service::Service;
 
 const REQUEST_IDENTITIES: u8 = 11;
@@ -27,8 +28,10 @@ const SUCCESS: u8 = 6;
 
 const MAX_MESSAGE: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 16;
-/// How long a client may stay silent. `ssh` closes its connection when the sign-in is over.
-const SILENCE: Duration = Duration::from_secs(120);
+/// How long a client may stay silent: before its first message, which `ssh` sends at once, and later, while the server
+/// thinks. `ssh` closes its connection when the sign-in is over.
+const FIRST: Duration = Duration::from_secs(5);
+const SILENCE: Duration = Duration::from_secs(30);
 
 /// Why a signature was refused. For the log: a client only learns that it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,11 +81,52 @@ pub fn host_key(line: &str) -> Option<KeyData> {
     known.then(|| k.key_data().clone())
 }
 
-/// A private key of an item.
-pub struct Key {
-    private: PrivateKey,
-    /// The public key as it is in messages.
+/// A public key that belongs to a private one of an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Public {
+    key: KeyData,
+    /// The key as it is in messages.
     pub blob: Vec<u8>,
+}
+
+impl Public {
+    /// The key as one line, without a comment.
+    ///
+    /// # Errors
+    /// [`AgentError::UnsupportedSshKey`].
+    pub fn line(&self) -> Result<String> {
+        PublicKey::from(self.key.clone())
+            .to_openssh()
+            .map_err(|_| AgentError::UnsupportedSshKey)
+    }
+
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        fingerprint(&self.key)
+    }
+
+    /// The signature algorithm that the flags of a request ask for.
+    fn algorithm(&self, flags: u32) -> std::result::Result<Algorithm, Refusal> {
+        if self.key.algorithm() == Algorithm::Ed25519 {
+            return Ok(Algorithm::Ed25519);
+        }
+        let hash = match flags {
+            2 => HashAlg::Sha256,
+            4 => HashAlg::Sha512,
+            _ => return Err(Refusal::Sha1),
+        };
+        Ok(Algorithm::Rsa { hash: Some(hash) })
+    }
+}
+
+/// A private key of an item.
+pub struct Key(PrivateKey);
+
+/// The exact length of an RSA key. The library rounds it up to bytes.
+fn bits(k: &ssh_key::private::RsaKeypair) -> usize {
+    let n = k.public().n().as_bytes();
+    n.first()
+        .map_or(0, |b| n.len() * 8 - b.leading_zeros() as usize)
 }
 
 impl Key {
@@ -90,64 +134,44 @@ impl Key {
     ///
     /// # Errors
     /// [`AgentError::UnsupportedSshKey`] for anything but Ed25519 and RSA with 2048 to 8192 bits, and with a passphrase.
-    pub fn parse(pem: &[u8]) -> Result<Self> {
+    pub fn read(pem: &[u8]) -> Result<Self> {
         let no = AgentError::UnsupportedSshKey;
         let stored = PrivateKey::from_openssh(pem.trim_ascii()).map_err(|_| no)?;
         let ok = match stored.key_data() {
             ssh_key::private::KeypairData::Ed25519(_) => true,
-            ssh_key::private::KeypairData::Rsa(k) => (2048..=8192).contains(&k.key_size()),
+            ssh_key::private::KeypairData::Rsa(k) => (2048..=8192).contains(&bits(k)),
             _ => false,
         };
-        if !ok {
-            return Err(no);
-        }
-        let public = stored.public_key().key_data();
-        // The file holds the public key twice, and nothing says that either belongs to the private one. A signature does.
-        let probe = b"vaultwarden-mcp key check";
-        let signed: Signature = stored.key_data().try_sign(probe).map_err(|_| no)?;
-        public.verify(probe, &signed).map_err(|_| no)?;
-        let blob = public.encode_vec().map_err(|_| no)?;
-        Ok(Key {
-            private: stored,
-            blob,
-        })
+        ok.then_some(Key(stored)).ok_or(no)
     }
 
-    /// The public key as one line, without a comment.
+    /// Its public key. The file holds that twice, and nothing says that either belongs to the private one. A signature does, which
+    /// takes a while with RSA.
     ///
     /// # Errors
     /// [`AgentError::UnsupportedSshKey`].
-    pub fn public_line(&self) -> Result<String> {
-        PublicKey::from(self.private.public_key().key_data().clone())
-            .to_openssh()
-            .map_err(|_| AgentError::UnsupportedSshKey)
+    pub fn public(&self) -> Result<Public> {
+        let no = AgentError::UnsupportedSshKey;
+        let key = self.0.public_key().key_data();
+        let probe = b"vaultwarden-mcp key check";
+        let signed: Signature = self.0.key_data().try_sign(probe).map_err(|_| no)?;
+        key.verify(probe, &signed).map_err(|_| no)?;
+        Ok(Public {
+            key: key.clone(),
+            blob: key.encode_vec().map_err(|_| no)?,
+        })
     }
 
+    /// The signature as it is in messages.
     #[must_use]
-    pub fn fingerprint(&self) -> String {
-        fingerprint(self.private.public_key().key_data())
-    }
-
-    /// The signature algorithm that the flags of a request ask for.
-    fn algorithm(&self, flags: u32) -> std::result::Result<Algorithm, Refusal> {
-        match self.private.key_data() {
-            ssh_key::private::KeypairData::Rsa(_) => match flags {
-                2 => Ok(HashAlg::Sha256),
-                4 => Ok(HashAlg::Sha512),
-                _ => Err(Refusal::Sha1),
-            }
-            .map(|h| Algorithm::Rsa { hash: Some(h) }),
-            _ => Ok(Algorithm::Ed25519),
-        }
-    }
-
-    fn sign(&self, algorithm: &Algorithm, data: &[u8]) -> Option<Signature> {
-        match (self.private.key_data(), algorithm) {
+    pub fn sign(&self, algorithm: &Algorithm, data: &[u8]) -> Option<Vec<u8>> {
+        let signature: Option<Signature> = match (self.0.key_data(), algorithm) {
             (ssh_key::private::KeypairData::Rsa(k), Algorithm::Rsa { hash: Some(h) }) => {
                 (k, Some(*h)).try_sign(data).ok()
             }
             (k, _) => k.try_sign(data).ok(),
-        }
+        };
+        signature?.encode_vec().ok()
     }
 }
 
@@ -234,7 +258,7 @@ enum Binding {
 /// A request to sign.
 pub struct Request<'a> {
     pub key: &'a [u8],
-    data: &'a [u8],
+    pub data: &'a [u8],
     flags: u32,
 }
 
@@ -247,44 +271,20 @@ impl<'a> Request<'a> {
         r.is_finished().then_some(Request { key, data, flags })
     }
 
-    /// Checks the request against the session. The answer signs exactly what was checked.
+    /// Checks the request against the session, and returns the algorithm to sign with.
     ///
     /// # Errors
     /// [`Refusal::Sha1`], [`Refusal::NotASignIn`].
     pub fn check(
         &self,
-        key: &'a Key,
+        key: &Public,
         session: &Session,
-    ) -> std::result::Result<Checked<'a>, Refusal> {
+    ) -> std::result::Result<Algorithm, Refusal> {
         let algorithm = key.algorithm(self.flags)?;
         if key.blob != self.key || !session.is_sign_in(self.data, self.key, algorithm.as_str()) {
             return Err(Refusal::NotASignIn);
         }
-        Ok(Checked {
-            key,
-            data: self.data,
-            algorithm,
-        })
-    }
-}
-
-/// A request that passed the checks.
-pub struct Checked<'a> {
-    key: &'a Key,
-    data: &'a [u8],
-    algorithm: Algorithm,
-}
-
-impl Checked<'_> {
-    #[must_use]
-    pub fn algorithm(&self) -> &str {
-        self.algorithm.as_str()
-    }
-
-    /// The signature as it is in messages.
-    #[must_use]
-    pub fn sign(&self) -> Option<Vec<u8>> {
-        self.key.sign(&self.algorithm, self.data)?.encode_vec().ok()
+        Ok(algorithm)
     }
 }
 
@@ -319,6 +319,7 @@ async fn answer(service: &Service, binding: &mut Binding, message: &[u8]) -> Vec
         }
         SIGN_REQUEST => {
             let Some(request) = Request::parse(body) else {
+                refused_unread("malformed");
                 return failed;
             };
             let session = match binding {
@@ -352,19 +353,30 @@ async fn answer(service: &Service, binding: &mut Binding, message: &[u8]) -> Vec
     }
 }
 
+/// The log line of a request that could not be read.
+fn refused_unread(result: &str) {
+    Guard::new().log(
+        "ssh_sign",
+        serde_json::json!({"item": null, "result": result}),
+    );
+}
+
 async fn connection(service: &Service, mut stream: UnixStream) -> std::io::Result<()> {
     let mut binding = Binding::None;
+    let mut patience = FIRST;
     loop {
         let read = async {
             let n = stream.read_u32().await? as usize;
             if n == 0 || n > MAX_MESSAGE {
+                refused_unread("bad_length"); // whatever was asked
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
             let mut message = vec![0; n];
             stream.read_exact(&mut message).await?;
             Ok::<_, std::io::Error>(message)
         };
-        let message = tokio::time::timeout(SILENCE, read).await??;
+        let message = tokio::time::timeout(patience, read).await??;
+        patience = SILENCE;
         let mut out = Vec::new();
         put(&mut out, &answer(service, &mut binding, &message).await);
         tokio::time::timeout(SILENCE, stream.write_all(&out)).await??;
@@ -388,5 +400,23 @@ pub async fn serve(service: Arc<Service>, listener: UnixListener) {
             let _ = connection(&service, stream).await;
             drop(place);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ssh_key::LineEnding;
+    use ssh_key::private::RsaKeypair;
+
+    #[test]
+    fn rsa_keys_have_at_least_2048_bits() {
+        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        for (size, good) in [(2041, false), (2047, false), (2048, true)] {
+            let k = RsaKeypair::random(&mut rng, size).unwrap();
+            assert_eq!(bits(&k), size);
+            let pem = PrivateKey::from(k).to_openssh(LineEnding::LF).unwrap();
+            assert_eq!(Key::read(pem.as_bytes()).is_ok(), good, "{size}");
+        }
     }
 }

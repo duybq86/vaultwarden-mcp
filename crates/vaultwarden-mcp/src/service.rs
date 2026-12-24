@@ -5,11 +5,12 @@ use std::sync::{OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::Mutex;
 use url::Url;
-use vwclient::ItemType;
+use vwclient::{ItemType, Secret};
 
 use crate::browser;
 use crate::cdp::Page;
@@ -21,8 +22,8 @@ use crate::guard::Guard;
 use crate::login::Login;
 use crate::origin::Binding;
 use crate::passkey::{self, Authenticator};
-use crate::share::Share;
-use crate::ssh::{self, Key, Refusal, Request, Session};
+use crate::share::{self, Share};
+use crate::ssh::{self, Key, Public, Refusal, Request, Session};
 use crate::tls::Pair;
 use crate::vault::Vault;
 
@@ -41,23 +42,47 @@ pub struct Service {
     sign_in: Mutex<()>,
     /// Set once the program runs, if a rule needs it.
     share: OnceLock<Share>,
+    ssh: std::sync::Mutex<Known>,
     activity: std::sync::Mutex<Activity>,
 }
 
-/// Calls that are running, and the end of the last one.
+/// What is known about the SSH keys, by item id. Only public parts, so it stays when the vault is locked.
+#[derive(Default)]
+struct Known {
+    keys: HashMap<String, (Option<[u8; 32]>, Result<Public>)>,
+    /// All rules were looked at once.
+    complete: bool,
+}
+
+/// Runs slow arithmetic away from the threads that serve connections.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| AgentError::BadVaultData)
+}
+
+/// Calls that are running, and when the vault was last used.
 struct Activity {
     running: u32,
     last: Instant,
 }
 
-/// One running call.
-struct Busy<'a>(&'a Service);
+/// One running call. The vault stays open for the idle time after a call that had success, and after one that opened it. Refused
+/// calls do not extend that, so nobody can keep the vault open with them.
+struct Busy<'a> {
+    service: &'a Service,
+    was_open: bool,
+    success: bool,
+}
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        let mut a = self.0.activity();
+        let opened = !self.was_open && self.service.vault.is_unlocked();
+        let mut a = self.service.activity();
         a.running -= 1;
-        a.last = Instant::now();
+        if self.success || opened {
+            a.last = Instant::now();
+        }
     }
 }
 
@@ -81,6 +106,7 @@ impl Service {
             uses: std::sync::Mutex::default(),
             sign_in: Mutex::default(),
             share: OnceLock::new(),
+            ssh: std::sync::Mutex::default(),
             activity: std::sync::Mutex::new(Activity {
                 running: 0,
                 last: Instant::now(),
@@ -101,10 +127,14 @@ impl Service {
 
     fn busy(&self) -> Busy<'_> {
         self.activity().running += 1;
-        Busy(self)
+        Busy {
+            service: self,
+            was_open: self.vault.is_unlocked(),
+            success: false,
+        }
     }
 
-    /// Locks the vault whenever no call ran for this long. Never returns.
+    /// Locks the vault whenever it was not used for this long. Never returns.
     pub async fn lock_when_idle(&self, limit: Duration) {
         loop {
             let wait = {
@@ -146,6 +176,7 @@ impl Service {
             return Ok(None);
         };
         if !wants(Action::SshSign) && !wants(Action::TlsExport) {
+            share::sweep(&cfg.directory); // there may have been a rule before
             return Ok(None);
         }
         let failed = |e: std::io::Error| format!("cannot use share.directory: {e}");
@@ -224,7 +255,7 @@ impl Service {
     /// # Errors
     /// Errors of the vault.
     pub async fn find_items(&self, query: &str) -> Result<Value> {
-        let _busy = self.busy();
+        let mut busy = self.busy();
         let q = query.trim().to_lowercase();
         let mut found = Vec::new();
         if self.cfg.allow.is_empty() {
@@ -259,6 +290,7 @@ impl Service {
         }
         let more = found.len() > MAX_FOUND;
         found.truncate(MAX_FOUND);
+        busy.success = true;
         Ok(json!({"items": found, "more": more}))
     }
 
@@ -267,13 +299,14 @@ impl Service {
     /// # Errors
     /// See [`AgentError`].
     pub async fn web_login(&self, id: &str, url: Option<&str>) -> Result<Value> {
-        let _busy = self.busy();
+        let mut busy = self.busy();
         // Lives as long as this call, and the secrets in it too.
         let guard = Guard::new();
         let r = self
             .try_login(id, url, &guard)
             .await
             .map(|v| guard.clean(v));
+        busy.success = r.is_ok();
         // Only an id that is in the configuration is logged: anything else is text chosen by the caller.
         let known = self.cfg.rule(id).map(|r| r.item.as_str());
         guard.log(
@@ -378,16 +411,61 @@ impl Service {
         }))
     }
 
+    fn known(&self) -> std::sync::MutexGuard<'_, Known> {
+        self.ssh.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The public key of a stored key. Worked out once for each content, since that takes a signature.
+    async fn public_key(&self, item: &str, pem: Result<Secret>) -> Result<Public> {
+        let digest = pem
+            .as_ref()
+            .ok()
+            .map(|p| <[u8; 32]>::from(Sha256::digest(p.expose())));
+        if let Some((d, key)) = self.known().keys.get(item)
+            && d.is_some()
+            && *d == digest
+        {
+            return key.clone();
+        }
+        let key = match pem {
+            Ok(p) => blocking(move || Key::read(p.expose())?.public()).await?,
+            Err(e) => Err(e),
+        };
+        let entry = (digest, key.clone());
+        self.known().keys.insert(item.to_owned(), entry);
+        key
+    }
+
     /// Each key with a rule for the SSH agent, or why it cannot be used.
-    async fn ssh_keys(&self) -> Result<Vec<(&AllowRule, Result<Key>)>> {
+    async fn read_ssh_keys(&self) -> Result<Vec<(&AllowRule, Result<Public>)>> {
         let mut out = Vec::new();
         for rule in self.rules(Action::SshSign) {
-            let Some(item) = self.vault.item(&rule.item).await? else {
-                continue;
-            };
-            out.push((rule, self.vault.ssh_key(&item)));
+            if let Some(item) = self.vault.item(&rule.item).await? {
+                let key = self.public_key(&rule.item, self.vault.ssh_key(&item)).await;
+                out.push((rule, key));
+            } else {
+                self.known().keys.remove(&rule.item);
+            }
         }
+        self.known().complete = true;
         Ok(out)
+    }
+
+    /// The same for clients of the socket. While the vault is locked they get what was read last, so that asking does not open it.
+    async fn ssh_keys(&self) -> Result<Vec<(&AllowRule, Public)>> {
+        if !self.vault.is_unlocked() {
+            let known = self.known();
+            if known.complete {
+                let key = |r: &AllowRule| known.keys.get(&r.item)?.1.clone().ok();
+                let rules = self.rules(Action::SshSign);
+                return Ok(rules.filter_map(|r| Some((r, key(r)?))).collect());
+            }
+        }
+        let keys = self.read_ssh_keys().await?;
+        Ok(keys
+            .into_iter()
+            .filter_map(|(r, k)| Some((r, k.ok()?)))
+            .collect())
     }
 
     /// The public keys of the SSH agent, for `ssh_identities`.
@@ -395,10 +473,10 @@ impl Service {
     /// # Errors
     /// Errors of the vault.
     pub async fn ssh_identities(&self) -> Result<Value> {
-        let _busy = self.busy();
+        let mut busy = self.busy();
         let mut out = Vec::new();
-        for (rule, key) in self.ssh_keys().await? {
-            let line = key.and_then(|k| Ok((k.public_line()?, k.fingerprint())));
+        for (rule, key) in self.read_ssh_keys().await? {
+            let line = key.and_then(|k| Ok((k.line()?, k.fingerprint())));
             out.push(match line {
                 Ok((line, fingerprint)) => json!({
                     "item_id": rule.item,
@@ -409,6 +487,7 @@ impl Service {
                 Err(e) => json!({"item_id": rule.item, "usable": false, "error": e.code()}),
             });
         }
+        busy.success = true;
         Ok(json!({"identities": out}))
     }
 
@@ -438,7 +517,7 @@ impl Service {
             .into_iter()
             .filter(|(r, _)| self.usable(r).is_ok())
             .filter(|(r, _)| session.is_none_or(|s| lists(r, s)))
-            .filter_map(|(r, k)| Some((r.item.clone(), k.ok()?.blob)))
+            .map(|(r, k)| (r.item.clone(), k.blob))
             .collect())
     }
 
@@ -448,10 +527,11 @@ impl Service {
         request: &Request<'_>,
         session: Option<&Session>,
     ) -> Option<Vec<u8>> {
-        let _busy = self.busy();
+        let mut busy = self.busy();
         let mut line =
             json!({"item": null, "host_key": session.map(|s| ssh::fingerprint(&s.host))});
         let r = self.try_ssh_sign(request, session, &mut line).await;
+        busy.success = r.is_ok();
         line["result"] = json!(r.as_ref().map_or_else(|e| e.code(), |_| "signed"));
         Guard::new().log("ssh_sign", line);
         r.ok()
@@ -467,19 +547,27 @@ impl Service {
         let keys = self.ssh_keys().await?;
         let (rule, key) = keys
             .iter()
-            .filter_map(|(r, k)| Some((r, k.as_ref().ok()?)))
             .find(|(_, k)| k.blob == request.key)
             .ok_or(Refusal::NotAllowed)?;
         line["item"] = json!(rule.item);
         if !lists(rule, session) {
             return Err(Refusal::HostNotListed);
         }
-        let checked = request.check(key, session)?;
-        line["algorithm"] = json!(checked.algorithm());
+        let algorithm = request.check(key, session)?;
+        line["algorithm"] = json!(algorithm.as_str());
         self.usable(rule)?;
+        // Only now the vault has to be open. The key in it may have changed since it was last read.
+        let item = self.vault.item(&rule.item).await?;
+        let item = item.ok_or(Refusal::NotAllowed)?;
+        let pem = self.vault.ssh_key(&item)?;
+        let copy = Secret::from_slice(pem.expose());
+        if self.public_key(&rule.item, Ok(copy)).await?.blob != request.key {
+            return Err(Refusal::NotAllowed);
+        }
         self.take_use(rule)?;
-        checked
-            .sign()
+        let data = request.data.to_vec();
+        blocking(move || Key::read(pem.expose()).ok()?.sign(&algorithm, &data))
+            .await?
             .ok_or(Refusal::Other(AgentError::UnsupportedSshKey))
     }
 
@@ -488,9 +576,10 @@ impl Service {
     /// # Errors
     /// See [`AgentError`].
     pub async fn tls_export(&self, id: &str) -> Result<Value> {
-        let _busy = self.busy();
+        let mut busy = self.busy();
         let guard = Guard::new();
         let r = self.try_export(id, &guard).await.map(|v| guard.clean(v));
+        busy.success = r.is_ok();
         let known = self.cfg.rule(id).map(|r| r.item.as_str());
         guard.log(
             "tls_export",
@@ -516,24 +605,24 @@ impl Service {
                 AgentError::MissingField => AgentError::BadTlsItem,
                 e => e,
             })?;
-        let pair = Pair::parse(notes.expose())?;
+        let pair = blocking(move || Pair::parse(notes.expose())).await??;
         guard.protect(pair.key.as_bytes(), "tls key");
-        let share = self.share.get().ok_or(AgentError::ExportFailed)?;
+        let files_of_run = self.share.get().ok_or(AgentError::ExportFailed)?;
         let until = OffsetDateTime::now_utc() + EXPORT_TIME;
         let until = rule.expiry().map_or(until, |e| e.min(until));
         let until = until.replace_nanosecond(0).unwrap_or(until);
         self.usable(rule)?;
         self.take_use(rule)?;
         let files = [
-            ("cert.pem", pair.certificates.as_bytes()),
-            ("key.pem", pair.key.as_bytes()),
+            (share::CERTIFICATE, pair.certificates.as_bytes()),
+            (share::KEY, pair.key.as_bytes()),
         ];
-        let dir = share
+        let dir = files_of_run
             .write(&files, until)
             .map_err(|_| AgentError::ExportFailed)?;
         Ok(json!({
-            "certificate_file": dir.join("cert.pem"),
-            "key_file": dir.join("key.pem"),
+            "certificate_file": dir.join(share::CERTIFICATE),
+            "key_file": dir.join(share::KEY),
             "removed_at": until.format(&Rfc3339).unwrap_or_default(),
         }))
     }

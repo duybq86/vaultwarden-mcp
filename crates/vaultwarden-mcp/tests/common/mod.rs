@@ -429,6 +429,11 @@ impl Server {
         assert!(end.expect("in time").unwrap().success());
     }
 
+    /// The configuration, for the next run.
+    pub fn config_file(&self) -> PathBuf {
+        self.dir.path().join("config.toml")
+    }
+
     /// Runs the program again in the same place, with nothing to do: `check` or `serve`.
     pub async fn run_again(&self, command: &str) {
         let st = Command::new(env!("CARGO_BIN_EXE_vaultwarden-mcp"))

@@ -296,13 +296,22 @@ no tool needs them. When the client hangs up, a running sign-in is cancelled.
 
 ### Idle lock
 
-After `idle_lock_minutes` (default 15) without a call, the daemon locks the vault. The next call unlocks again, without asking anybody.
+After `idle_lock_minutes` (default 15) without use, the daemon locks the vault. The next call that needs it unlocks again, without asking
+anybody.
+
+- **What counts as use:** a call that succeeds, and one that opens the vault. A call that is refused does not extend the time, and
+  neither does a program that lists the keys of the SSH agent. The vault is never locked in the middle of a call.
+- **SSH:** the socket stays while the vault is locked. A program that lists the keys gets the public keys as they were last read, and requests
+  that would be refused are refused without opening the vault. A sign-in that is allowed opens it. Only the first question after the start
+  opens the vault in any case, because the keys are not known before.
+- **TLS:** exported files are not touched by the lock. They go when their own time is over (section 10).
 
 - **Wiped:** the vault key, the keys of organizations, the access and refresh tokens and the API secret are overwritten. The synced
   items, which are kept encrypted, are freed, and the allocator overwrites what it frees. The master password is not kept after an
   unlock in any case.
 - **Not covered:** stack and registers, swap, copies in the kernel (network buffers, file cache), keys of open TLS connections to the
-  vault, and the account's e-mail address.
+  vault, the account's e-mail address, and the public SSH keys with a SHA-256 of the stored
+  private ones.
 - **Not touched:** the master password file, the session tokens on the side of the vault server, and the signed-in sessions in the
   agent's browser.
 
@@ -543,7 +552,8 @@ host_keys = ["ssh-ed25519 AAAA... git.example.com"]
 
 ### Which keys
 
-Items of the type "SSH key": the private key in OpenSSH format, without a passphrase, Ed25519 or RSA with 2048 to 8192 bits. Others
+Items of the type "SSH key": the private key in OpenSSH format, without a passphrase, Ed25519 or RSA with 2048 to 8192 bits, counted
+exactly. Others
 (ECDSA, DSA, security keys, certificates) are listed with the code `unsupported_ssh_key` and never used. The public key is worked out from the private
 one; the copy in the item is not trusted. RSA signs with SHA-256 or SHA-512, and a request for SHA-1 is refused.
 
@@ -560,7 +570,8 @@ So a program with access to the socket cannot sign a file, a Git commit or a sig
 cannot pass the request on to a listed one, because the session id differs. Agent forwarding (`ssh -A`) does not work, and neither do programs
 that send no binding: OpenSSH before 8.9 and most SSH libraries. Servers that show a host certificate are not supported.
 
-Every sign request writes one log line with item, fingerprint of the server key, algorithm and result. The user name in the request is text
+Every sign request writes one log line with item, fingerprint of the server key, algorithm and result, also one that cannot be read
+(`malformed`). So does a message with an impossible length (`bad_length`), which ends the connection. The user name in the request is text
 chosen by the caller, so it is not logged. The caller of the protocol only learns that it failed.
 
 ### Limits of the SSH agent
@@ -571,7 +582,10 @@ chosen by the caller, so it is not logged. The caller of the protocol only learn
   key of its own for the agent, and limit it on the server (deploy key, `restrict,command=...`).
 - `max_uses` starts anew with each run.
 - A listed server sees everything done in the session.
-- A client that asks for the keys opens a locked vault, as a call of a tool does.
+- The first client that asks for the keys opens the vault, and so does each allowed sign-in when it is locked. While it is locked,
+  clients see the keys as they were last read. A key that was changed in the vault since then is not used: the sign-in fails once, and the
+  next one sees the new key. `ssh_identities` reads them again at any time.
+- 16 connections at a time. One that sends nothing is closed after 5 s, and after 30 s of silence later on.
 
 `ssh-agent-lib` was the plan and was not taken: the version that fits our crates is a release candidate, reads messages without a limit of
 their size, and writes them to a log. Three kinds of message are enough, on top of `ssh-key` for keys and signatures.
@@ -585,15 +599,16 @@ Servers and tools expect certificate and key as files. `tls_export(item_id)` wri
 **A secure note, with everything in its notes field, as PEM: the certificate, then the intermediate certificates, then the private key.** For example
 the output of `cat fullchain.pem privkey.pem`. The rule says `actions = ["tls_export"]`.
 
-- Exactly one private key, without a passphrase (PKCS#8, PKCS#1 or SEC1), which has to belong to the first certificate. Anything else gives
-  `bad_tls_item`, and nothing is written. Text outside the PEM blocks is not written to the files.
+- Exactly one private key, without a passphrase (PKCS#8, PKCS#1 or SEC1), which has to belong to the first certificate. Every
+  certificate has to be readable as one. Any other PEM block, such as a second key, one with a passphrase, or `EC PARAMETERS`, gives
+  `bad_tls_item`, and nothing is written. Text outside the PEM blocks is ignored and not written to the files.
 - **Not custom fields:** the clients keep them on one line, which breaks PEM. **Not attachments:** the vault client here does not read them yet.
 - Vaultwarden takes notes up to 10,000 characters after encryption, which is about 7,400 before. ECDSA keys and chains fit easily; an RSA key with 4096 bits
   and a chain may not.
 
 ### Where the files go
 
-Into a new directory for each call, inside the directory of this run (below), as `cert.pem` and `key.pem`, mode 0600. The agent
+Into a new directory for each call, inside the directory of this run (below), whose path is never used again in that run, as `cert.pem` and `key.pem`, mode 0600. The agent
 cannot choose a path. A file that exists is never opened, let alone overwritten, and no symbolic link is followed: files and directories are made
 new, relative to an open directory.
 
@@ -604,7 +619,8 @@ its certificate once, at its start, is not disturbed. One that reads it again ne
 
 - **Whoever can read the files has the private key**, also after they are gone. An agent with a shell and the same user can read them. This is weaker than
   everything else here: use it only for certificates made for the agent, with a short life, and never for the key of a public server.
-- After `kill -9` the files stay until the next start. On `tmpfs` they are gone after a restart of the machine at the latest. Removing a file does
+- After `kill -9` the files stay until the next start with the same `[share] directory`, also when no rule needs it any more. **If you remove
+  `[share]` or change its directory after a crash, remove the old directory by hand**: the program no longer knows it. On `tmpfs` they are gone after a restart of the machine at the latest. Removing a file does
   not overwrite the disk, so the directory should be on `tmpfs`.
 - Copies made by others are not found.
 
@@ -612,7 +628,15 @@ its certificate once, at its start, is not disturbed. One that reads it again ne
 
 `[share] directory` is the one place where Vaultwarden MCP leaves something for other programs. Without this section there is none, and a rule with
 `ssh_sign` or `tls_export` is refused at start. It is made with mode 0700 if it is missing. In it, each run makes a directory of its own with a random name and mode 0700, so two runs do not meet. The tools
-give the paths. At the start, directories of runs that were killed are removed, recognised as described in section 6.
+give the paths.
+
+`directory` has to belong to the user of the program or to root, and group and others must not be able to write to it; otherwise the program
+does not start. Its parent directories are not checked.
+
+At the start, the directories of runs that were killed are cleaned, recognised by their lock file as described in section 6. Certificates, keys and
+the socket are removed one by one, whatever else is there. Files that others put next to them stay, and with them the directory; the log says
+`foreign_files_left`. When a file cannot be removed, the log says `exported_files_not_removed`, and it is tried again: every second while
+the program runs, and at the next start.
 
 After it is made, the directory of the run is only used through an open handle. Somebody who can write to `directory` can put
 another one in its place. That misleads the agent, but not Vaultwarden MCP.
@@ -675,10 +699,11 @@ passed on to a real browser. By hand, on 2026-12-24: the MCP SDK for TypeScript 
 
 `tests/share.rs` checks the SSH agent and the TLS export. With messages made by hand: no binding, a wrong, forwarded or second one, servers and keys
 that are not listed, the id of another session, data that is no sign-in or a changed one, SHA-1, expired and used-up rules, messages of any
-other kind, and one log line for each. With a temporary `sshd`: `ssh` and `git` sign in with Ed25519 and RSA, not at a server that is not listed, a
+other kind, and one log line for each. Of fifteen requests at the same time with `max_uses = 5`, five are signed. Refused requests do not keep the
+vault open, and do not open it once it is locked. With a temporary `sshd`: `ssh` and `git` sign in with Ed25519 and RSA, not at a server that is not listed, a
 forwarded agent shows no key, and `ssh-keygen` gets no signature for a file. With a temporary server that asks for a certificate: `curl` gets in with exported
 files, and not with those of another issuer. The files have mode 0600 and go away when the rule expires, on `TERM`, `INT` and `HUP`, and after
-`kill -9` at the next start. That links are not followed and nothing is overwritten is tested in `share.rs` itself.
+`kill -9` at the next start, also when the rule is gone and somebody put a file next to them. That no path is used twice, that links are not followed and nothing is overwritten is tested in `share.rs` itself.
 
 `scripts/container.sh` builds the image and runs `deploy/compose.yaml` with a fake shop, an attacker and a throwaway Vaultwarden.
 The login page sends out what is typed through WebTransport, WebRTC over TCP and name lookups, by name and by address. With the

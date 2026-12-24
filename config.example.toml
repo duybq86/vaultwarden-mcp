@@ -37,7 +37,8 @@ cdp_endpoint = "http://127.0.0.1:9222"
 # idle_lock_minutes = 15
 
 # Only for the actions ssh_sign and tls_export: where the socket of the SSH agent and exported files go, on a file system in
-# memory if possible. It is made if it is missing. Each run makes a private directory of its own in it.
+# memory if possible. It is made if it is missing. Each run makes a private directory of its own in it. One that other users can write
+# to is refused.
 # [share]
 # directory = "/run/user/1000/vaultwarden-mcp"
 

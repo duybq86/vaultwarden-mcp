@@ -11,7 +11,6 @@ use vwclient::{
 use crate::config::{VaultConfig, read_checked, read_secret};
 use crate::error::{AgentError, Result};
 use crate::guard::Guard;
-use crate::ssh::Key;
 
 const FRESH: Duration = Duration::from_secs(60);
 
@@ -193,16 +192,15 @@ impl Vault {
         Ok(keys)
     }
 
-    /// The private key of an SSH key item.
+    /// The private key of an SSH key item, as it is stored.
     ///
     /// # Errors
     /// [`AgentError::UnsupportedSshKey`], [`AgentError::BadVaultData`].
-    pub fn ssh_key(&self, item: &ItemRef) -> Result<Key> {
-        let pem = self.client.ssh_private_key(item).map_err(|e| match e {
+    pub fn ssh_key(&self, item: &ItemRef) -> Result<Secret> {
+        self.client.ssh_private_key(item).map_err(|e| match e {
             Error::NotFound => AgentError::UnsupportedSshKey,
             e => map(e),
-        })?;
-        Key::parse(pem.expose())
+        })
     }
 
     /// The user name: filled into the form, but not treated as a secret.

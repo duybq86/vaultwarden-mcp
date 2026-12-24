@@ -73,7 +73,7 @@ Vaultwarden MCP aims to keep secrets out of an agent's context, transcripts and 
 - **The site:** the site and every script on its login page see the password. They can send it out in ways Vaultwarden MCP does not see (WebTransport, WebRTC over TCP, name lookups, and maybe others we do not know), or put a changed copy of it into a cookie or a page the agent then sees.
 - **Passkeys:** only P-256 keys without a use counter, which is what Bitwarden clients create today. The site has to show a passkey button, ask for the user name first, or ask by itself when the page loads. Two limits to know: [frames that the page fills itself](docs/design.md#steps-of-a-passkey-sign-in) can ask for the passkey too, and [the number of signatures has no hard limit](docs/design.md#limits-of-passkeys).
 - **SSH:** whoever can open the socket can sign in at the listed servers while Vaultwarden MCP runs, as any account there that accepts the key. Use a key made for the agent, and limit it on the server.
-- **TLS files:** whoever can read an exported key file has the key, for good. An agent with a shell and the same user can. Use only certificates made for the agent, with a short life. After `kill -9` the files stay until the next start.
+- **TLS files:** whoever can read an exported key file has the key, for good. An agent with a shell and the same user can. Use only certificates made for the agent, with a short life. After `kill -9` the files stay until the next start with the same `[share]` directory; if you remove or change that setting, remove the old directory yourself.
 - **The session:** an agent can do everything the signed-in account can do.
 
 Before you use it:
