@@ -1,0 +1,196 @@
+# Vaultusher and the browser of one agent, in one pod. An example: names, hosts and the image are placeholders.
+#
+# Before you apply it:
+# 1. Put deploy/seccomp.json on every node that may run the pod, as /var/lib/kubelet/seccomp/profiles/vaultusher.json.
+#    It is Docker's own profile plus three calls that Chrome's sandbox and the network filter need (docs/design.md, section 7).
+#    Without the file the pod does not start.
+# 2. Fill in the Secret, better with the tool you use for secrets than in this file. With an empty token Vaultusher does not start.
+# 3. Fill in the ConfigMap.
+# 4. Check that your cluster enforces NetworkPolicy. Some network plugins ignore it.
+#
+# Run one of these for each agent: all callers of one Vaultusher share its rules and its browser. After a change of the
+# ConfigMap or the Secret, restart the pod.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vaultusher
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vaultusher
+  namespace: vaultusher
+type: Opaque
+stringData:
+  master-password: ""
+  token: "" # openssl rand -hex 32
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vaultusher
+  namespace: vaultusher
+data:
+  config.toml: |
+    [vault]
+    url = "https://vault.example.com"
+    email = "agent@example.com"
+    master_password_file = "/run/secrets/vaultusher/master-password"
+
+    [browser]
+    executable = "/opt/google/chrome/chrome"
+    cdp_endpoint = "http://127.0.0.1:9222"
+    confine_network = true
+
+    [daemon]
+    listen = "0.0.0.0:8787"
+    token_file = "/run/secrets/vaultusher/token"
+    address = "vaultusher.vaultusher.svc:8787"
+
+    [[allow]]
+    item = "00000000-0000-4000-8000-000000000001"
+    actions = ["web_login"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vaultusher
+  namespace: vaultusher
+spec:
+  # Not more: a session lives in the browser of one pod.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vaultusher
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vaultusher
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: Localhost
+          localhostProfile: profiles/vaultusher.json
+      containers:
+        - name: vaultusher
+          image: registry.example.com/vaultusher:0.1.0
+          ports:
+            - name: http
+              containerPort: 8787
+          readinessProbe:
+            tcpSocket:
+              port: http
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 3Gi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/vaultusher, readOnly: true}
+            - {name: secrets, mountPath: /run/secrets/vaultusher, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+            - {name: shm, mountPath: /dev/shm}
+        # The agent's browser. Its DevTools port is open on the loopback interface of the pod only. Agents reach it through
+        # Vaultusher, with the token. It gets neither the configuration nor the secrets.
+        - name: agent-browser
+          image: registry.example.com/vaultusher:0.1.0
+          args:
+            - /opt/google/chrome/chrome
+            - --headless=new
+            - --remote-debugging-port=9222
+            - --user-data-dir=/tmp/profile
+            - --password-store=basic
+            - --no-first-run
+            - about:blank
+          securityContext: *locked
+          resources:
+            requests: {cpu: 100m, memory: 512Mi}
+            limits: {memory: 3Gi}
+          volumeMounts:
+            - {name: browser-tmp, mountPath: /tmp}
+            - {name: browser-shm, mountPath: /dev/shm}
+      volumes:
+        - name: config
+          configMap:
+            name: vaultusher
+        - name: secrets
+          secret:
+            secretName: vaultusher
+            defaultMode: 0440
+        # In memory, and not shared between the containers.
+        - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 1Gi}}
+        - {name: shm, emptyDir: {medium: Memory, sizeLimit: 512Mi}}
+        - {name: browser-tmp, emptyDir: {medium: Memory, sizeLimit: 1Gi}}
+        - {name: browser-shm, emptyDir: {medium: Memory, sizeLimit: 512Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vaultusher
+  namespace: vaultusher
+spec:
+  selector:
+    app.kubernetes.io/name: vaultusher
+  ports:
+    - name: http
+      port: 8787
+      targetPort: http
+---
+# In: only pods with the label of an agent. Out: name service, and public web addresses for the agent's browser. This judges the pod
+# as a whole; the private browser has a filter of its own.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vaultusher
+  namespace: vaultusher
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vaultusher
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              vaultusher.example.com/agent: "true"
+      ports:
+        - {protocol: TCP, port: 8787}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+        - ipBlock:
+            cidr: ::/0
+            except: ["fc00::/7", "fe80::/10"]
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: TCP, port: 80}
+    # A vault inside the cluster or on a private address needs a rule of its own:
+    # - to:
+    #     - ipBlock: {cidr: 192.0.2.10/32}
+    #   ports:
+    #     - {protocol: TCP, port: 443}
