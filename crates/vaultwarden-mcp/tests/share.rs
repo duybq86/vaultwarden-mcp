@@ -257,7 +257,9 @@ async fn signs_only_sign_ins_at_listed_servers() {
     }
     // a message that is too long ends the connection
     c.0.write_all(&(1u32 << 20).to_be_bytes()).await.unwrap();
-    assert_eq!(c.0.read(&mut [0; 8]).await.unwrap(), 0);
+    let mut rest = [0; 8];
+    let end = tokio::time::timeout(Duration::from_secs(5), c.0.read(&mut rest)).await;
+    assert_eq!(end.expect("in time").unwrap(), 0);
 
     let log = s.finish().await;
     refused.sort_unstable();
