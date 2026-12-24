@@ -89,7 +89,8 @@ fn to_cdp(p: &Passkey) -> Result<Value> {
 }
 
 /// How many reported signatures are let through. One sign-in gives one report or two (see [`Cdp::signatures`]), and the two
-/// cases look the same. So a page that is quick enough can get a second signature out.
+/// cases look the same. So a page that is quick enough can get a second signature out. This limits the requests the gate sees; it
+/// does not limit how often the authenticator signs.
 const SIGNATURES: u64 = 2;
 const SETTLE: Duration = Duration::from_millis(20);
 

@@ -245,17 +245,23 @@ pub fn login_item(name: &str, uri: &str) -> Item {
     }
 }
 
+/// A program that stands in for the browser and runs this script.
+pub fn stand_in(dir: &std::path::Path, script: &str) -> PathBuf {
+    let program = dir.join("browser");
+    std::fs::write(&program, format!("#!/bin/bash\n{script}\n")).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    program
+}
+
 /// A program that stands in for the browser. It runs the browser and copies every command it gets into `log`.
 pub fn recording_browser(dir: &std::path::Path) -> (PathBuf, PathBuf) {
-    let (program, log) = (dir.join("browser"), dir.join("commands"));
+    let log = dir.join("commands");
     let script = format!(
-        "#!/bin/bash\nexec '{}' \"$@\" 3< <(exec tee '{}' <&3)\n",
+        "exec '{}' \"$@\" 3< <(exec tee '{}' <&3)",
         browser_program().display(),
         log.display()
     );
-    std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-    (program, log)
+    (stand_in(dir, &script), log)
 }
 
 /// The real program, spoken to over its standard input and output.

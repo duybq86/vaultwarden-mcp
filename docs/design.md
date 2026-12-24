@@ -34,7 +34,7 @@ transcript, MCP results, error texts or logs.
 | An injected agent uses its browser tools to steal the password | Yes, if it has no shell of the same user (limit 1) |
 | A look-alike site | Yes |
 | The login form or a redirect of the real site sends the password to another host | Yes, by the network gate |
-| Third-party scripts on the login page copy the input to another host | In part: web requests, WebSockets and UDP are blocked; name lookups and WebRTC over TCP are not (section 6) |
+| Third-party scripts on the login page copy the input to another host | In part: the requests the network gate sees, WebSockets and WebRTC over UDP are blocked; WebTransport, WebRTC over TCP and its name lookups are not, and there may be other ways (section 6) |
 | An injected agent misuses the signed-in session | **No** |
 | The real site is compromised, or puts the secret into its own pages or cookies | **No** |
 | A hostile process of the same operating system user | **No** |
@@ -164,8 +164,13 @@ it. Anything else stays. They are removed by `serve` and before a sign-in; `chec
 
 ### Network gate
 
+The gate lowers the risk. **It is not a network boundary**: it stops what DevTools shows it, and Chrome has ways to the network
+that DevTools does not show. The list below holds those we know. There may be more, and a new version of Chrome can add some. The
+real boundary is a network filter outside the browser that lets only the item's hosts through; it is planned with the container
+(phase 2). Until then, add rules only for sites whose login pages and their scripts you trust.
+
 Checking the form is not enough: a server can answer the POST with a 307 or 308 redirect, and the browser then sends the
-password on. So the browser holds back every request until Vaultusher has judged it (DevTools `Fetch`, enabled on the
+password on. So the browser holds back the requests that DevTools `Fetch` covers until Vaultusher has judged them (enabled on the
 browser and not on the tab). Before the first secret is written, everything passes. After that:
 
 - requests to origins other than those of the item are stopped; a stopped document also ends the sign-in;
@@ -175,22 +180,29 @@ We tested which requests pass through the gate in Chrome 159: redirects, frames,
 and service workers do. Enabled on the tab only, it missed popups and shared and service workers. WebSockets never pass
 through it, so the private browser cannot open any: a proxy setting sends them to a closed port.
 
-Ways to the network that are not requests, measured in the same Chrome with a local STUN and TURN listener and Chrome's own
-network log:
+Ways to the network that the gate does not see, measured in the same Chrome with local servers for each and Chrome's own network
+log:
 
 | Way | State |
 |---|---|
 | WebRTC over UDP (STUN, peers) | Off, by `--webrtc-ip-handling-policy=disable_non_proxied_udp` |
 | `dns-prefetch`, `preconnect` | Off; Chrome ignores them in an in-memory context |
-| Pages fetched ahead of time (speculation rules) | Off, by the preference `network_prediction_options`. Without it they go to any host, with any address, and the gate does not see them |
+| Pages fetched ahead of time (speculation rules) | Off, by the preference `network_prediction_options`. A policy of the machine can override it, so the value in effect is read at each start of the browser; if it is not "never", or cannot be read, the call fails with `unsafe_browser` |
+| Fetches named by an answer "103 Early Hints" | Off, by `--disable-http2`: Chrome uses such answers with HTTP/2 and HTTP/3 only. HTTP/3 is turned off as well (`--disable-quic`), but was not tested. The preference above has no effect here |
+| WebTransport | **Open.** Its UDP packets reached a server of another origin, also with `--disable-quic`, and we found no flag that turns it off |
 | WebRTC to a TURN server over TCP, and the name lookup for it | **Open.** No flag or policy we found turns it off |
 
-A hostile script on the login page can use the open way to send out what is typed. Closing it needs a boundary outside the
-browser: a network namespace or a filtering proxy that lets only the item's hosts through. That is not part of phase 1. Until
-then, add rules only for sites whose login pages and their scripts you trust.
+The old `<link rel=prerender>` ignores the preference too. Its page and what that page loads did pass the gate; it is turned off
+anyway (`NoStatePrefetchHoldback`).
+
+A hostile script on the login page can use the open ways to send out what is typed.
+
+That a policy overrides the preference, and that the check sees it, was tried by hand with a policy file in a container. The test
+suite changes the preference instead, since a policy needs root.
 
 Consequences: a site that signs in through another host needs that host as a URI in the item. Third-party scripts that load
-after the password was typed are missing, which can break some sites. HTTP proxies are not supported.
+after the password was typed are missing, which can break some sites. HTTP proxies are not supported, nor are sites that only
+speak HTTP/2 or HTTP/3.
 
 ### What is handed over
 
@@ -290,17 +302,20 @@ refused with `bad_vault_data`; the official browser extension stores a counter o
    document that was checked is still there and no other one is on its way.
 4. While the key is in, the gate holds back every document for the tab, both the request and the answer. If the address is
    outside the rules, the key is taken out first. Then the page may load; it finds no key.
-5. After a signature, the gate holds back every request until the key and then the authenticator are removed. The key goes
+5. After a signature, the gate holds back the requests it sees until the key and then the authenticator are removed. The key goes
    first, and the empty authenticator stays for 20 ms: Chrome does not report a signature that ends while its authenticator is
-   being removed, and the limit below depends on the reports. So a site that has received a signature cannot get another one,
-   or create a new passkey.
+   being removed, and the limit below depends on the reports. A site that gets the signature through the gate can then not ask
+   for another one, or create a new passkey.
 6. When the sign-in fails, runs out of time or is cancelled, or when Vaultusher is killed, the private browser is killed. The key
    was only in its memory: a test searches the files it left behind. There is no command to remove the key in these cases,
    since waiting for its answer could exceed the time limit. The limit counts from the first page, not from the start of the
    browser.
 
 The authenticator belongs to the whole tab, so frames need a rule of their own: the gate adds a `Permissions-Policy` header to
-every document. It lets only the tab itself ask for a passkey, whatever the page grants its frames.
+every document that comes through it. A frame loaded from the network can then not ask for a passkey, whatever the page grants it.
+This does **not** cover frames without an answer of their own. Frames with `about:blank`, `srcdoc` or a `blob:` address that a
+page fills itself follow the policy of that page: in the tab's own page they can ask, and got a signature in our test. They hold
+only what a script of the page put there, and that script could ask itself.
 
 ### Values we assume
 
@@ -325,9 +340,11 @@ not part of the test suite. Not tried: passkeys made by the mobile or desktop cl
 
 ### Limits
 
-- **One signature is not guaranteed.** A quick page can ask again before it sends the first signature. Chrome reports a
-  sign-in with a list of credentials twice, so Vaultusher cannot tell two reports from two signatures: up to two can be sent.
-  With more, none is sent and the call fails with `request_blocked`.
+- **The number of signatures has no hard limit.** The authenticator signs whatever the page asks until the key is out, so a
+  quick page can hold several signatures. What is limited are the requests the gate sees: it lets them go when Chrome reported one
+  or two signatures, and stops them all with `request_blocked` when it reported more. It is not one, since Chrome reports a
+  sign-in with a list of credentials twice. The limit depends on Chrome's reports, and does not hold for the ways past the gate
+  (section 6).
 - **Addresses are checked for documents, not for scripts.** A page inside an "exact" rule can change its shown address without
   loading anything. Frames and pages of the same origin can call each other's functions. An "exact" rule therefore does not
   protect against another page of the same origin that already runs code in the tab.
@@ -375,7 +392,8 @@ The end-to-end tests check that:
 - the password, the TOTP seed, codes and the master password appear nowhere in MCP output or logs, in any encoding the
   scrubber knows;
 - foreign origins, forms that point to one (also through `<base>`) and `get` forms are refused before anything is filled in;
-- a page fetched ahead of time does not carry a copy of the input away;
+- a page fetched ahead of time does not carry a copy of the input away, the hints of an answer 103 fetch nothing, and a browser
+  that may fetch ahead is not used;
 - 307 and 308 redirects, a redirect after the sign-in, and a script that puts the password into an address are stopped. The
   attacker's server records every request and receives none; the same for a page that copies its input through fetch,
   beacon, image, WebSocket and worker;
@@ -391,7 +409,7 @@ The end-to-end tests check that:
 `tests/passkey.rs` does the same for passkeys, with a site that checks challenge, origin, relying party, flags, counter, user and
 signature: pages with a button, with the user name first, and that ask by themselves; keys that must be refused before a
 browser starts; a password rule on a passkey page and the reverse; a site that refuses; a site that wants more signatures; a
-script that sends the signature elsewhere; frames that ask; pages outside an "exact" rule, reached by a button, by a navigation
+script that sends the signature elsewhere; frames that ask, and those that are known to get a signature; pages outside an "exact" rule, reached by a button, by a navigation
 that was already under way, ahead of time, and through a service worker; a session that does not work in the agent's browser;
 a call that runs out of time, breaks off, is cancelled or killed, each with proof that the key was loaded; and an agent that
 looks for the key in its own browser.
@@ -400,7 +418,7 @@ looks for the key in its own browser.
 in, the order of the last check, the base address, the WebSocket block, the WebRTC flag, the bare environment, the binding of
 the session to the connection, its end with the last tab, the check of the relying party, the removal of the key, the gate for
 passkeys, the counter, the flags, the checks of documents, frames and service workers, the limit of signatures, the block on
-fetching ahead, the allocator and the killing of the browser were each removed once to see that a
+fetching ahead, its check at the start, the block on HTTP/2 and on the old prerender, the allocator and the killing of the browser were each removed once to see that a
 test fails.
 
 The leak check for MCP output uses the same encoder list as the scrubber, so an encoding unknown to both would be missed.
@@ -410,5 +428,7 @@ The leak check for MCP output uses the same encoder list as the scrubber, so an 
 1. **Done:** workspace, stdio server, vault client, policy, sign-in with password and TOTP, tests.
 2. **Done:** passkey sign-in. Next: daemon; HTTP with required authentication; container image; idle lock; CI with
    dependency and license checks; codes split over several boxes; login forms in frames.
+   Also to do: a network filter outside the browser; more tests of response headers, links and popups as ways past the gate; a
+   directory whose `lock.new` has no mark, because the process was killed between making and marking the file, is never removed.
 3. SSH agent; TLS files; attachments; approval by a person for chosen items.
 4. HTTP API and command line; Windows and macOS builds; outside security review before a stable release.

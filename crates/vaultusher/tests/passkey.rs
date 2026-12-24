@@ -253,6 +253,20 @@ fn site(r: &Req, p: &Party, evil: &str) -> Resp {
              <button onclick='frames[0].postMessage(1, \"*\"); frames[1].postMessage(1, \"*\")'>Sign in with a passkey</button>
              <script>onmessage = e => fetch('/frame-' + e.data, {{method: 'POST'}})</script>"
         )),
+        // the same with frames that have no answer of their own
+        ("GET", "/inside") => {
+            let make = match r.query.as_str() {
+                "srcdoc" => "f.srcdoc = page",
+                "blob" => "f.src = URL.createObjectURL(new Blob([page], {type: 'text/html'}))",
+                _ => "f.onload = () => { f.onload = null; f.contentDocument.write(page) }",
+            };
+            html(&format!(
+                "<button onclick='frames[0].postMessage(1, \"*\")'>Sign in with a passkey</button><script>
+                 onmessage = e => fetch('/frame-' + e.data, {{method: 'POST'}});
+                 const page = {}, f = document.createElement('iframe'); {make}; document.body.append(f)</script>",
+                json!(format!("{SCRIPT}{FRAME}")).to_string().replace("</", "<\\/")
+            ))
+        }
         ("GET", "/frame") => html(FRAME),
         // signs in, but the session does not work: the root shows its passkey button again
         ("GET", "/lost") => html(
@@ -575,6 +589,25 @@ async fn passkey_is_not_there_for_frames() {
     let log = w.party.log();
     let asked = log.iter().filter(|l| *l == "POST /frame-NotAllowedError");
     assert_eq!(asked.count(), 2, "{log:?}");
+    s.finish().await;
+}
+
+/// A known limit: frames without an answer from the network are part of the page that made them, which could ask itself.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser"]
+async fn passkey_is_there_for_frames_the_page_fills_itself() {
+    let w = world().await;
+    let mut s = w.server().await;
+    for kind in ["blank", "srcdoc", "blob"] {
+        let r = w.login(&mut s, GOOD, &format!("/inside?{kind}")).await;
+        assert_eq!(r.unwrap_err(), "passkey_rejected", "{kind}");
+        let log = w.party.log();
+        assert!(
+            log.contains(&"POST /frame-signed".into()),
+            "{kind}: {log:?}"
+        );
+        w.party.log.lock().unwrap().clear();
+    }
     s.finish().await;
 }
 

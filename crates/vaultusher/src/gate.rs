@@ -1,9 +1,9 @@
-//! The network gate of the private browser. The browser holds back every request (redirects, frames, popups and workers
-//! included) until it is judged here. From the moment the first secret is written into a page, requests may only go to the
+//! The network gate of the private browser. The browser holds back the requests that DevTools shows (redirects, frames, popups and
+//! workers included) until it is judged here. From the moment the first secret is written into a page, requests may only go to the
 //! origins of the item, and no address may contain a secret.
 //!
-//! WebSockets, WebRTC and pages fetched ahead of time do not pass the gate. The private browser is started so that it cannot open WebSockets, send
-//! UDP or fetch ahead. WebRTC over TCP stays open (docs/design.md, section 6).
+//! Some ways to the network do not pass the gate. The private browser is started with those turned off that can be, but WebRTC
+//! over TCP and WebTransport stay open. So the gate lowers the risk; it is not a network boundary (docs/design.md, section 6).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -136,7 +136,8 @@ impl<'a> Gate<'a> {
                 answer && !redirect,
                 p["responseHeaders"].as_array(),
             ) {
-                // Only the tab itself may ask for a passkey: no frame, whatever the page allows it.
+                // No frame that comes from the network may ask for a passkey, whatever the page allows it. Frames without
+                // an answer of their own (`about:blank`, `srcdoc`, `blob:`) follow the page they are in.
                 let mut h = h.clone();
                 let who = if top { "(self)" } else { "()" };
                 h.push(json!({"name": "Permissions-Policy",

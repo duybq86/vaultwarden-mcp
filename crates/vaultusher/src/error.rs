@@ -62,6 +62,10 @@ pub enum AgentError {
     NavigationFailed,
     #[error("the browser could not be reached or started")]
     BrowserUnavailable,
+    #[error(
+        "a setting or policy of this machine lets the browser fetch pages ahead of time, or this could not be checked; the sign-in was not started"
+    )]
+    UnsafeBrowser,
     #[error("the browser refused a command")]
     BrowserCommand,
     #[error("the vault could not be unlocked; the operator has to check the configuration")]
@@ -99,6 +103,7 @@ impl AgentError {
             Self::Timeout => "timeout",
             Self::NavigationFailed => "navigation_failed",
             Self::BrowserUnavailable => "browser_unavailable",
+            Self::UnsafeBrowser => "unsafe_browser",
             Self::BrowserCommand => "browser_command",
             Self::UnlockFailed => "unlock_failed",
             Self::VaultUnavailable => "vault_unavailable",

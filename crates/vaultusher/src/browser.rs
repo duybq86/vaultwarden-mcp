@@ -202,7 +202,8 @@ fn abandoned(dir: &Path, name: &str) -> Option<File> {
 
 /// The profile of a private browser: empty but for one preference, which stops the browser from fetching pages ahead of time.
 /// Such requests (speculation rules) go past the network gate, with whatever a page puts into the address, and the page
-/// they bring can then be shown without a request. 2 means never. Command line switches for the same had no effect.
+/// they bring can then be shown without a request. 2 means never. Command line switches for the same had no effect. A policy
+/// of the machine wins over this value: see [`never_fetches_ahead`].
 fn make_profile(dir: &Path) -> std::io::Result<PathBuf> {
     let profile = dir.join(PROFILE);
     std::fs::create_dir_all(profile.join("Default"))?;
@@ -263,7 +264,7 @@ impl Private {
     /// Starts it with the user agent of the agent's browser, since some sites tie a session to it.
     ///
     /// # Errors
-    /// [`AgentError::BrowserUnavailable`].
+    /// [`AgentError::BrowserUnavailable`], or [`AgentError::UnsafeBrowser`] when it may fetch pages ahead of time.
     pub async fn launch(cfg: &BrowserConfig, user_agent: &str) -> Result<Private> {
         use command_fds::{CommandFdExt as _, FdMapping};
         use rustix::pipe::{PipeFlags, pipe_with};
@@ -295,6 +296,13 @@ impl Private {
                 "--disable-component-update",
                 "--disable-extensions",
                 "--disable-sync",
+                // The answer "103 Early Hints" makes Chrome fetch any address past the network gate. It does so for HTTP/2
+                // and HTTP/3 only, unless the first of these features is on. The second one stops `<link rel=prerender>`,
+                // which ignores the preference in `make_profile`.
+                "--disable-http2",
+                "--disable-quic",
+                "--disable-features=EnableEarlyHintsOnHttp11",
+                "--enable-features=NoStatePrefetchHoldback",
                 "--password-store=basic",
                 "--use-mock-keychain",
                 // http and https connect directly. Everything else, which is WebSockets, goes to a port where nothing
@@ -333,12 +341,44 @@ impl Private {
             pipe::Receiver::from_owned_fd(our_in).map_err(|_| gone)?,
         );
         let context = new_context(&cdp).await.map_err(|_| gone)?;
+        if !never_fetches_ahead(&cdp).await {
+            return Err(AgentError::UnsafeBrowser);
+        }
         Ok(Private {
             cdp,
             context,
             _process: process,
         })
     }
+}
+
+/// Asks the browser whether the preference of [`make_profile`] is in effect. Only its settings pages can tell the value that
+/// counts after policies; this one is the smallest. No answer counts as a no.
+async fn never_fetches_ahead(cdp: &Cdp) -> bool {
+    let ask = async {
+        let page = Page::open(cdp, None).await?;
+        page.navigate("chrome://settings/strings.m.js").await?;
+        let mut value = Value::Null;
+        for _ in 0..200 {
+            let r = page
+                .call(
+                    "Runtime.evaluate",
+                    json!({"awaitPromise": true, "returnByValue": true, "expression":
+                        "globalThis.chrome?.settingsPrivate?.getPref('net.network_prediction_options').then(p => p.value)"}),
+                )
+                .await;
+            // fails, or gives nothing, while the page is still on its way
+            value = r.map_or(Value::Null, |r| r["result"]["value"].clone());
+            if !value.is_null() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cdp.call(None, "Target.closeTarget", json!({"targetId": page.target}))
+            .await?;
+        Ok::<_, AgentError>(value == json!(2))
+    };
+    ask.await.unwrap_or(false)
 }
 
 /// The user agent string of a browser.

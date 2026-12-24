@@ -34,5 +34,10 @@ command-fds = { version = "0.3", features = ["tokio"] }
 rustix = { version = "1", features = ["fs", "pipe", "process"] }
 
 [dev-dependencies]
+bytes = "1"
+h2 = "0.4"
+http = "1"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+rcgen = "0.14"
+tokio-rustls = "0.26"
 vwclient = { path = "../vwclient", features = ["testkit"] }

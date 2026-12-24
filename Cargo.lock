@@ -2367,9 +2367,13 @@ name = "vaultusher"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bytes",
  "command-fds",
  "futures-util",
+ "h2",
+ "http",
  "p256",
+ "rcgen",
  "rustix",
  "scrub",
  "serde",
@@ -2379,6 +2383,7 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "toml",
  "url",
