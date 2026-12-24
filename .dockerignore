@@ -3,6 +3,7 @@
 !Cargo.toml
 !Cargo.lock
 !crates
+!scripts/licenses.sh
 !LICENSE-APACHE
 !LICENSE-MIT
 !NOTICE

@@ -11,7 +11,8 @@ The agent asks to sign in to a vault item. Vaultwarden MCP checks that the page 
 ## What works
 
 - MCP server with six tools, `status`, `find_items`, `web_login`, `ssh_identities`, `ssh_agent_info`, `tls_export`: over stdio, or over HTTP with a token (`vaultwarden-mcp daemon`), which also locks the vault when it is idle
-- Container image, Docker Compose file and Kubernetes example. There, a filtering proxy is the only way out for each of the two browsers. The sign-in gets to host and port of the item, and before the secret goes in also to the hosts the rule lists. The agent's browser gets to public addresses and to private ones you list, and never to an address that the name of the vault leads to
+- A small container image without a browser, for a server that agents reach over HTTPS, and a Kubernetes example that shares one host name with the vault
+- A second image with Chrome, with a Docker Compose file and another Kubernetes example. There, a filtering proxy is the only way out for each of the two browsers. The sign-in gets to host and port of the item, and before the secret goes in also to the hosts the rule lists. The agent's browser gets to public addresses and to private ones you list, and never to an address that the name of the vault leads to
 - Web sign-in with a password and one-time code, in a separate browser that opens no port and is not offered to the agent; only session cookies are then handed to the agent's browser, in a private window that closes when Vaultwarden MCP stops
 - Web sign-in with a passkey stored in the item, for items whose rule says `passkey_login`; the private key stays in the separate browser and is removed after its use
 - **Odoo 19 and 20 without a second browser:** with `site = "odoo"` in the rule, Vaultwarden MCP signs in over HTTP by itself (password, one-time code or passkey) and puts only the session cookie into the agent's browser. No script of the page runs near the password. The agent's browser is one with a DevTools port, or the one built into Orca
@@ -68,17 +69,25 @@ It needs `ssh` from OpenSSH 8.9 or later. It does not sign commits or files, and
 
 In Docker, the agent needs the same directory and the same numeric user: [deploy/compose.share.yaml](deploy/compose.share.yaml). In Kubernetes this works only within one pod, and the example does not have it. [The design](docs/design.md#9-ssh-keys) has the reasons and the limits.
 
-## Docker and Kubernetes
+## Kubernetes, without a browser
+
+[deploy/kubernetes](deploy/kubernetes) runs Vaultwarden MCP as an HTTP server at `https://vault.example.com/mcp`, the address of the vault itself, behind Traefik. The files say what to fill in.
+
+- The image has no browser, no shell and about 60 MB. It needs no root, no capability, no writable file system and nothing on the nodes
+- **Without a browser, `web_login` gives `no_browser`**, and no password is sent. `status` and `find_items` work. A way to open sessions in the browser on your own machine is the next step
+- `https://vault.example.com/mcp` is open to whoever can reach the vault, and the token is all that protects it: keep it like a password. [The design](docs/design.md#an-address-shared-with-the-vault) says what was done for that
+
+## Docker and Kubernetes, with browsers
 
 [deploy/compose.yaml](deploy/compose.yaml) runs Vaultwarden MCP and a browser for one agent. It says which files it needs; in short:
 
-1. `docker build -t vaultwarden-mcp .` The image has Google Chrome in it, which you may use but not hand on, so do not publish it. Rebuild it often for security updates
+1. `docker build -t vaultwarden-mcp-chrome --target with-chrome .` The image has Google Chrome in it, which you may use but not hand on, so do not publish it. Rebuild it often for security updates
 2. In `deploy/`: `.env` with `VAULT_HOST=` and the host name of the vault, `config.toml` (from `config.example.toml`), `master-password` and `token` (`openssl rand -hex 32`), each with `chmod 600`
 3. `docker compose up -d` in `deploy/`
 4. Put the agent on the network `agents` and give it the token only. MCP is at `http://vaultwarden-mcp:8787/mcp`, for example: `claude mcp add --transport http vaultwarden-mcp http://vaultwarden-mcp:8787/mcp --header "Authorization: Bearer <token>"`
 5. The agent's browser is at `http://vaultwarden-mcp:8787`, with the same header, for example in Playwright: `chromium.connectOverCDP(url, { headers })`
 
-[deploy/kubernetes/vaultwarden-mcp.yaml](deploy/kubernetes/vaultwarden-mcp.yaml) is the same as one pod, with TLS in front. It was checked against the schemas, and its TLS part runs in the container test, but the whole was never run on a cluster. [The checklist](docs/cluster-checklist.md) says what to try first, and in which order.
+[deploy/kubernetes-with-browsers.yaml](deploy/kubernetes-with-browsers.yaml) is the same as one pod, with TLS in front. It was checked against the schemas, and its TLS part runs in the container test, but the whole was never run on a cluster. [The checklist](docs/cluster-checklist.md) says what to try first, and in which order.
 
 Both need [deploy/seccomp.json](deploy/seccomp.json), which allows three more kernel calls than Docker does, two of them only in part. [The design](docs/design.md#network-filter) explains why, and what it costs. The Compose file uses HTTP, which is not encrypted, on a network inside one machine. If it leaves the machine, put a TLS proxy in front, as the Kubernetes example does, and set `url` in `[daemon]` to its `https://` address. Otherwise the answers lead clients back to HTTP, and they send the token there. The proxy has to pass the `Host` header on.
 
@@ -116,7 +125,8 @@ The full threat model is in [docs/design.md](docs/design.md).
 - `cargo test --workspace`
 - `scripts/e2e.sh` runs the tests with a browser, `sshd`, `git` and `curl`; it needs these, Docker, and Chrome or Chromium
 - `scripts/odoo.sh` signs in at real Odoo 19 and 20 servers in Docker (about 7 GB of images)
-- `scripts/container.sh` builds the image and tests the Compose file; it needs Docker with Compose
+- `scripts/kubernetes.sh` tries the image without a browser and its manifests with a real Kubernetes API server, Traefik and Vaultwarden in Docker
+- `scripts/container.sh` builds the image with Chrome and tests the Compose file; it needs Docker with Compose
 
 ## License
 

@@ -84,6 +84,10 @@ pub enum AgentError {
     Stopped,
     #[error("the page could not be opened")]
     NavigationFailed,
+    #[error(
+        "this server has no browser that a session could be opened in, so it cannot sign in to web sites; nothing was sent to the site"
+    )]
+    NoBrowser,
     #[error("the browser could not be reached or started")]
     BrowserUnavailable,
     #[error(
@@ -134,6 +138,7 @@ impl AgentError {
             Self::Timeout => "timeout",
             Self::Stopped => "stopped",
             Self::NavigationFailed => "navigation_failed",
+            Self::NoBrowser => "no_browser",
             Self::BrowserUnavailable => "browser_unavailable",
             Self::UnsafeBrowser => "unsafe_browser",
             Self::BrowserCommand => "browser_command",

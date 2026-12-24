@@ -17,6 +17,7 @@ master_password_file = "/run/secrets/vaultwarden-mcp-master"
 
 # ca_file = "/etc/ssl/private-ca.pem"
 
+# Without this section there is no browser, and web_login gives `no_browser`. A daemon needs none for the rest.
 [browser]
 # Chrome or Chromium for the private browser the sign-in runs in. Not needed when all web rules have `site`.
 executable = "/usr/bin/google-chrome"

@@ -76,9 +76,28 @@ struct Server {
     tunnels: Arc<Semaphore>,
 }
 
+/// An answer without content. It says so little on purpose: whoever has no token learns nothing else.
 fn plain(code: StatusCode) -> Answer {
     let mut a = Response::new(Full::default());
     *a.status_mut() = code;
+    let kind = HeaderValue::from_static("text/plain; charset=utf-8");
+    a.headers_mut().insert(header::CONTENT_TYPE, kind);
+    a
+}
+
+/// Goes on every answer. The address may share its origin with something else, like the web vault, so no answer may ever be taken for a
+/// page or a script of it, or be kept.
+fn harmless(mut a: Answer) -> Answer {
+    for (k, v) in [
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CACHE_CONTROL, "no-store"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; frame-ancestors 'none'; sandbox",
+        ),
+    ] {
+        a.headers_mut().insert(k, HeaderValue::from_static(v));
+    }
     a
 }
 
@@ -298,7 +317,7 @@ pub async fn serve(service: Arc<Service>, token: Token, listen: SocketAddr) -> s
         hosts.push(format!("localhost:{}", own.port()));
     }
     let browser = service.shared_browser();
-    hosts.extend(browser.iter().flat_map(|(_, us)| names(us)));
+    hosts.extend(service.public_url().into_iter().flat_map(names));
     eprintln!("{{\"event\":\"listening\",\"at\":\"{own}\"}}");
     let server = Arc::new(Server {
         service,
@@ -322,7 +341,7 @@ pub async fn serve(service: Arc<Service>, token: Token, listen: SocketAddr) -> s
             let _place = place;
             let handler = hyper::service::service_fn(move |r| {
                 let s = Arc::clone(&s);
-                async move { Ok::<_, Infallible>(s.answer(r).await) }
+                async move { Ok::<_, Infallible>(harmless(s.answer(r).await)) }
             });
             // When the client hangs up, the handler is dropped, and a sign-in that is under way stops and cleans up.
             let _ = hyper::server::conn::http1::Builder::new()

@@ -4,12 +4,12 @@
 #   master-password   the master password of the vault account for agents
 #   token             openssl rand -hex 32 > token
 # and set VAULT_HOST to the host name of the vault, for example in a file .env next to this one.
-# Then:  docker build -t vaultwarden-mcp .. && docker compose up -d
+# Then:  docker build -t vaultwarden-mcp-chrome --target with-chrome .. && docker compose up -d
 #
 # The containers run as VAULTWARDEN_MCP_UID (default 1000), which must own these files.
 
 x-hardened: &hardened
-  image: ${VAULTWARDEN_MCP_IMAGE:-vaultwarden-mcp}
+  image: ${VAULTWARDEN_MCP_IMAGE:-vaultwarden-mcp-chrome}
   user: "${VAULTWARDEN_MCP_UID:-1000}:${VAULTWARDEN_MCP_GID:-1000}"
   read_only: true
   cap_drop: [ALL]

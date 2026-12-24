@@ -1,28 +1,21 @@
-# Vaultwarden MCP and the browser of one agent, in one pod. An example: names, hosts and the image are placeholders.
+# Vaultwarden MCP as an HTTP server, without any browser. An example: hosts, addresses, the item and the image are placeholders.
 #
-# Before you apply it:
-# 1. Put deploy/seccomp.json on every node that may run the pod, as /var/lib/kubelet/seccomp/profiles/vaultwarden-mcp.json.
-#    It is Docker's own profile plus three calls, two of them limited, that Chrome's sandbox and the network filter need (docs/design.md, section 7).
-#    Without the file the pod does not start.
-# 2. Fill in the Secret, better with the tool you use for secrets than in this file. With an empty token Vaultwarden MCP does not start.
-# 3. Fill in the ConfigMap. vault-host is the host of vault.url; when they differ, Vaultwarden MCP does not start.
-# 4. Make the Secret "vaultwarden-mcp-tls" with a certificate for vaultwarden-mcp.vaultwarden-mcp.svc, from cert-manager or with
-#      kubectl -n vaultwarden-mcp create secret tls vaultwarden-mcp-tls --cert=tls.crt --key=tls.key
-#    The pod waits for it. The agent has to trust its issuer; programs that run on Node read NODE_EXTRA_CA_CERTS.
-# 5. Check that your cluster enforces NetworkPolicy. Some network plugins ignore it.
+# Here it answers at https://vault.example.com/mcp, so at the address of the vault itself, and an ingress sends exactly this path to it:
+# traefik.yaml, next to this file, does that for Traefik 3. Nothing has to be put on the nodes, and no certificate is needed but that of the vault.
 #
-# SSH keys and TLS certificates ([share] in config.toml) are not in this example. A socket and a volume in memory work only inside one
-# pod, so the agent would have to be a container of this pod, and would share its loopback interface and network policy:
-# docs/design.md, section 10.
+# 1. Make the namespace and the Secret. Values that you type here do not show in the list of processes or in the history of the shell:
+#      kubectl create namespace vaultwarden-mcp
+#      (umask 077; openssl rand -hex 32 > token)
+#      read -rsp 'Master password of the vault account for agents: ' P; echo
+#      printf %s "$P" | kubectl -n vaultwarden-mcp create secret generic vaultwarden-mcp \
+#        --from-file=master-password=/dev/stdin --from-file=token=token; unset P
+# 2. Fill in what is marked with <-- and apply this file, then traefik.yaml.
+# 3. Check that your cluster enforces NetworkPolicy. Some network plugins ignore it.
 #
-# Run one of these for each agent: all callers of one Vaultwarden MCP share its rules and its browser. After a change of the
-# ConfigMap or a Secret, also after a new certificate, restart the pod. docs/cluster-checklist.md says what to try first.
+# After a change of the ConfigMap or the Secret: kubectl -n vaultwarden-mcp rollout restart deploy/vaultwarden-mcp
 #
-# Both ways are encrypted. The agent talks TLS to the container "tls", which passes it on inside the pod. The vault has to be at an
-# https address as well: http is refused, also for a vault in the same cluster (vault.ca_file takes a private issuer).
-# Without TLS, whoever can listen in the cluster network gets the token, and with it the sessions in the agent's browser. If you
-# want that all the same: remove the container "tls", set listen = "0.0.0.0:8787" and url = "http://...:8787", and use port 8787 in
-# the Service and the NetworkPolicy.
+# Whoever has the token can use every rule in the ConfigMap. The way from the ingress to the pod is plain HTTP, so whoever can listen in the
+# cluster network gets the token. docs/design.md, section 7, says what an address on the internet, shared with the vault, means.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -31,57 +24,32 @@ metadata:
     pod-security.kubernetes.io/enforce: restricted
 ---
 apiVersion: v1
-kind: Secret
-metadata:
-  name: vaultwarden-mcp
-  namespace: vaultwarden-mcp
-type: Opaque
-stringData:
-  master-password: ""
-  token: "" # openssl rand -hex 32
----
-apiVersion: v1
 kind: ConfigMap
 metadata:
   name: vaultwarden-mcp
   namespace: vaultwarden-mcp
 data:
-  vault-host: vault.example.com
   config.toml: |
     [vault]
-    url = "https://vault.example.com"
-    email = "agent@example.com"
+    url = "https://vault.example.com"    # <--
+    email = "agent@example.com"          # <-- a vault account of its own, with only the items that agents need
     master_password_file = "/run/secrets/vaultwarden-mcp/master-password"
 
-    [browser]
-    executable = "/opt/google/chrome/chrome"
-    cdp_endpoint = "http://127.0.0.1:9222"
-    confine_network = true
+    # No [browser] section: there is no browser here.
 
     [daemon]
-    # listens on the loopback of the pod only; the container "tls" is in front
+    listen = "0.0.0.0:8787"
+    url = "https://vault.example.com"    # <-- the address agents use, without /mcp
     token_file = "/run/secrets/vaultwarden-mcp/token"
-    url = "https://vaultwarden-mcp.vaultwarden-mcp.svc"
+    idle_lock_minutes = 15
 
+    # Everything is denied unless a rule allows it.
     [[allow]]
-    item = "00000000-0000-4000-8000-000000000001"
+    item = "00000000-0000-4000-8000-000000000001"    # <--
     actions = ["web_login"]
-  nginx.conf: |
-    pid /tmp/nginx.pid;
-    error_log /dev/stderr warn;
-    events {}
-    # Only takes the encryption off. The request itself, with its Host header, stays as it is.
-    stream {
-      server {
-        listen 8443 ssl;
-        listen [::]:8443 ssl; # remove it if the nodes start without IPv6 (ipv6.disable=1): nginx would not start
-        ssl_certificate /run/secrets/tls/tls.crt;
-        ssl_certificate_key /run/secrets/tls/tls.key;
-        ssl_protocols TLSv1.2 TLSv1.3;
-        proxy_pass 127.0.0.1:8787;
-        proxy_timeout 24h; # DevTools connections can be quiet for long
-      }
-    }
+    site = "odoo"
+    # A site on a private address, like one behind the same ingress as the vault: list it here and in hostAliases below.
+    # internal = ["odoo.example.com=10.43.0.10"]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -89,7 +57,7 @@ metadata:
   name: vaultwarden-mcp
   namespace: vaultwarden-mcp
 spec:
-  # Not more: a session lives in the browser of one pod.
+  # Not more: uses of a rule and one-time codes are counted in one process.
   replicas: 1
   strategy:
     type: Recreate
@@ -103,99 +71,39 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
+      # Only if the name of the vault leads to the ingress of this cluster: the cluster address of the ingress service. Then the way to the
+      # vault does not leave the cluster. Remove it for a vault somewhere else.
+      hostAliases:
+        - ip: 10.43.0.10    # <-- kubectl -n traefik get service traefik
+          hostnames: [vault.example.com]    # <-- and sites behind the same ingress
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        runAsGroup: 1000
-        fsGroup: 1000
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
-          type: Localhost
-          localhostProfile: profiles/vaultwarden-mcp.json
+          type: RuntimeDefault
       containers:
         - name: vaultwarden-mcp
-          image: registry.example.com/vaultwarden-mcp:0.1.0
-          args:
-            - vaultwarden-mcp
-            - daemon
-            - --config
-            - /etc/vaultwarden-mcp/config.toml
-            - --vault-host
-            - $(VAULT_HOST)
-          env: &vault-host
-            - name: VAULT_HOST
-              valueFrom:
-                configMapKeyRef: {name: vaultwarden-mcp, key: vault-host}
-          # The daemon listens on loopback only, where the kubelet cannot reach it. So this asks from inside. The pod is not ready
-          # while the daemon does not answer, although the TLS container in front does.
-          readinessProbe:
-            exec:
-              command: [bash, -c, "exec 3<>/dev/tcp/127.0.0.1/8787 && printf 'GET / HTTP/1.0\\r\\n\\r\\n' >&3 && read -r -t 3 answer <&3 && [[ $answer == HTTP/1* ]]"]
-            timeoutSeconds: 5
-          securityContext: &locked
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          resources:
-            requests: {cpu: 100m, memory: 256Mi}
-            limits: {memory: 3Gi}
-          volumeMounts:
-            - {name: config, mountPath: /etc/vaultwarden-mcp/config.toml, subPath: config.toml, readOnly: true}
-            - {name: secrets, mountPath: /run/secrets/vaultwarden-mcp, readOnly: true}
-            - {name: tmp, mountPath: /tmp}
-            - {name: shm, mountPath: /dev/shm}
-        - name: tls
-          image: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
-          command: [nginx, -e, /dev/stderr, -c, /etc/tls/nginx.conf, -g, daemon off;]
+          image: ghcr.io/duybq86/vaultwarden-mcp@sha256:0000000000000000000000000000000000000000000000000000000000000000    # <--
           ports:
-            - name: https
-              containerPort: 8443
+            - name: http
+              containerPort: 8787
+          # The port opens when configuration, token and rules were read. An HTTP probe would be refused: its Host is the address of the pod.
           readinessProbe:
             tcpSocket:
-              port: https
+              port: http
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
-            seccompProfile:
-              type: RuntimeDefault
           resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {memory: 128Mi}
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 512Mi}
           volumeMounts:
-            - {name: config, mountPath: /etc/tls/nginx.conf, subPath: nginx.conf, readOnly: true}
-            - {name: tls, mountPath: /run/secrets/tls, readOnly: true}
-            - {name: tls-tmp, mountPath: /tmp}
-        # The agent's browser. Its DevTools port is open on the loopback interface of the pod only. Agents reach it through
-        # Vaultwarden MCP, with the token. It gets neither the configuration nor the secrets.
-        # The browser is in a network namespace of its own. A proxy is its only way out, and leads to public addresses other than
-        # those of the vault: not to the loopback of the pod, not to the cluster. For a site on a private address add, before the
-        # "--":  - --internal
-        #        - intranet.example.com=10.1.2.3     (port 443; else intranet.example.com:8443=, and a range: =10.1.2.0/24)
-        # It never opens an address of the vault. A site behind the same ingress address as the vault cannot be used.
-        - name: agent-browser
-          image: registry.example.com/vaultwarden-mcp:0.1.0
-          args:
-            - vaultwarden-mcp
-            - agent-browser
-            - --vault-host
-            - $(VAULT_HOST)
-            - --
-            - /opt/google/chrome/chrome
-            - --headless=new
-            - --user-data-dir=/tmp/profile
-            - --password-store=basic
-            - --no-first-run
-            - about:blank
-          env: *vault-host
-          securityContext: *locked
-          resources:
-            requests: {cpu: 100m, memory: 512Mi}
-            limits: {memory: 3Gi}
-          volumeMounts:
-            - {name: browser-tmp, mountPath: /tmp}
-            - {name: browser-shm, mountPath: /dev/shm}
+            - {name: config, mountPath: /etc/vaultwarden-mcp, readOnly: true}
+            - {name: secrets, mountPath: /run/secrets/vaultwarden-mcp, readOnly: true}
       volumes:
         - name: config
           configMap:
@@ -204,16 +112,6 @@ spec:
           secret:
             secretName: vaultwarden-mcp
             defaultMode: 0440
-        - name: tls
-          secret:
-            secretName: vaultwarden-mcp-tls
-            defaultMode: 0440
-        # In memory, and not shared between the containers.
-        - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 1Gi}}
-        - {name: tls-tmp, emptyDir: {medium: Memory, sizeLimit: 16Mi}}
-        - {name: shm, emptyDir: {medium: Memory, sizeLimit: 512Mi}}
-        - {name: browser-tmp, emptyDir: {medium: Memory, sizeLimit: 1Gi}}
-        - {name: browser-shm, emptyDir: {medium: Memory, sizeLimit: 512Mi}}
 ---
 apiVersion: v1
 kind: Service
@@ -224,12 +122,11 @@ spec:
   selector:
     app.kubernetes.io/name: vaultwarden-mcp
   ports:
-    - name: https
-      port: 443
-      targetPort: https
+    - name: http
+      port: 80
+      targetPort: http
 ---
-# In: only pods with the label of an agent. Out: name service, and public web addresses. This judges the pod as a whole and cannot
-# tell its containers apart. What each of the two browsers may reach is decided by its own proxy.
+# In: only the ingress. Out: name service, the ingress (the way to the vault, and to sites behind it), and public https addresses.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -241,12 +138,15 @@ spec:
       app.kubernetes.io/name: vaultwarden-mcp
   policyTypes: [Ingress, Egress]
   ingress:
-    - from:
-        - podSelector:
+    - from: &ingress
+        - namespaceSelector:
             matchLabels:
-              vaultwarden-mcp.example.com/agent: "true"
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
       ports:
-        - {protocol: TCP, port: 8443}
+        - {protocol: TCP, port: http}
   egress:
     - to:
         - namespaceSelector:
@@ -258,6 +158,10 @@ spec:
       ports:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
+    # The address of a service is replaced by that of a pod before the policy is asked. So this is the pod, and its port for https.
+    - to: *ingress
+      ports:
+        - {protocol: TCP, port: websecure}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -267,10 +171,3 @@ spec:
             except: ["64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "fc00::/7", "fe80::/10"]
       ports:
         - {protocol: TCP, port: 443}
-        - {protocol: TCP, port: 80}
-    # A vault inside the cluster or on a private address needs a rule of its own. It lets the pod there; the agent's browser is
-    # still kept away by its proxy:
-    # - to:
-    #     - ipBlock: {cidr: 192.0.2.10/32}
-    #   ports:
-    #     - {protocol: TCP, port: 443}

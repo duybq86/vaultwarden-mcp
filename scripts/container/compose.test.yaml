@@ -45,7 +45,7 @@ services:
       - ${TEST_DIR}/policy.json:/etc/opt/chrome/policies/managed/test.json:ro
     command: [/opt/google/chrome/chrome, --headless=new, --remote-debugging-port=9222, --user-data-dir=/tmp/profile, --password-store=basic, --no-first-run, "about:blank"]
 
-  # TLS in front, with the image and the configuration of deploy/kubernetes/vaultwarden-mcp.yaml.
+  # TLS in front, with the image and the configuration of deploy/kubernetes-with-browsers.yaml.
   tls:
     image: ${TLS_IMAGE}
     user: "${VAULTWARDEN_MCP_UID}:${VAULTWARDEN_MCP_GID}"

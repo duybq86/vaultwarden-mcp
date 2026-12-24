@@ -14,7 +14,7 @@ use vwclient::{ItemType, Secret};
 
 use crate::browser;
 use crate::cdp::{Cdp, Page};
-use crate::config::{Action, AllowRule, Config, SiteKind, read_checked};
+use crate::config::{Action, AllowRule, BrowserConfig, Config, SiteKind, read_checked};
 use crate::confine::{Filter, Internal, Reach};
 use crate::error::{AgentError, Result};
 use crate::gate::Gate;
@@ -39,8 +39,8 @@ const EXPORT_TIME: time::Duration = time::Duration::HOUR;
 pub struct Service {
     cfg: Config,
     vault: Vault,
-    /// Address of the agent's browser as agents see it: scheme, host and port.
-    endpoint: String,
+    /// Address of the agent's browser as agents see it: scheme, host and port. None without a browser that has DevTools.
+    endpoint: Option<String>,
     /// Uses per item in this run.
     uses: std::sync::Mutex<HashMap<String, u32>>,
     codes: odoo::Codes,
@@ -117,12 +117,12 @@ impl Service {
     /// # Errors
     /// A text for the operator.
     pub fn new(cfg: Config) -> std::result::Result<Self, String> {
-        let endpoint = browser::endpoint(&cfg.browser)
-            .ok_or("browser.cdp_endpoint must be http://, a loopback address and a port, and nothing else, like http://127.0.0.1:9222")?
-            .origin()
-            .ascii_serialization();
-        let shared = cfg.daemon.as_ref().and_then(|d| d.url.clone());
-        let endpoint = shared.unwrap_or(endpoint);
+        let mut endpoint = None;
+        if let Some(b) = cfg.browser.as_ref().filter(|b| b.orca.is_none()) {
+            let own = browser::endpoint(b).ok_or("browser.cdp_endpoint must be http://, a loopback address and a port, and nothing else, like http://127.0.0.1:9222")?;
+            let shared = cfg.daemon.as_ref().and_then(|d| d.url.clone());
+            endpoint = Some(shared.unwrap_or_else(|| own.origin().ascii_serialization()));
+        }
         let vault = Vault::new(cfg.vault.clone())?;
         let mut cas = HashMap::new();
         for r in &cfg.allow {
@@ -150,11 +150,22 @@ impl Service {
         })
     }
 
+    /// The settings of the browser that sessions go to.
+    fn browser(&self) -> Result<&BrowserConfig> {
+        self.cfg.browser.as_ref().ok_or(AgentError::NoBrowser)
+    }
+
+    /// The address that agents know this server by.
+    #[must_use]
+    pub fn public_url(&self) -> Option<&str> {
+        self.cfg.daemon.as_ref()?.url.as_deref()
+    }
+
     /// The agent's browser and the URL it is passed on at, if the configuration asks for that.
     #[must_use]
     pub fn shared_browser(&self) -> Option<(Url, String)> {
-        let url = self.cfg.daemon.as_ref()?.url.clone()?;
-        Some((browser::endpoint(&self.cfg.browser)?, url))
+        let url = self.public_url()?.to_owned();
+        Some((browser::endpoint(self.cfg.browser.as_ref()?)?, url))
     }
 
     fn activity(&self) -> std::sync::MutexGuard<'_, Activity> {
@@ -287,9 +298,13 @@ impl Service {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "vault_unlocked": self.vault.is_unlocked(),
-            "browser": if self.cfg.browser.orca.is_some() { "orca" } else { "devtools" },
-            "browser_endpoint": self.cfg.browser.orca.is_none().then_some(&self.endpoint),
-            "network_filter": self.cfg.browser.confine_network,
+            "browser": match &self.cfg.browser {
+                None => "none",
+                Some(b) if b.orca.is_some() => "orca",
+                Some(_) => "devtools",
+            },
+            "browser_endpoint": self.endpoint,
+            "network_filter": self.cfg.confined(),
             "allowed_items": self.cfg.allow.len(),
         })
     }
@@ -396,6 +411,7 @@ impl Service {
         if !rule.allows(Action::PasskeyLogin) && !rule.allows(Action::WebLogin) {
             return Err(AgentError::NotAllowed);
         }
+        self.browser()?; // no reason to open the vault
         self.usable(rule)?;
         let _one = self.sign_in.lock().await;
         let mut opened = Opened::default();
@@ -418,7 +434,8 @@ impl Service {
             }
         };
         let close = async {
-            if let (Some(program), Some(tab)) = (&self.cfg.browser.orca, &opened.tab) {
+            let program = self.browser().ok().and_then(|b| b.orca.as_ref());
+            if let (Some(program), Some(tab)) = (program, &opened.tab) {
                 let orca = Orca(program);
                 let close = orca.take_back(tab, odoo::COOKIE);
                 let _ = tokio::time::timeout(TAKE_BACK, close).await;
@@ -476,12 +493,13 @@ impl Service {
                 .await;
         }
         self.take_use(rule)?;
-        let agent = browser::agent_browser(&self.cfg.browser).await?;
+        let cfg = self.browser()?;
+        let agent = browser::agent_browser(cfg).await?;
         let ua = browser::user_agent(&agent).await;
         let origins = binding.origins();
         let internal = rule.internal.iter().filter_map(|i| Internal::parse(i));
         let reach = Reach::sign_in(&origins, &rule.load_from, internal.collect());
-        let private = browser::Private::launch(&self.cfg.browser, &ua, reach).await?;
+        let private = browser::Private::launch(cfg, &ua, reach).await?;
         Gate::install(&private.cdp, key.is_some()).await?;
         let page = Page::open(&private.cdp, Some(&private.context)).await?;
         let auth = match &key {
@@ -512,7 +530,7 @@ impl Service {
         // On any failure this returns at once. Dropping `private` kills the browser, and a key that is still in it was only
         // ever in its memory. A command to remove the key first could take longer than the time limit.
         let end = tokio::select! {
-            r = tokio::time::timeout(self.cfg.browser.timeout(), sign_in) =>
+            r = tokio::time::timeout(cfg.timeout(), sign_in) =>
                 r.unwrap_or(Err(AgentError::Timeout)),
             () = gate.run(&private.cdp) => Err(AgentError::BrowserUnavailable),
         };
@@ -554,7 +572,8 @@ impl Service {
         with: odoo::Means<'_>,
         opened: &mut Opened,
     ) -> Result<Value> {
-        let limit = self.cfg.browser.timeout();
+        let browser = self.browser()?;
+        let limit = browser.timeout();
         let Opened { site, tab } = opened;
         let at = |p| start.join(p).map_err(|_| AgentError::BadArguments);
         let (home, quiet, renew) = (at(odoo::HOME)?, at(odoo::QUIET)?, at(odoo::SESSION)?);
@@ -562,14 +581,14 @@ impl Service {
         let ca = self.cas.get(&rule.item).cloned();
         let sign_in = async {
             // The browser first: without it, there is no reason to use a secret.
-            let to = match &self.cfg.browser.orca {
+            let to = match &browser.orca {
                 Some(program) => {
                     let orca = Orca(program);
                     let label = format!("vaultwarden-mcp {}", rule.item.to_lowercase());
                     let profile = orca.profile(&label).await?;
                     Target::Orca(orca, profile, label)
                 }
-                None => Target::DevTools(browser::agent_browser(&self.cfg.browser).await?),
+                None => Target::DevTools(browser::agent_browser(browser).await?),
             };
             let site = site.insert(Site::new(start, internal.collect(), ca).await?);
             self.take_use(rule)?;

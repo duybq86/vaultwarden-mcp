@@ -1,6 +1,6 @@
-# First run on a cluster
+# First run on a cluster, with browsers
 
-[The Kubernetes example](../deploy/kubernetes/vaultwarden-mcp.yaml) was never run on a cluster. Go through this list in order, and stop at
+This is for [the example with two browsers in the pod](../deploy/kubernetes-with-browsers.yaml). It was never run on a cluster. Go through this list in order, and stop at
 the first step that does not give what it says. Names are those of the example. They are all in the namespace `vaultwarden-mcp`.
 
 ## Before

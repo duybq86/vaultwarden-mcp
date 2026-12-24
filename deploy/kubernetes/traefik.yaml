@@ -1,0 +1,71 @@
+# https://vault.example.com/mcp goes to Vaultwarden MCP, everything else on that host stays with the route of the vault. For Traefik 3 with its
+# custom resources. Apply it after vaultwarden-mcp.yaml.
+#
+# The certificate: Traefik picks one by the name a client asks for, among all that its routes name. The route of the vault names the one for
+# this host, so there is none here, and its key is not copied into this namespace. Should the vault's route go away, clients see
+# Traefik's own certificate and refuse it.
+#
+# Traefik should run with --providers.kubernetescrd.allowEmptyServices=true. Without it, it drops a route whose pod is not ready, and calls
+# with their token go to the next one that fits, so to the vault, until the pod is back.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: answers
+  namespace: vaultwarden-mcp
+spec:
+  # Vaultwarden MCP says this itself. Here it is for the errors that Traefik gives, since this address shares its origin with the web vault.
+  headers:
+    contentTypeNosniff: true
+    customResponseHeaders:
+      Cache-Control: no-store
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: rate
+  namespace: vaultwarden-mcp
+spec:
+  # Counts by the value of the Authorization header, so for each token on its own: whoever tries wrong ones uses up nothing of the right one.
+  # Counting by address would not do that where Traefik sees one address for everybody.
+  rateLimit:
+    average: 10
+    period: 1s
+    burst: 50
+    sourceCriterion:
+      requestHeaderName: Authorization
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: size
+  namespace: vaultwarden-mcp
+spec:
+  # Calls are small. Traefik takes the whole body before it asks Vaultwarden MCP, so slow senders do not get that far.
+  buffering:
+    maxRequestBodyBytes: 65536
+    memRequestBodyBytes: 65536
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: vaultwarden-mcp
+  namespace: vaultwarden-mcp
+spec:
+  entryPoints: [websecure]
+  routes:
+    - kind: Rule
+      # exactly this path: /mcp/ and /mcp/x stay with the vault
+      match: Host(`vault.example.com`) && Path(`/mcp`)    # <--
+      # Higher than the route of the vault. Without a number, that would be the length of its rule.
+      priority: 1000
+      middlewares:
+        - name: answers    # first, so that it covers the others
+        - name: rate
+        - name: size
+      services:
+        - name: vaultwarden-mcp
+          port: http
+      # Traefik leaves headers out of its access log unless told otherwise. This does not depend on that.
+      observability:
+        accessLogs: false
+  tls: {}

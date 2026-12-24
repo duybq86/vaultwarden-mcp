@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the image and runs deploy/compose.yaml with a made-up web site, an attacker and a throwaway Vaultwarden.
+# Builds the image with Chrome and runs deploy/compose.yaml with a made-up web site, an attacker and a throwaway Vaultwarden.
 # Needs Docker with Compose. Removes its containers, networks and image tag at the end.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -21,14 +21,14 @@ fail() { echo "FAILED: $*" >&2; exit 1; }
 if [ -n "${VAULTWARDEN_MCP_TEST_BUILT:-}" ]; then
   docker tag "$VAULTWARDEN_MCP_TEST_BUILT" "$name"
 else
-  docker build --quiet -t "$name" . >/dev/null
+  docker build --quiet --target with-chrome -t "$name" . >/dev/null
 fi
 TEST_DRIVER=$(cargo test -p vaultwarden-mcp --test container --no-run --message-format=json 2>/dev/null |
   sed -n 's/.*"executable":"\([^"]*container-[^"]*\)".*/\1/p' | tail -n1)
 export TEST_DRIVER
 test -x "$TEST_DRIVER" || fail "the driver was not built"
 cp deploy/config.example.toml "$TEST_DIR/example.toml"
-manifest=deploy/kubernetes/vaultwarden-mcp.yaml
+manifest=deploy/kubernetes-with-browsers.yaml
 TLS_IMAGE=$(sed -n 's/^ *image: \(nginx:.*\)/\1/p' "$manifest")
 export TLS_IMAGE
 awk '/^  nginx.conf: \|/ {on = 1; next} on && !/^    / {exit} on {print substr($0, 5)}' "$manifest" >"$TEST_DIR/nginx.conf"

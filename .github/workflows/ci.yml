@@ -59,5 +59,6 @@ jobs:
           curl -fsSL -o kubeconform.tgz https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
           echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  kubeconform.tgz" | sha256sum --check
           tar xzf kubeconform.tgz -C "$RUNNER_TEMP" kubeconform
-          "$RUNNER_TEMP/kubeconform" -strict -summary deploy/kubernetes
+          # the kinds of Traefik are checked by a real API server in scripts/kubernetes.sh
+          "$RUNNER_TEMP/kubeconform" -strict -summary -skip Middleware,IngressRoute deploy/kubernetes deploy/kubernetes-with-browsers.yaml
       - run: VAULT_HOST=vault.example.com docker compose -f deploy/compose.yaml -f deploy/compose.share.yaml config --quiet

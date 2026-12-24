@@ -149,8 +149,7 @@ type Prepared = (Arc<Service>, Option<(Token, DaemonConfig)>);
 /// In the container, the vault is named twice: in the configuration, and to the proxy of the agent's browser, which must not see the
 /// configuration. A proxy that keeps the agent away from the wrong host would be of no use, so both have to be the same.
 fn same_vault(cfg: &Config, vault_host: Option<&str>) -> Result<(), String> {
-    let shared =
-        cfg.browser.confine_network && cfg.daemon.as_ref().is_some_and(|d| d.url.is_some());
+    let shared = cfg.confined() && cfg.daemon.as_ref().is_some_and(|d| d.url.is_some());
     let url = url::Url::parse(&cfg.vault.url).ok();
     let own = url.as_ref().and_then(url::Url::host_str);
     let own = own.map(|h| h.trim_matches(['[', ']']));
@@ -180,7 +179,7 @@ fn prepare(path: &Path, mode: Mode, vault_host: Option<&str>) -> Result<Prepared
         }
         _ => None,
     };
-    if cfg.browser.confine_network && !confine::possible() {
+    if cfg.confined() && !confine::possible() {
         return Err("browser.confine_network is set, but this system does not let a program without root make a network \
                     namespace; in a container, use the seccomp profile from deploy/"
             .into());

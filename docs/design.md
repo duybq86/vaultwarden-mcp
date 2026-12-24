@@ -332,6 +332,12 @@ another provider; codes by mail. Odoo asks for the password again before some ac
 
 ## 7. Ways to run, unlock, and where the key lives
 
+There are two images. The default one has no browser: glibc, the public certificate authorities and the program, no shell and no package manager. It runs with any user, read-only, without
+capabilities and with the usual seccomp profile. The licenses of all linked crates are in it, so it may be published. The other one (`--target with-chrome`) has Google Chrome, for the private browser and
+the agent's browser. Unless something else is said, "container" below means that one.
+
+Without a `[browser]` section there is no browser. Then `web_login` ends with `no_browser` before the vault is opened, and DevTools are not passed on.
+
 | | Desktop, stdio | Daemon | Container or Kubernetes |
 |---|---|---|---|
 | Command | `vaultwarden-mcp serve` | `vaultwarden-mcp daemon` | `vaultwarden-mcp daemon` |
@@ -369,13 +375,38 @@ no tool needs them. When the client hangs up, a running sign-in is cancelled.
 - **`url`** is where agents reach it. Every address in an answer starts with it: `browser_endpoint`, and the WebSocket addresses of
   DevTools (`wss` for `https`). Clients follow these and send the token along, so with a TLS proxy it must be the `https` address. A
   test follows them through a TLS proxy.
-- **The example for Kubernetes** encrypts both ways. A small TLS container in the pod takes the requests and passes them on over the
+- **The Kubernetes example with browsers** encrypts both ways. A small TLS container in the pod takes the requests and passes them on over the
   loopback of the pod, so this program listens on loopback only. The way to the vault needs `https` in any case: http is accepted for
   loopback only. An ingress in front would work too, but leaves the way from the ingress to the pod open, unless it encrypts that again.
 - **`--vault-host`** has to be given to the daemon when it shares the agent's browser and `confine_network` is on. When it is not the host of
   `vault.url`, the daemon does not start. The examples give the daemon and `agent-browser` the same one setting.
 - **Limits.** 64 connections, 16 WebSockets to the agent's browser, 10 s for the head of a request and 10 s for its body. A caller
   without the token is disconnected after the answer. Dead connections end after about two minutes.
+
+### An address shared with the vault
+
+With `url = "https://vault.example.com"` and an ingress that sends the path `/mcp` there, Vaultwarden MCP answers at the address of the vault, also on the
+internet. That saves a name and a certificate. It also means that both have one **origin**: to a browser, `/mcp` is a page of the web vault. And everybody
+can send requests. What follows from that:
+
+- **No answer is of use to a page.** Answers are JSON or empty, never HTML. Every one has `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and
+  a `Content-Security-Policy` that allows nothing and puts it into a sandbox. None sets a cookie, redirects, or has a CORS header. What a caller sent does not come back, but for the `id` of
+  a call that JSON-RPC wants, inside JSON. Requests that are no HTTP are refused by the library with an empty answer.
+- **No page may call,** also none of the web vault: a request with `Origin` gets 403, whatever token it has. Cookies are never read, so the session of a
+  user in the web vault is of no use here.
+- **Strangers learn nothing.** Without the right token the answer is 401 without content, the same for every path, whether the token is missing or wrong. It is given before the
+  body is read, does not touch the vault and does not open it.
+- **Strangers are in nobody's way.** Wrong tokens are not counted and lock nobody out: with 256 random bits there is nothing to guess, and a lock would be a way to
+  shut out the user. The connection is closed after a refusal. In the example the ingress limits calls for each token on its own, because many
+  ingresses see one address for all clients, so that a limit by address would hit everybody.
+- **`X-Forwarded-*` and `Forwarded` are ignored.** Only `Host` counts, with the name in `url`, with or without `:443`.
+- **Only this path.** The rule for the ingress names `/mcp` exactly, and without a browser there is nothing else: `/json` and `/devtools` give 404 even with the token.
+
+What is left: the token is the only lock. Whoever has it can use every rule until it is changed. The way from the ingress to the pod is plain HTTP. The ingress sees the token too, so
+its access log must not have the header; Traefik leaves it out by default, and the example turns the log off for this route. If Traefik drops the route because no pod is ready,
+the call goes to the vault, token included; the example says which setting prevents that. The server of the vault gets the traffic of both, so a flood hits both.
+
+`scripts/kubernetes.sh` checks this with a real Traefik and Vaultwarden, `tests/http.rs` without them.
 
 ### Idle lock
 
@@ -753,6 +784,11 @@ sign-in, and that the other host hears nothing; that a page which is no login pa
 address rule at each step; limits of size and time; private addresses; certificates with and without `ca_file`; that a session which Orca
 does not keep safe is removed and ended; and that the same happens after `SIGTERM`, when the client goes away, when Orca hangs, and when the time is over after
 the password was accepted.
+
+`scripts/kubernetes.sh` tries the image without a browser. A real API server (k3s without a node) takes the manifests of `deploy/kubernetes`, with the
+"restricted" rules for pods, and a real Traefik reads its routes from there. Vaultwarden and Vaultwarden MCP run as plain containers with user, limits and files as in the manifest. It checks that the web
+vault works as before at the same host name; that only `/mcp` leads to Vaultwarden MCP, with the certificate of the vault's route; each kind of answer, also those of Traefik itself; 3,600 calls with wrong tokens while a user works; the limits
+for one token and for size; that the token is in no log; and what happens without a pod. The NetworkPolicy is not enforced there.
 
 `scripts/odoo.sh` starts Odoo 19 and 20 with a temporary database in Docker and signs in with password, code and passkey, also twice in one period, and with a
 wrong password. It reads the tab, its storage and all cookies the way an agent can, and looks for the secrets there, in the answers and in

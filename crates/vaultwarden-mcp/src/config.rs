@@ -18,8 +18,8 @@ use crate::confine::Internal;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub vault: VaultConfig,
-    #[serde(default)]
-    pub browser: BrowserConfig,
+    /// Without it there is no browser, and no web sign-in.
+    pub browser: Option<BrowserConfig>,
     /// For `vaultwarden-mcp daemon`.
     pub daemon: Option<DaemonConfig>,
     /// For `ssh_sign` and `tls_export`.
@@ -304,13 +304,15 @@ impl Config {
                 return Err(ConfigError::Invalid("ca_file in a rule needs site"));
             }
             if web && r.site.is_none() {
-                let b = &self.browser;
-                if !(r.load_from.is_empty() && r.internal.is_empty() || b.confine_network) {
+                let b = self.browser.as_ref();
+                if !(r.load_from.is_empty() && r.internal.is_empty()
+                    || b.is_some_and(|b| b.confine_network))
+                {
                     return Err(ConfigError::Invalid(
                         "without site, load_from and internal need browser.confine_network = true",
                     ));
                 }
-                if b.executable.is_none() || b.orca.is_some() {
+                if !b.is_some_and(|b| b.executable.is_some() && b.orca.is_none()) {
                     return Err(ConfigError::Invalid(
                         "a web rule without site needs browser.executable, and does not work with browser.orca",
                     ));
@@ -331,7 +333,7 @@ impl Config {
                 ));
             }
         }
-        if let Some(p) = &self.browser.orca {
+        if let Some(p) = self.browser.as_ref().and_then(|b| b.orca.as_ref()) {
             if !p.is_absolute() {
                 return Err(ConfigError::Invalid(
                     "browser.orca must be an absolute path",
@@ -373,6 +375,12 @@ impl Config {
             return Err(ConfigError::Invalid("an item has more than one rule"));
         }
         Ok(())
+    }
+
+    /// Whether the private browser gets a network of its own.
+    #[must_use]
+    pub fn confined(&self) -> bool {
+        self.browser.as_ref().is_some_and(|b| b.confine_network)
     }
 
     /// The rule of an item, if there is one.
@@ -551,7 +559,7 @@ mod tests {
         let odoo = format!("{web}site='odoo'\n");
         let orca = "[browser]\norca='/bin/orca'\n";
         let ok = |t: &str| Config::parse(&format!("{base}{t}")).is_ok();
-        assert!(ok(&odoo));
+        assert!(ok(&odoo), "a server without a browser");
         assert!(ok(&format!("{orca}{odoo}")));
         let more = "internal=['a.test=10.0.0.1']\nca_file='/ca'\n";
         assert!(ok(&format!("{orca}{odoo}{more}")));
