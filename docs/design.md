@@ -418,27 +418,36 @@ the call goes to the vault, token included; the example says which setting preve
 `vaultwarden-mcp connect` is an MCP server over stdio next to the agent's browser. It has no vault, and offers `status`, `find_items` and `web_login`. The other tools make files and
 sockets on the machine of the server, where they are of no use to this agent.
 
-1. `connect` checks that its browser is there. Without one it asks for nothing.
+1. `connect` checks that its browser is there. Without one it asks for nothing, nor when the agent names an address of a site that is not listed (`--site`).
 2. It sends `vaultwarden-mcp/login` with the item. The server signs in over HTTP as always, with the same rules, counts and log, and answers with the session cookie, three addresses of the site and a ticket.
-3. `connect` opens the session as the server would in a browser of its own: DevTools with a context of its own, or a profile in Orca. The site is asked there whether the session works.
+3. `connect` compares the site with its list. When it is not there, the browser gets nothing, `connect` sends `drop` at once, and the agent hears `site_not_listed`. Else it opens the session as the server would in a browser of its own: DevTools with a context of its own, or a profile in Orca. The site is asked there whether the session works.
 4. It sends `vaultwarden-mcp/keep` with the ticket. Only after the answer does the tab go on to the site, and the agent hears that it is signed in.
 
 **Until step 4 the server holds on to the session too.** It signs the session out when `connect` sends `vaultwarden-mcp/drop`, when nothing comes within 60 seconds, and when the server itself ends. So a
 crash or a cut on either side leaves no session behind. `connect` takes at most 45 seconds for steps 3 and 4. When it hears no answer to `keep`, it asks up to three times, then takes the session out of the browser and
-sends `drop`, which counts within the 60 seconds also after `keep`. What is left: the answer to `keep` is lost and no `drop` gets through either. Then the session lives on at the site until it expires there, but nobody has it.
+sends `drop`, which counts within the 60 seconds also after `keep`. The server holds at most 16 sessions that nobody has kept yet; a further sign-in waits. A kept session takes no place. What is left: the answer to `keep` is lost and no `drop` gets through either. Then the session lives on at the site until it expires there, but nobody has it.
 
 **Who gets a session.** The three requests are no tools: they are not in `tools/list`, and `tools/call` does not know them. The client of an agent sends only tool calls for its model, so an agent
 that is connected to the server directly gets `no_browser`. **This is no lock.** Whoever has the token can send the same requests with a program of his own and gets the session of every item with
 `site` in its rule. The server cannot tell such a program from `connect`. Therefore `connect = true` has to be set under `[daemon]`, and is refused together with `[browser]`. Password, code and passkey do not leave the server either way.
 
+**A server in wrong hands** has the accounts, but must not get the machine of the agent. Without a limit, it could have `connect` open any address that the browser reaches, also in the internal network, set a cookie there and send a POST. Therefore:
+
+- `connect` opens only the origins named with `--site`; at least one is required, and there are no patterns. `http` and internal addresses are not special: they work only when they are named like any other. What a name leads to is not checked: it was chosen by the
+  operator, and the server has no say in it. On a listed site the server still chooses the paths and the cookie, and where a listed site itself leads the browser is not limited.
+- Of the answers to `status` and `find_items` only known parts are passed on, each in its own form: numbers, yes or no, words of a fixed list, origins, ids. Of an error only a known code, with the text of `connect`. The one free text is the name of an item: at most 100 characters, without
+  invisible ones. Such a name can still try to talk to the agent, as with a server on the same machine.
+
+**What the agent can reach** is more than what it is told. With DevTools it can read the cookies of its browser. With a shell of the same user it can read the token file, and then get the session of every item with `site`, past `--site`. Against that only accounts with few rights help.
+
 **The token** is in a file, not on the command line or in a variable. On Linux the file has to have mode 600 or less and belong to this user or root. On Windows its access list is read from the
-open file: only this user, SYSTEM and the administrators may be on it, and one of them has to be the owner. Whatever is not known there counts as access for others. The token goes to the one `https` address that is given, without
+open file: only this user, SYSTEM and the administrators may be on it, and one of them has to be the owner. Whatever is not known there counts as access for others. The file has to be on a drive of the machine: with a network path, another machine would decide who may read it. The path is checked before the file is opened, and the open file once more, for links and the letters of network drives. The token goes to the one `https` address that is given, without
 redirects and proxies, and only after the system has accepted the certificate. `http` is refused, also for this machine.
 
 **The session** is only in the memory of `connect` and goes to the browser over the loopback address. It is in no answer, log, command line or variable. With DevTools it is in no file either; with Orca it is for a moment in the private file that is described
-under [Sign-in over HTTP](#sign-in-over-http). Whoever can connect to the port of the browser gets it, as always.
+under [Sign-in over HTTP](#sign-in-over-http). Whoever can connect to the port of the browser gets it, as always. That is every user of the machine, and one who takes the port before the browser does is given the session. So this is for machines with one user, on Windows as on Linux.
 
-**On Windows** only `connect` runs, with Chrome or Edge. The modules of the server are not compiled there. The two questions for Windows itself, who may use an open file and who runs this program, are in a small crate, `winacl`, since they need
+**On Windows** only `connect` runs, with Chrome or Edge. The modules of the server are not compiled there. The questions for Windows itself, who may use an open file, where it is and who runs this program, are in a small crate, `winacl`, since they need
 `unsafe`, which the main one forbids. Crates that wrap these calls exist, but had no release since 2021. Whether the `orca` command works the same way on Windows could not be tried, so `--orca` is refused there.
 
 ### Idle lock
@@ -819,8 +828,8 @@ does not keep safe is removed and ended; and that the same happens after `SIGTER
 the password was accepted.
 
 It also puts the real daemon and the real `connect` together, with a TLS proxy between them that loses messages: each of `login`, `keep` and `drop`, on its way or on the way back. Whatever is lost, a session is either in
-the browser and kept, or signed out. The same when `connect` gets `SIGTERM`, loses its client, or is killed. `tests/connect.rs` tries `connect` against a made-up server, on Linux and Windows: that the token goes nowhere else, that a token file
-which others can read is refused, and that a session gets into a real browser or leaves nothing there. CI runs it on Windows with the browser of the machine.
+the browser and kept, or signed out. The same for a session of a site that is not listed, of which the browser hears nothing, and when `connect` gets `SIGTERM`, loses its client, or is killed. `tests/connect.rs` tries `connect` against a made-up server, on Linux and Windows: that the token goes nowhere else, that text of the server does not reach the agent, that a token file
+which others can read or that is on a network share is refused, that a site which is not listed is not opened, and that a session gets into a real browser or leaves nothing there. CI runs it on Windows with the browser of the machine.
 
 `scripts/kubernetes.sh` tries the image without a browser. A real API server (k3s without a node) takes the manifests of `deploy/kubernetes`, with the
 "restricted" rules for pods, and a real Traefik reads its routes from there. Vaultwarden and Vaultwarden MCP run as plain containers with user, limits and files as in the manifest. It checks that the web

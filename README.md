@@ -79,7 +79,7 @@ In Docker, the agent needs the same directory and the same numeric user: [deploy
 
 ## A server elsewhere, the browser here
 
-`vaultwarden-mcp connect` runs next to the agent's browser and asks a server without a browser to sign in. The server uses the password, the code or the passkey; **only the session comes here**, and `connect` puts it into the browser. The agent sees neither the token nor the session. It works for rules with `site`, on Linux and on Windows (x86_64).
+`vaultwarden-mcp connect` runs next to the agent's browser and asks a server without a browser to sign in. The server uses the password, the code or the passkey; **only the session comes here**, and `connect` puts it into the browser. Neither the token nor the session is in what `connect` tells the agent. An agent can still get at both by other ways: whoever controls the browser through DevTools can read its cookies, and a shell of the same user can read the token file. It works for rules with `site`, on Linux and on Windows (x86_64).
 
 On the server: `connect = true` under `[daemon]`, and no `[browser]` section. **Whoever has the token can then get the session of every item with `site`**, with a program of their own if they want: the token is as good as those accounts.
 
@@ -88,8 +88,10 @@ The agent gets `connect` as an MCP server over stdio, and not the address of the
 ```json
 {"mcpServers": {"vaultwarden-mcp": {"command": "/path/to/vaultwarden-mcp", "args": ["connect",
   "--server", "https://vault.example.com/mcp", "--token-file", "/home/you/.config/vaultwarden-mcp/token",
-  "--devtools", "http://127.0.0.1:9222"]}}}
+  "--site", "https://odoo.example.com", "--devtools", "http://127.0.0.1:9222"]}}}
 ```
+
+`--site` names a site that `connect` may open, by scheme, host and port; give it once for each site. Sessions of other sites are refused before anything is opened, and the server signs them out. So a server in wrong hands cannot lead your browser elsewhere, for example into your network. An `http` or internal address works only when it is named here as it is.
 
 **Linux.** Build the program as above, or take it out of the image: `docker cp $(docker create <image>):/usr/local/bin/vaultwarden-mcp .` The token file needs `chmod 600`. With Orca, use `"--orca", "/absolute/path/to/orca"` instead of `--devtools`.
 
@@ -106,7 +108,7 @@ $t = Read-Host 'Token' -AsSecureString
 & "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 "--user-data-dir=$d\browser"
 ```
 
-`connect` refuses a token file that others can read, and says how to mend it. Orca on Windows is not supported: that was never tried.
+`connect` refuses a token file that others can read, and says how to mend it. The file has to be on a disk of the machine, not on a network share. **Use this only on a machine that nobody else uses**: every user of it can connect to port 9222 and take the sessions, or take the port before the browser does and be given them. Orca on Windows is not supported: that was never tried.
 
 [The design](docs/design.md#sessions-for-a-browser-elsewhere) has the steps of the hand-over and what is left open.
 

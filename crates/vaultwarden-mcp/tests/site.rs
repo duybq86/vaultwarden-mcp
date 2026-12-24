@@ -760,11 +760,18 @@ async fn the_certificate_has_to_be_vouched_for() {
 
 /// `connect`, next to the stand-in for Orca with this answer of the page.
 async fn orca_connect(d: &Remote, w: &World, answer: &str) -> Server {
+    orca_connect_for(&w.url, d, w, answer).await
+}
+
+/// The same, for another site than that of the item.
+async fn orca_connect_for(site: &str, d: &Remote, w: &World, answer: &str) -> Server {
     let (orca, _) = fake_orca(w.dir.path(), answer);
     let runtime = w.dir.path().join("run");
     let _ = std::fs::create_dir(&runtime);
     let env = [("XDG_RUNTIME_DIR".to_owned(), runtime)];
-    let mut s = d.connect(["--orca".as_ref(), orca.as_os_str()], &env).await;
+    let mut s = d
+        .connect(site, ["--orca".as_ref(), orca.as_os_str()], &env)
+        .await;
     s.secrets.push(SID.into());
     s
 }
@@ -899,6 +906,34 @@ async fn a_session_that_connect_cannot_place_is_ended() {
     assert_eq!(w.runtime_files(), 0);
     s.finish().await;
     assert!(d.stop().await.contains("\"result\":\"ended\""));
+}
+
+/// The server makes a session for a site that was not named beside the browser: Orca hears nothing of it, and the session ends at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_of_a_site_that_was_not_named_is_ended() {
+    let w = world("").await;
+    let d = Remote::start(&w.vault, &rule(&w.vault.ids[0], "web_login", ""), true).await;
+    // the same host at another port, and with another scheme
+    let port = w._webs[1].url.rsplit(':').next().unwrap();
+    for (n, site) in [
+        format!("http://localhost:{port}"),
+        w.url.replace("http:", "https:"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut s = orca_connect_for(site, &d, &w, "ok").await;
+        assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "site_not_listed");
+        assert_eq!((d.asked(KEEP), d.asked(DROP)), (0, n + 1));
+        assert_eq!(w.count("POST /web/session/destroy"), n + 1);
+        s.finish().await;
+    }
+    let told = w.orca();
+    assert!(
+        told.lines().all(|l| l.starts_with("tab profile list")),
+        "{told}"
+    );
+    d.stop().await;
 }
 
 /// The three messages of a hand-over, each lost in each direction.

@@ -1,5 +1,8 @@
 //! `vaultwarden-mcp connect`: an MCP server that runs next to the agent's browser and has no vault. It asks a Vaultwarden MCP elsewhere to
-//! sign in, gets nothing but the session, and opens it in that browser. The agent sees neither the token nor the session.
+//! sign in, gets nothing but the session, and opens it in that browser. Neither the token nor the session is in what it tells the agent.
+//!
+//! The server is trusted with the accounts, but not with this machine: `connect` opens only the sites named on its own command line,
+//! and passes on no text of the server but names of items.
 //!
 //! It keeps a session only when it has put it into the browser and the server knows. In every other case it takes it out again and
 //! tells the server, which ends the session at the site. When that message does not arrive, the server ends it by itself.
@@ -16,6 +19,8 @@ use tokio::sync::{Mutex, oneshot, watch};
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::address::{origin_of, parse_origin};
+use crate::answers;
 use crate::cdp::Cdp;
 use crate::client::{self, Wiped, refused_certificate};
 use crate::devtools;
@@ -28,9 +33,11 @@ use crate::orca::{self, Orca, Tab};
 use crate::session::{self, DROP, Given, KEEP, LOGIN};
 use crate::stop::stop_signal;
 
-pub const USAGE: &str = "usage: vaultwarden-mcp connect --server https://<host>/mcp --token-file <file> (--devtools http://127.0.0.1:<port> | --orca <program>)
+pub const USAGE: &str = "usage: vaultwarden-mcp connect --server https://<host>/mcp --token-file <file> --site https://<host> [--site ...]
+                               (--devtools http://127.0.0.1:<port> | --orca <program>)
                                            MCP server on standard input and output, next to the agent's browser; it opens the
-                                           sessions there that a Vaultwarden MCP elsewhere made (--orca: not on Windows)";
+                                           sessions there that a Vaultwarden MCP elsewhere made, for the named sites
+                                           only (--orca: not on Windows)";
 
 /// For a call that signs in: the server has a limit of its own, but may have to finish other sign-ins first.
 const SIGN_IN: Duration = Duration::from_secs(180);
@@ -55,6 +62,8 @@ enum Browser {
 struct Options {
     server: Url,
     token_file: PathBuf,
+    /// The only origins that are opened in the browser.
+    sites: Vec<String>,
     browser: Browser,
 }
 
@@ -62,6 +71,7 @@ impl Options {
     /// Reads the command line. An error is a text for the operator, or `None` when the usage says it all.
     fn parse(args: &[String]) -> std::result::Result<Self, Option<&'static str>> {
         let (mut server, mut file, mut browser) = (None, None, None);
+        let mut sites = Vec::new();
         let (pairs, []) = args.as_chunks::<2>() else {
             return Err(None);
         };
@@ -71,6 +81,12 @@ impl Options {
                     "--server must look like https://host/mcp, without user name, query or fragment",
                 )?).is_none(),
                 "--token-file" => file.replace(PathBuf::from(v)).is_none(),
+                "--site" => {
+                    sites.push(parse_origin(v).ok_or(
+                        "--site must be the address of a site without a path, like https://odoo.example.com",
+                    )?);
+                    true
+                }
                 "--devtools" => {
                     let to = devtools::endpoint(v).ok_or("--devtools must be http://, a loopback address and a port, and nothing else, like http://127.0.0.1:9222")?;
                     browser.replace(Browser::DevTools(to)).is_none()
@@ -92,9 +108,10 @@ impl Options {
             }
         }
         match (server, file, browser) {
-            (Some(server), Some(token_file), Some(browser)) => Ok(Options {
+            (Some(server), Some(token_file), Some(browser)) if !sites.is_empty() => Ok(Options {
                 server,
                 token_file,
+                sites,
                 browser,
             }),
             _ => Err(None),
@@ -196,8 +213,8 @@ impl Server {
         Ok(v["result"].take())
     }
 
-    /// Runs a tool of the server.
-    async fn tool(&self, name: &str, args: &Value) -> std::result::Result<Value, Value> {
+    /// Runs a tool of the server, and has `read` take what is known out of the answer.
+    async fn tool(&self, name: &str, args: &Value, read: fn(&Value) -> Option<Value>) -> Outcome {
         let call = json!({"name": name, "arguments": args});
         let mut r = self
             .ask("tools/call", call, CALL)
@@ -205,7 +222,7 @@ impl Server {
             .map_err(AgentError::body)?;
         let body = r["structuredContent"].take();
         if r["isError"] == json!(false) {
-            Ok(body)
+            read(&body).ok_or_else(|| AgentError::ServerUnavailable.body())
         } else {
             Err(error_of(&body))
         }
@@ -242,12 +259,10 @@ impl Server {
     }
 }
 
-/// The error that a server gave. Nothing else of the answer is passed on.
+/// The error that a server gave: its code, if it is known here, with the text from here.
 fn error_of(v: &Value) -> Value {
-    match (v["error"].as_str(), v["message"].as_str()) {
-        (Some(e), Some(m)) => json!({"error": e, "message": m}),
-        _ => AgentError::ServerUnavailable.body(),
-    }
+    let e = v["error"].as_str().and_then(AgentError::from_code);
+    e.unwrap_or(AgentError::ServerUnavailable).body()
 }
 
 /// What a sign-in has opened and may have to take back.
@@ -261,6 +276,7 @@ struct Opened {
 
 pub struct Connect {
     server: Server,
+    sites: Vec<String>,
     browser: Browser,
     /// Held during a sign-in: one at a time.
     sign_in: Mutex<()>,
@@ -280,6 +296,10 @@ impl Connect {
         let raw = read_private(&o.token_file).map_err(|e| match e {
             Refused::Missing => "cannot read the token file",
             Refused::Unsafe => OPEN,
+            #[cfg(windows)]
+            Refused::Elsewhere => {
+                "the token file must be on a disk of this machine, not on a network share"
+            }
         })?;
         let t = token(&raw).ok_or("the token file must hold the token of the server: at least 32 characters without spaces")?;
         let line = Zeroizing::new([b"Bearer ", t].concat());
@@ -294,6 +314,7 @@ impl Connect {
                 url: o.server,
                 auth,
             },
+            sites: o.sites,
             browser: o.browser,
             sign_in: Mutex::default(),
             stopping: watch::Sender::new(false),
@@ -314,11 +335,15 @@ impl Connect {
             #[cfg(unix)]
             Browser::Orca(_) => ("orca", None),
         };
-        let server = self.server.tool("status", &json!({})).await;
+        let server = self
+            .server
+            .tool("status", &json!({}), answers::status)
+            .await;
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "browser": kind,
             "browser_endpoint": at,
+            "sites": self.sites,
             "server": server.unwrap_or_else(|e| e),
         })
     }
@@ -360,7 +385,16 @@ impl Connect {
         end
     }
 
+    /// Whether sessions of this site may be opened here.
+    fn opens(&self, at: &Url) -> bool {
+        origin_of(at).is_some_and(|o| self.sites.contains(&o))
+    }
+
     async fn login(&self, args: &Value, opened: &mut Opened) -> Outcome {
+        let asked = args["url"].as_str().map(Url::parse);
+        if asked.is_some_and(|u| !u.is_ok_and(|u| self.opens(&u))) {
+            return Err(AgentError::SiteNotListed.body()); // no reason to use a secret
+        }
         // The browser first: without it, there is no reason to use a secret.
         let to = match &self.browser {
             Browser::DevTools(u) => Some(Cdp::connect(u).await.map_err(AgentError::body)?),
@@ -378,16 +412,20 @@ impl Connect {
         let Some(given) = Given::read(&v) else {
             return Err(AgentError::ServerUnavailable.body()); // the server ends that session by itself
         };
-        self.put(to, opened, given).await.map_err(AgentError::body)
+        let given = opened.given.insert(given);
+        if !self.opens(given.session().home) {
+            return Err(AgentError::SiteNotListed.body()); // `take_back` tells the server
+        }
+        self.put(to, opened).await.map_err(AgentError::body)
     }
 
     /// Opens the session in the browser.
-    async fn put(&self, to: Option<Cdp>, opened: &mut Opened, given: Given) -> Result<Value> {
+    async fn put(&self, to: Option<Cdp>, opened: &mut Opened) -> Result<Value> {
         #[cfg(unix)]
-        let Opened { given: slot, tab } = opened;
+        let Opened { given, tab } = opened;
         #[cfg(not(unix))]
-        let Opened { given: slot } = opened;
-        let given = &*slot.insert(given);
+        let Opened { given } = opened;
+        let given = given.as_ref().ok_or(AgentError::Stopped)?;
         let s = given.session();
         let keep = self.server.keep(&given.ticket);
         match (&self.browser, to) {
@@ -431,7 +469,7 @@ impl Connect {
 impl Tools for Connect {
     const INSTRUCTIONS: &'static str = "Uses credentials from the user's vault for you. You never see a password, a code or a key \
 and must not ask the user for one. Call find_items, then web_login with the id of an item whose \"action\" is web_login or \
-passkey_login; other actions cannot be used here. After web_login, continue in the tab that it opened, in the browser that \
+passkey_login; other actions cannot be used here, and only the sites in the answer of status can be opened. After web_login, continue in the tab that it opened, in the browser that \
 session_in names (devtools: at browser_endpoint; orca: with the orca command and page_id); other tabs do not share its session. \
 When a call fails, report the error code to the user; do not try to work around a refusal.";
 
@@ -453,7 +491,7 @@ When a call fails, report the error code to the user; do not try to work around 
         }
         Some(match name {
             "status" => Ok(self.status().await),
-            "find_items" => self.server.tool(name, args).await,
+            "find_items" => self.server.tool(name, args, answers::items).await,
             _ => self.web_login(args.clone()).await,
         })
     }
@@ -488,12 +526,14 @@ mod tests {
             let a: Vec<String> = line.split(' ').map(str::to_owned).collect();
             Options::parse(&a).map(|_| ())
         };
-        let all = "--server https://a.test/mcp --token-file /t --devtools http://127.0.0.1:9222";
+        let all = "--server https://a.test/mcp --token-file /t --devtools http://127.0.0.1:9222 --site https://b.test";
         assert!(parse(all).is_ok());
+        assert!(parse(&format!("{all} --site http://10.0.0.1:8069/")).is_ok());
         for usage in [
             "",
             "--server",
-            "--server https://a.test/mcp --token-file /t",
+            "--server https://a.test/mcp --token-file /t --site https://b.test",
+            "--server https://a.test/mcp --token-file /t --devtools http://127.0.0.1:9222",
             "--token-file /t --devtools http://127.0.0.1:9222",
             &format!("{all} --server https://b.test/mcp"),
             &format!("{all} --devtools http://127.0.0.1:9223"),
@@ -505,6 +545,11 @@ mod tests {
             "--server http://a.test/mcp --token-file /t --devtools http://127.0.0.1:9222",
             "--server https://a.test/mcp --token-file /t --devtools http://10.0.0.1:9222",
             "--server https://a.test/mcp --token-file /t --orca orca",
+            &format!("{all} --site b.test"),
+            &format!("{all} --site https://b.test/odoo"),
+            &format!("{all} --site https://*.test/?x"),
+            &format!("{all} --site https://name@b.test"),
+            &format!("{all} --site file:///"),
         ] {
             assert!(matches!(parse(told), Err(Some(_))), "{told}");
         }

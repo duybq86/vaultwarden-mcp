@@ -151,7 +151,7 @@ async fn odoo_sessions_go_through_connect() {
         let b = AgentBrowser::start().await;
         let d = Remote::start(&w.vault, &w.rules(), true).await;
         let to = ["--devtools".as_ref(), b.endpoint.as_ref()];
-        let mut s = d.connect(to, &[]).await;
+        let mut s = d.connect(&w.url, to, &[]).await;
         s.secrets.push(w.key.clone());
         let mut seen = String::new();
         for i in 0..3 {
@@ -205,7 +205,8 @@ async fn odoo_sessions_go_to_orca() {
         let d;
         let mut s = if through {
             d = Remote::start(&w.vault, &w.rules(), true).await;
-            d.connect(["--orca".as_ref(), program.as_ref()], &[]).await
+            d.connect(&w.url, ["--orca".as_ref(), program.as_ref()], &[])
+                .await
         } else {
             let rules = format!("orca = {program:?}\n{}", w.rules());
             Server::start_with(&w.vault, "http://127.0.0.1:9", &rules, common::MASTER).await

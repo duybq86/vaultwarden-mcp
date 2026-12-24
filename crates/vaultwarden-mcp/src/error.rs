@@ -109,6 +109,10 @@ pub enum AgentError {
         "the Vaultwarden MCP server does not hand over sessions; the operator has to set connect = true under [daemon]"
     )]
     ConnectOff,
+    #[error(
+        "the site is not one that the operator named with --site for `vaultwarden-mcp connect` on this machine; nothing was opened in the browser"
+    )]
+    SiteNotListed,
     #[error("the browser could not be reached or started")]
     BrowserUnavailable,
     #[error(
@@ -125,56 +129,77 @@ pub enum AgentError {
     BadVaultData,
 }
 
-impl AgentError {
-    /// Stable machine-readable code.
-    #[must_use]
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::BadArguments => "bad_arguments",
-            Self::NotAllowed => "not_allowed",
-            Self::RuleExpired => "rule_expired",
-            Self::NoUsesLeft => "no_uses_left",
-            Self::NoUsableUri => "no_usable_uri",
-            Self::OriginMismatch => "origin_mismatch",
-            Self::UnsafeForm => "unsafe_form",
-            Self::RequestBlocked => "request_blocked",
-            Self::SessionNotTransferred => "session_not_transferred",
-            Self::NoLoginForm => "no_login_form",
-            Self::AmbiguousForm => "ambiguous_form",
-            Self::SiteUnsupported => "site_unsupported",
-            Self::AddressRefused => "address_refused",
-            Self::CertificateRefused => "certificate_refused",
-            Self::MissingField => "missing_field",
-            Self::PasswordRejected => "password_rejected",
-            Self::OtpRejected => "otp_rejected",
-            Self::NoPasskey => "no_passkey",
-            Self::PasskeyMismatch => "passkey_mismatch",
-            Self::UnsupportedPasskey => "unsupported_passkey",
-            Self::NoPasskeyRequest => "no_passkey_request",
-            Self::PasskeyRejected => "passkey_rejected",
-            Self::UnsupportedSshKey => "unsupported_ssh_key",
-            Self::NoSshAgent => "no_ssh_agent",
-            Self::BadTlsItem => "bad_tls_item",
-            Self::ExportFailed => "export_failed",
-            Self::Timeout => "timeout",
-            Self::Stopped => "stopped",
-            Self::NavigationFailed => "navigation_failed",
-            Self::NoBrowser => "no_browser",
-            Self::HandoverOver => "handover_over",
-            Self::ServerUnavailable => "server_unavailable",
-            Self::ServerCertificate => "server_certificate_refused",
-            Self::ServerBusy => "server_busy",
-            Self::ServerRefused => "server_refused",
-            Self::ConnectOff => "connect_off",
-            Self::BrowserUnavailable => "browser_unavailable",
-            Self::UnsafeBrowser => "unsafe_browser",
-            Self::BrowserCommand => "browser_command",
-            Self::UnlockFailed => "unlock_failed",
-            Self::VaultUnavailable => "vault_unavailable",
-            Self::BadVaultData => "bad_vault_data",
-        }
-    }
+/// The codes, once for both directions.
+macro_rules! codes {
+    ($($error:ident $code:literal)*) => {
+        impl AgentError {
+            /// Stable machine-readable code.
+            #[must_use]
+            pub fn code(self) -> &'static str {
+                match self {
+                    $(Self::$error => $code,)*
+                }
+            }
 
+            /// The error with this code.
+            #[must_use]
+            pub fn from_code(code: &str) -> Option<Self> {
+                match code {
+                    $($code => Some(Self::$error),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+codes! {
+    BadArguments "bad_arguments"
+    NotAllowed "not_allowed"
+    RuleExpired "rule_expired"
+    NoUsesLeft "no_uses_left"
+    NoUsableUri "no_usable_uri"
+    OriginMismatch "origin_mismatch"
+    UnsafeForm "unsafe_form"
+    RequestBlocked "request_blocked"
+    SessionNotTransferred "session_not_transferred"
+    NoLoginForm "no_login_form"
+    AmbiguousForm "ambiguous_form"
+    SiteUnsupported "site_unsupported"
+    AddressRefused "address_refused"
+    CertificateRefused "certificate_refused"
+    MissingField "missing_field"
+    PasswordRejected "password_rejected"
+    OtpRejected "otp_rejected"
+    NoPasskey "no_passkey"
+    PasskeyMismatch "passkey_mismatch"
+    UnsupportedPasskey "unsupported_passkey"
+    NoPasskeyRequest "no_passkey_request"
+    PasskeyRejected "passkey_rejected"
+    UnsupportedSshKey "unsupported_ssh_key"
+    NoSshAgent "no_ssh_agent"
+    BadTlsItem "bad_tls_item"
+    ExportFailed "export_failed"
+    Timeout "timeout"
+    Stopped "stopped"
+    NavigationFailed "navigation_failed"
+    NoBrowser "no_browser"
+    HandoverOver "handover_over"
+    ServerUnavailable "server_unavailable"
+    ServerCertificate "server_certificate_refused"
+    ServerBusy "server_busy"
+    ServerRefused "server_refused"
+    ConnectOff "connect_off"
+    SiteNotListed "site_not_listed"
+    BrowserUnavailable "browser_unavailable"
+    UnsafeBrowser "unsafe_browser"
+    BrowserCommand "browser_command"
+    UnlockFailed "unlock_failed"
+    VaultUnavailable "vault_unavailable"
+    BadVaultData "bad_vault_data"
+}
+
+impl AgentError {
     /// What an agent gets to see.
     #[must_use]
     pub fn body(self) -> Value {

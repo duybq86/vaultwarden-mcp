@@ -15,11 +15,9 @@ unsafe_code = "forbid"
 base64 = "0.23"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-getrandom = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 scrub = { path = "../scrub" }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 time = { version = "0.3", features = ["parsing", "formatting"] }
@@ -32,6 +30,7 @@ zeroizing-alloc = "0.1"
 # The server.
 [target.'cfg(unix)'.dependencies]
 command-fds = { version = "0.3", features = ["tokio"] }
+getrandom = "0.4"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
@@ -39,6 +38,7 @@ hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 nix = { version = "0.32", default-features = false, features = ["sched"] }
 p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8"] }
 rustix = { version = "1", features = ["fs", "net", "pipe", "process"] }
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 signature = "3"
 ssh-encoding = "0.4"

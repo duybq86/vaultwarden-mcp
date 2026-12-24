@@ -35,7 +35,7 @@ use crate::ssh::{self, Key, Public, Refusal, Request, Session};
 use crate::tls::Pair;
 use crate::vault::Vault;
 
-const MAX_FOUND: usize = 50;
+const MAX_FOUND: usize = crate::answers::MAX_ITEMS;
 /// For taking back what a sign-in has opened, when it fails or is stopped.
 const TAKE_BACK: Duration = Duration::from_secs(10);
 /// How long exported files stay.

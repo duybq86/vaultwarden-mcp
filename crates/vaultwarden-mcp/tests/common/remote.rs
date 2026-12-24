@@ -142,8 +142,13 @@ impl Remote {
         }
     }
 
-    /// `connect` with this browser: an option and its value.
-    pub async fn connect(&self, browser: [&OsStr; 2], env: &[(String, PathBuf)]) -> Server {
+    /// `connect` for this site, with this browser: an option and its value.
+    pub async fn connect(
+        &self,
+        site: &str,
+        browser: [&OsStr; 2],
+        env: &[(String, PathBuf)],
+    ) -> Server {
         let dir = tempfile::tempdir().unwrap();
         private(&dir.path().join("token"), &format!("{TOKEN}\n"));
         std::fs::write(dir.path().join("ca"), &self.ca).unwrap();
@@ -155,6 +160,8 @@ impl Remote {
             url.as_ref(),
             "--token-file".as_ref(),
             token.as_os_str(),
+            "--site".as_ref(),
+            site.as_ref(),
             browser[0],
             browser[1],
         ];

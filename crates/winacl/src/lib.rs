@@ -1,5 +1,5 @@
-//! The two questions that the standard library cannot answer on Windows: who may use an open file, and who is running this
-//! program. Both answers are text, so that everything that judges them is safe code elsewhere. This crate exists because the main
+//! The questions that the standard library cannot answer on Windows: who may use an open file, where it is, and who is running this
+//! program. The answers are text, so that everything that judges them is safe code elsewhere. This crate exists because the main
 //! one forbids `unsafe`. It is empty on other systems.
 #![cfg(windows)]
 
@@ -17,6 +17,7 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GetTokenInformation, OWNER_SECURITY_INFORMATION, TOKEN_QUERY,
     TOKEN_USER, TokenUser,
 };
+use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// Memory that Windows allocated and that `LocalFree` gives back.
@@ -86,6 +87,28 @@ pub fn descriptor(file: &File) -> Result<String> {
     let text = Local(text.cast());
     // SAFETY: the call above made this text, and `text` keeps it until the end.
     Ok(unsafe { copy(text.0.cast()) })
+}
+
+/// The full path of an open file, without links: `\\?\C:\...` on a drive, `\\?\UNC\...` on another machine.
+///
+/// # Errors
+/// Those of the system, also when the file is on no drive and no other machine.
+pub fn path(file: &File) -> Result<String> {
+    // longer than any path
+    let mut room = vec![0u16; 1 << 16];
+    // SAFETY: the handle is open as long as `file` is borrowed, and the size is that of `room`.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            room.as_mut_ptr(),
+            room.len() as u32,
+            0, // the normal name, with a drive letter
+        )
+    };
+    match room.get(..n as usize) {
+        Some(text @ [_, ..]) => Ok(String::from_utf16_lossy(text)),
+        _ => Err(Error::last_os_error()),
+    }
 }
 
 /// The security identifier (`S-1-...`) of the user that runs this program.

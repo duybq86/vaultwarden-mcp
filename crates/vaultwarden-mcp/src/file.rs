@@ -9,6 +9,9 @@ use zeroize::Zeroizing;
 pub enum Refused {
     Missing,
     Unsafe,
+    /// On another machine, which would decide who may read it.
+    #[cfg(windows)]
+    Elsewhere,
 }
 
 const MAX_FILE: u64 = 1 << 20;
@@ -65,7 +68,8 @@ pub fn read_private(path: &Path) -> Result<Zeroizing<Vec<u8>>, Refused> {
 }
 
 /// The same on Windows, which has no permission bits but a list of who may do what. The list is that of the open file, and nobody
-/// can change or replace the file while it is open.
+/// can change or replace the file while it is open. The file has to be on a disk of this machine: another one would keep its own list, and
+/// asking it already tells it who this user is.
 ///
 /// # Errors
 /// [`Refused`].
@@ -74,11 +78,19 @@ pub fn read_private(path: &Path) -> Result<Zeroizing<Vec<u8>>, Refused> {
     use std::io::Read as _;
     use std::os::windows::fs::OpenOptionsExt as _;
     const FILE_SHARE_READ: u32 = 1;
+    let full = std::path::absolute(path).map_err(|_| Refused::Missing)?;
+    if !on_a_drive(&full.to_string_lossy()) {
+        return Err(Refused::Elsewhere);
+    }
     let f = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .open(path)
         .map_err(|_| Refused::Missing)?;
+    // where links and the letters of network drives lead
+    if !winacl::path(&f).is_ok_and(|p| on_a_drive(&p)) {
+        return Err(Refused::Elsewhere);
+    }
     let m = f.metadata().map_err(|_| Refused::Missing)?;
     let list = winacl::descriptor(&f).map_err(|_| Refused::Unsafe)?;
     let me = winacl::user().map_err(|_| Refused::Unsafe)?;
@@ -90,6 +102,13 @@ pub fn read_private(path: &Path) -> Result<Zeroizing<Vec<u8>>, Refused> {
         .read_to_end(&mut out)
         .map_err(|_| Refused::Missing)?;
     Ok(out)
+}
+
+/// Whether a full Windows path begins with a drive letter, and so not with the name of a machine (`\\machine\share`) or a device.
+#[cfg(any(windows, test))]
+fn on_a_drive(path: &str) -> bool {
+    let p = path.strip_prefix(r"\\?\").unwrap_or(path).as_bytes();
+    matches!(p, [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic())
 }
 
 /// Whether a security descriptor gives access to nobody but `me`, the system and the administrators, who can read everything anyway.
@@ -171,6 +190,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn network_paths_are_told_from_drives() {
+        for good in [r"C:\Users\a\token", r"\\?\d:\token"] {
+            assert!(on_a_drive(good), "{good}");
+        }
+        for bad in [
+            r"\\machine\share\token",
+            r"\\?\UNC\machine\share\token",
+            r"\\.\C:\token",
+            r"\\.\pipe\token",
+            r"\\?\Volume{0}\token",
+            r"\token",
+            "C:token",
+            "",
+        ] {
+            assert!(!on_a_drive(bad), "{bad}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_private_file_is_only_for_its_owner() {
@@ -217,6 +255,18 @@ mod tests {
         let me = format!("*{}:F", winacl::user().unwrap());
         icacls(&["/reset"]);
         icacls(&["/inheritance:r", "/grant:r", &me]);
+        // the same file, by way of the network
+        let there = f.to_str().unwrap().replacen(':', "$", 1);
+        for there in [
+            format!(r"\\localhost\{there}"),
+            format!(r"\\?\UNC\localhost\{there}"),
+            format!("//localhost/{there}"),
+        ] {
+            assert_eq!(
+                read_private(Path::new(&there)).unwrap_err(),
+                Refused::Elsewhere
+            );
+        }
         assert_eq!(read_private(&f).unwrap().as_slice(), b"x");
     }
 }

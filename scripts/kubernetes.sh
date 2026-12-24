@@ -174,7 +174,7 @@ if [ "$on" = 1 ]; then grep -q '"error":"address_refused"' <<<"$a" || fail "logi
 beside() { # connect as on the machine of a user; there is no browser at that address
   { for t in status find_items; do echo "{\"jsonrpc\":\"2.0\",\"id\":\"$t\",\"method\":\"tools/call\",\"params\":{\"name\":\"$t\"}}"; done
     sleep 3; } | docker run --rm -i --name "$name-connect" --network "$name" --add-host "$host:$(ip "$name-traefik")" --user "$(id -u):$(id -g)" --read-only --cap-drop ALL \
-    -v "$TEST_DIR/own-token:/token:ro" "$@" "$image" connect --server "https://$host/mcp" --token-file /token --devtools http://127.0.0.1:9222
+    -v "$TEST_DIR/own-token:/token:ro" "$@" "$image" connect --server "https://$host/mcp" --token-file /token --site https://site.example.test --devtools http://127.0.0.1:9222
 }
 a=$(beside -v "$TEST_DIR/ca.crt:/etc/ssl/certs/ca-certificates.crt:ro" 2>&1)
 grep -q '"name":"Fake site"' <<<"$a" && grep -q '"browser":"none"' <<<"$a" || fail "connect: $a"

@@ -2,6 +2,8 @@
 //! The design and its limits are in `docs/design.md`.
 
 // What `vaultwarden-mcp connect` needs. This part runs on Windows too.
+mod address;
+mod answers;
 pub mod cdp;
 mod client;
 pub mod connect;

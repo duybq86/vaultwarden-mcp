@@ -4,6 +4,8 @@
 use url::{Host, Url};
 use vwclient::{ItemUri, UriMatch};
 
+pub use crate::address::{origin_of, parse_origin};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
     Origin,
@@ -21,27 +23,6 @@ pub struct Rule {
 /// The addresses an item may be used on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Binding(Vec<Rule>);
-
-/// `scheme://host[:port]` of an http(s) address without user info; `None` for anything else.
-#[must_use]
-pub fn origin_of(u: &Url) -> Option<String> {
-    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some()
-    {
-        return None;
-    }
-    u.host()?;
-    Some(u.origin().ascii_serialization())
-}
-
-/// Parses text that must be an origin and nothing more.
-#[must_use]
-pub fn parse_origin(s: &str) -> Option<String> {
-    let u = Url::parse(s).ok()?;
-    if u.path() != "/" || u.query().is_some() || u.fragment().is_some() {
-        return None;
-    }
-    origin_of(&u)
-}
 
 /// True for `localhost`, `*.localhost` and loopback addresses.
 #[must_use]
