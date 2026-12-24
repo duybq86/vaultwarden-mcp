@@ -1259,7 +1259,7 @@
      "op": "SCMP_CMP_MASKED_EQ"
     }
    ],
-   "comment": "Added for Vaultusher: user, process and network namespaces without root, for the sandbox of Chrome. Not mount, cgroup, host name and IPC namespaces",
+   "comment": "Added for Vaultwarden MCP: user, process and network namespaces without root, for the sandbox of Chrome. Not mount, cgroup, host name and IPC namespaces",
    "excludes": {
     "arches": [
      "s390",
@@ -1279,14 +1279,14 @@
      "op": "SCMP_CMP_MASKED_EQ"
     }
    ],
-   "comment": "Added for Vaultusher: the same for the network filter, and no time namespace either"
+   "comment": "Added for Vaultwarden MCP: the same for the network filter, and no time namespace either"
   },
   {
    "names": [
     "chroot"
    ],
    "action": "SCMP_ACT_ALLOW",
-   "comment": "Added for Vaultusher: the sandbox of Chrome gives up the file system with it. Works only with CAP_SYS_CHROOT, so only inside a user namespace"
+   "comment": "Added for Vaultwarden MCP: the sandbox of Chrome gives up the file system with it. Works only with CAP_SYS_CHROOT, so only inside a user namespace"
   }
  ]
 }

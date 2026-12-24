@@ -15,10 +15,10 @@ use p256::ecdsa::{DerSignature, SigningKey, VerifyingKey};
 use p256::pkcs8::EncodePrivateKey as _;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use vaultusher::cdp::Page;
-use vaultusher::error::AgentError;
-use vaultusher::origin::Binding;
-use vaultusher::passkey::Authenticator;
+use vaultwarden_mcp::cdp::Page;
+use vaultwarden_mcp::error::AgentError;
+use vaultwarden_mcp::origin::Binding;
+use vaultwarden_mcp::passkey::Authenticator;
 use vwclient::testkit::{Item, Req, Resp, Server as Web, rand};
 use vwclient::{Client, Config, Credentials};
 

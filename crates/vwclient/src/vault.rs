@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): URI match rules and passkeys.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules and passkeys.
 
 //! Sync, exact-name lookup and lazy decryption of item fields.
 

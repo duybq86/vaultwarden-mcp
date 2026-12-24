@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): unused method removed.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): unused method removed.
 
 //! Output scrubbing: removes secret values, and their common encodings, from text.
 //!

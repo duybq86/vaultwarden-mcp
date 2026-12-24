@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): user agent; proxies are never used.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): user agent; proxies are never used.
 
 //! HTTP transport: no redirects, bounded response size, request and response bodies in wiped buffers.
 
@@ -66,7 +66,7 @@ impl Transport {
             .connect_timeout(Duration::from_secs(15))
             .pool_idle_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(2)
-            .user_agent("vaultusher");
+            .user_agent("vaultwarden-mcp");
         if c.insecure_skip_verify {
             b = b.tls_danger_accept_invalid_certs(true);
         }

@@ -1,9 +1,9 @@
-# Vaultusher design
+# Vaultwarden MCP design
 
 Status: sign-in with password, one-time code and passkey works and is tested with fake data, over stdio, HTTP and in a container.
 No security audit has been done.
 
-Vaultusher lets an AI agent (Claude Code, Codex, Orca and others) use credentials from a Vaultwarden vault without
+Vaultwarden MCP lets an AI agent (Claude Code, Codex, Orca and others) use credentials from a Vaultwarden vault without
 putting their values into the agent's context. The main case is signing in to web sites, so that the agent does not have
 to wait for a person.
 
@@ -42,15 +42,15 @@ transcript, MCP results, error texts or logs.
 
 ### Limits, stated plainly
 
-1. **Same user, no wall.** An agent with a shell that runs as the same user as Vaultusher can read the master password
+1. **Same user, no wall.** An agent with a shell that runs as the same user as Vaultwarden MCP can read the master password
    file, run the password command, start its own copy, change the configuration, or attach a debugger to the private
    browser.
-   Vaultusher turns off core dumps and, on Linux, memory reading of its own process, but that only raises the effort. A
+   Vaultwarden MCP turns off core dumps and, on Linux, memory reading of its own process, but that only raises the effort. A
    stronger separation needs another user, a container, or another machine (section 7, with what each leaves open).
 2. **The session is the prize.** After a sign-in the agent holds session cookies and can do what the account can do,
    including changing the password on sites that do not ask for the old one. Give agents accounts with few rights.
 3. **The site gets the password.** Any script on the login page can read it, and the site can send it back. A copy in an
-   unknown form inside a session cookie, or on a page the agent opens later, cannot be recognised. Vaultusher therefore
+   unknown form inside a session cookie, or on a page the agent opens later, cannot be recognised. Vaultwarden MCP therefore
    hands over as little as possible: cookies, and nothing else (section 6).
 4. **The vault server is trusted for integrity.** Bitwarden fields are encrypted one by one, and the format does not tie a
    URI to a password. A hostile server that knows which ciphertext is which could swap fields under the same key.
@@ -130,7 +130,7 @@ replace the built-ins it uses.
 Before a secret is written, the form is judged the way the browser would send it: relative addresses count from the
 document's base address, and the button can override the form. A form that points to a foreign origin or names `get` is
 refused. A form that names no valid method would be sent with GET; many pages leave the method out because a script sends the
-form, so Vaultusher sets it to POST. Pages with several password fields are refused, and frames are ignored.
+form, so Vaultwarden MCP sets it to POST. Pages with several password fields are refused, and frames are ignored.
 
 ## 6. Web sign-in
 
@@ -143,7 +143,7 @@ in the agent's browser after the hand-over. That is a heuristic; the agent shoul
 
 ### Steps
 
-1. Vaultusher starts its own browser with an empty temporary profile, controlled through two pipes
+1. Vaultwarden MCP starts its own browser with an empty temporary profile, controlled through two pipes
    (`--remote-debugging-pipe`). There is no port that another program could connect to. The sign-in runs in an in-memory
    browser context. The browser gets a short list of environment variables and no others: `SSLKEYLOGFILE`, for one, would
    make it write the TLS keys of the sign-in to a file.
@@ -154,9 +154,9 @@ in the agent's browser after the hand-over. That is a heuristic; the agent shoul
 5. The private browser is killed and its directory removed.
 
 The context in step 3 is bound to the DevTools connection that made it (`disposeOnDetach`): the agent's browser removes it,
-with its cookies, when that connection ends. Vaultusher keeps the connection only after success, and only until the last tab
+with its cookies, when that connection ends. Vaultwarden MCP keeps the connection only after success, and only until the last tab
 of the context is closed. So a failed or cancelled call
-and a killed Vaultusher leave no session behind, without any clean-up code that would have to run.
+and a killed Vaultwarden MCP leave no session behind, without any clean-up code that would have to run.
 
 Directories of private browsers that were left behind are recognised by name, owner, mode 0700, a marked lock file nobody
 holds, and no foreign content. The mark is written under the lock, so this also covers one that was given up before the lock
@@ -171,7 +171,7 @@ filter that covers those ways is outside the browser (section 7), which is on in
 desktop. Without it, add rules only for sites whose login pages and their scripts you trust.
 
 Checking the form is not enough: a server can answer the POST with a 307 or 308 redirect, and the browser then sends the
-password on. So the browser holds back the requests that DevTools `Fetch` covers until Vaultusher has judged them (enabled on the
+password on. So the browser holds back the requests that DevTools `Fetch` covers until Vaultwarden MCP has judged them (enabled on the
 browser and not on the tab). Before the first secret is written, everything passes. After that:
 
 - requests to origins other than those of the item are stopped; a stopped document also ends the sign-in;
@@ -232,7 +232,7 @@ fills in a password there:
 | `browser_network_requests` (list) | No |
 | `browser_network_request`, part `request-body`, **after** the sign-in | **Yes** |
 
-Vaultusher cannot filter the output of another MCP server, and an injected agent could also answer requests itself and show a
+Vaultwarden MCP cannot filter the output of another MCP server, and an injected agent could also answer requests itself and show a
 fake page at the right address. The mode was removed.
 
 ### Setting up the agent's browser
@@ -247,14 +247,14 @@ query is refused, since it could hold a credential and agents see the endpoint.
 
 | | Desktop, stdio | Daemon | Container or Kubernetes |
 |---|---|---|---|
-| Command | `vaultusher serve` | `vaultusher daemon` | `vaultusher daemon` |
+| Command | `vaultwarden-mcp serve` | `vaultwarden-mcp daemon` | `vaultwarden-mcp daemon` |
 | Transport | Child process of the agent | Streamable HTTP on loopback | Streamable HTTP |
 | Caller check | None needed | Token, `Host` and `Origin` | The same |
 | Master password from | Command (OS keyring) or private file | The same | Mounted secret file |
 | Unlocked key | Memory of the process | Memory; locked after idle time | The same |
 | Separation from the agent | None (same user) | By the operating system, when run as another user | By the container: no shared volume or process namespace. Not from whoever may control containers |
 | Network filter around the private browser | **Off** unless `confine_network` is set and the system allows it | The same | On |
-| Agent's browser | Local, network not limited | The same | Container of the same pod with a filter of its own, reached through Vaultusher |
+| Agent's browser | Local, network not limited | The same | Container of the same pod with a filter of its own, reached through Vaultwarden MCP |
 
 Notes:
 
@@ -272,7 +272,7 @@ Notes:
 no tool needs them. When the client hangs up, a running sign-in is cancelled.
 
 - **Token.** Read from `token_file`, at least 32 characters. Without it the program does not start. The hashes of the two tokens
-  are compared in constant time. There is one token, so all callers share rules and `max_uses`; run one Vaultusher per agent.
+  are compared in constant time. There is one token, so all callers share rules and `max_uses`; run one Vaultwarden MCP per agent.
 - **`Host`** must be the address it listens on, or that of the configured `url`. **A request with an `Origin` is refused**, whatever
   it says: no web page has a reason to call. Together they stop DNS rebinding.
 - It listens on `127.0.0.1` by default. Any other address needs `listen` and `url` in the configuration.
@@ -309,19 +309,19 @@ included. They share no volume and no processes. Neither of the two browsers see
  agent (other pod or container)
    |  HTTP with token: /mcp, and DevTools of the agent's browser
    v
- +-- pod --------------------------------------------------------------+
- |  vaultusher --127.0.0.1:9222--> agent-browser (launcher and proxy)  |
- |     |  pipes, and a proxy            |  DevTools, and a proxy        |
- |     v                                v                               |
- |  private browser                  browser of the agent               |
- |  own network, no way out          own network, no way out            |
- |  proxy: hosts of the item         proxy: public addresses, no vault  |
- +----------------------------------------------------------------------+
+ +-- pod --------------------------------------------------------------------+
+ |  vaultwarden-mcp --127.0.0.1:9222--> agent-browser (launcher, proxy)     |
+ |     |  pipes, and a proxy                |  DevTools, and a proxy        |
+ |     v                                    v                               |
+ |  private browser                      browser of the agent               |
+ |  own network, no way out              own network, no way out            |
+ |  proxy: hosts of the item             proxy: public addresses, no vault  |
+ +--------------------------------------------------------------------------+
 ```
 
 **The hand-over between containers.** A browser's DevTools port has no password: who reaches it owns the browser and every session
-in it. Chrome opens it on loopback only, and that stays so. Vaultusher reaches it because both are in one pod. The agent reaches it
-through Vaultusher, which passes DevTools on at its own address, behind the same token. So nothing without a password is on the
+in it. Chrome opens it on loopback only, and that stays so. Vaultwarden MCP reaches it because both are in one pod. The agent reaches it
+through Vaultwarden MCP, which passes DevTools on at its own address, behind the same token. So nothing without a password is on the
 network. DevTools clients have to send the header; Playwright can (`connectOverCDP` with `headers`).
 
 Two other ways were left out. Opening the DevTools port to the network with a network policy in front makes the policy the only
@@ -340,7 +340,7 @@ shares a loopback with the pod.
 The test opens the same addresses in a plain browser in a second pod, where all of them answer.
 
 **The agent's browser** needs this because the agent controls it fully, and because a `NetworkPolicy` judges the pod and cannot tell its
-containers apart. `vaultusher agent-browser` starts it in the way described below for the private browser. The browser has no
+containers apart. `vaultwarden-mcp agent-browser` starts it in the way described below for the private browser. The browser has no
 route, whatever the agent sets through DevTools. No privilege is needed beyond what its own sandbox needs. A pod of its own was the
 other choice, but then DevTools, which have no password, would have to be on the network between the pods.
 
@@ -362,8 +362,8 @@ This does what the gate of section 6 cannot: it is outside of the browser. With 
 
 1. The private browser starts in a **new network namespace**. It holds a loopback interface and nothing else: no route, no name
    server. Whatever Chrome tries, with UDP, TCP or name lookups, ends there. The kernel enforces this, not Chrome.
-2. A small proxy (SOCKS 5) is the only way out. Its socket is made inside the namespace and handed to Vaultusher, which accepts
-   connections from it and dials from outside. Host names go to the proxy as text; Vaultusher looks up only those it lets through.
+2. A small proxy (SOCKS 5) is the only way out. Its socket is made inside the namespace and handed to Vaultwarden MCP, which accepts
+   connections from it and dials from outside. Host names go to the proxy as text; Vaultwarden MCP looks up only those it lets through.
 3. The proxy lets through **host and port of the item's origins**. If a login page needs scripts from elsewhere, the operator lists those
    origins in the rule (`load_from`). They are open only until the first secret goes in; then their connections are cut before the
    secret is written. Hosts refused before that moment are logged, so that the operator can see what a page lacks.
@@ -373,7 +373,7 @@ This does what the gate of section 6 cannot: it is outside of the browser. With 
    rule, or a range; it opens these addresses for this host only.
 5. At most 128 connections are open at once.
 
-If the namespace cannot be made, Vaultusher does not start. There is no fallback.
+If the namespace cannot be made, Vaultwarden MCP does not start. There is no fallback.
 
 What it does not stop: a script can still send what it reads to the site itself, for instance into a public comment. The
 filter judges host and port, not content; the gate still judges addresses. Before the secret goes in, a page can reach the
@@ -423,11 +423,11 @@ operator can tell from the rule what a site will get. A rule written before pass
 
 | Check | By | When |
 |---|---|---|
-| The relying party id is the host of an allowed address of the item, or a parent domain of one | Vaultusher | Before a browser starts (`passkey_mismatch`) |
-| The page is allowed by the rules, including "exact" and "starts with", and **its own** host is the relying party id or below it | Vaultusher | Before the key goes in, and before any document loads in the tab while it is in |
+| The relying party id is the host of an allowed address of the item, or a parent domain of one | Vaultwarden MCP | Before a browser starts (`passkey_mismatch`) |
+| The page is allowed by the rules, including "exact" and "starts with", and **its own** host is the relying party id or below it | Vaultwarden MCP | Before the key goes in, and before any document loads in the tab while it is in |
 | The relying party id is not a public suffix such as `co.uk`, and fits the origin that asks | Chrome | At each request of a page |
 | Related origins (a site lets other domains use its passkeys) | Never reached | The second check refuses such pages, although Chrome would allow them |
-| Key: PKCS#8, elliptic curve P-256, parsed as a whole; counter 0; one fitting passkey in the item | Vaultusher | Before a browser starts (`unsupported_passkey`) |
+| Key: PKCS#8, elliptic curve P-256, parsed as a whole; counter 0; one fitting passkey in the item | Vaultwarden MCP | Before a browser starts (`unsupported_passkey`) |
 
 A counter above 0 would have to be written back to the vault, which is read only here. A missing or unreadable counter is
 refused with `bad_vault_data`; the official browser extension stores a counter of 0. An item without a passkey gives `no_passkey`.
@@ -448,7 +448,7 @@ refused with `bad_vault_data`; the official browser extension stores a counter o
    first, and the empty authenticator stays for 20 ms: Chrome does not report a signature that ends while its authenticator is
    being removed, and the limit below depends on the reports. A site that gets the signature through the gate can then not ask
    for another one, or create a new passkey.
-6. When the sign-in fails, runs out of time or is cancelled, or when Vaultusher is killed, the private browser is killed. The key
+6. When the sign-in fails, runs out of time or is cancelled, or when Vaultwarden MCP is killed, the private browser is killed. The key
    was only in its memory: a test searches the files it left behind. There is no command to remove the key in these cases,
    since waiting for its answer could exceed the time limit. The limit counts from the first page, not from the start of the
    browser.
@@ -476,7 +476,7 @@ is no authenticator of ours and no key; the tests look for it there.
 ### Tried with a real Bitwarden client
 
 On 2026-12-23 the official browser extension 2026.11.2, connected to a throwaway Vaultwarden 1.38.0, created a passkey for a test
-site and stored it in a new item. Vaultusher signed in with it twice. The site saw the same flags (`1d`), counter (0) and user
+site and stored it in a new item. Vaultwarden MCP signed in with it twice. The site saw the same flags (`1d`), counter (0) and user
 as in a signature made by the extension itself, and the extension could still sign in afterwards. This was done by hand and is
 not part of the test suite. Not tried: passkeys made by the mobile or desktop clients, and real web sites.
 
@@ -540,7 +540,7 @@ The end-to-end tests check that:
   attacker's server records every request and receives none; the same for a page that copies its input through fetch,
   beacon, image, WebSocket and worker;
 - a page that changes its address when the field gets the focus, or changes address or form target from a custom element while
-  Vaultusher prepares the form, gets nothing;
+  Vaultwarden MCP prepares the form, gets nothing;
 - the private browser gets no environment variable outside the list, sends no WebRTC packet over UDP and looks up no name for
   STUN, `dns-prefetch` or `preconnect`;
 - a refused password is sent once, and uses are counted;
@@ -561,7 +561,7 @@ passed on to a real browser. By hand, on 2026-12-24: the MCP SDK for TypeScript 
 
 `scripts/container.sh` builds the image and runs `deploy/compose.yaml` with a fake shop, an attacker and a throwaway Vaultwarden.
 The login page sends out what is typed through WebTransport, WebRTC over TCP and name lookups, by name and by address. With the
-filter the sign-in works and the attacker gets nothing. **A second Vaultusher without the filter signs in at the same page, and all
+filter the sign-in works and the attacker gets nothing. **A second Vaultwarden MCP without the filter signs in at the same page, and all
 three arrive.** The script also checks that a script from `load_from` loads, that Chrome's sandbox is on, that agents
 reach no other port, that a client that hangs up ends its sign-in, that the process has no capability and cannot write to its
 root file system, that no process and no profile is left, that no secret is in log, environment or image, and that nothing starts

@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use url::Url;
-use vaultusher::browser::Reaper;
-use vaultusher::cdp::Cdp;
+use vaultwarden_mcp::browser::Reaper;
+use vaultwarden_mcp::cdp::Cdp;
 use vwclient::testkit::{Account, Fake, Item, rand_email, real_server};
 use vwclient::{KdfParams, KdfType};
 
@@ -44,7 +44,7 @@ pub fn assert_clean(what: &str, text: &str) {
 }
 
 pub fn browser_program() -> PathBuf {
-    if let Some(p) = std::env::var_os("VAULTUSHER_TEST_BROWSER") {
+    if let Some(p) = std::env::var_os("VAULTWARDEN_MCP_TEST_BROWSER") {
         return p.into();
     }
     [
@@ -55,7 +55,7 @@ pub fn browser_program() -> PathBuf {
     .iter()
     .map(PathBuf::from)
     .find(|p| p.exists())
-    .expect("no browser: set VAULTUSHER_TEST_BROWSER")
+    .expect("no browser: set VAULTWARDEN_MCP_TEST_BROWSER")
 }
 
 /// The browser of the pretended agent.
@@ -308,7 +308,7 @@ impl Server {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         // Nothing listens there: a server that obeyed these would reach nothing.
         let proxy = "http://127.0.0.1:9";
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vaultusher"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vaultwarden-mcp"))
             .args(["serve", "--config"])
             .arg(&file)
             .env("TMPDIR", dir.path())
@@ -322,7 +322,7 @@ impl Server {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .expect("vaultusher");
+            .expect("vaultwarden-mcp");
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
         let mut s = Server {
@@ -367,7 +367,7 @@ impl Server {
                 p.file_name()
                     .unwrap()
                     .to_string_lossy()
-                    .starts_with("vaultusher-")
+                    .starts_with("vaultwarden-mcp-")
             })
             .collect()
     }
@@ -378,7 +378,7 @@ impl Server {
     }
 
     fn processes_in(dir: &std::path::Path) -> usize {
-        let dir = dir.to_string_lossy().into_owned() + "/vaultusher-";
+        let dir = dir.to_string_lossy().into_owned() + "/vaultwarden-mcp-";
         std::fs::read_dir("/proc")
             .unwrap()
             .filter_map(|e| std::fs::read(e.unwrap().path().join("cmdline")).ok())
@@ -420,7 +420,7 @@ impl Server {
 
     /// Runs the program again in the same place, with nothing to do: `check` or `serve`.
     pub async fn run_again(&self, command: &str) {
-        let st = Command::new(env!("CARGO_BIN_EXE_vaultusher"))
+        let st = Command::new(env!("CARGO_BIN_EXE_vaultwarden-mcp"))
             .args([command, "--config"])
             .arg(self.dir.path().join("config.toml"))
             .env("TMPDIR", self.dir.path())

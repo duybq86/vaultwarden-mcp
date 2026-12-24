@@ -5,7 +5,7 @@
 use std::io::{Read as _, Seek as _, SeekFrom};
 
 use serde_json::json;
-use vaultusher::guard::Guard;
+use vaultwarden_mcp::guard::Guard;
 
 #[global_allocator]
 static ALLOCATOR: zeroizing_alloc::ZeroAlloc<std::alloc::System> =

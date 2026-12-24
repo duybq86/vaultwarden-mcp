@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): one lint setting.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): one lint setting.
 
 //! TOTP (RFC 6238) from an `otpauth://` URI or a bare base32 secret.
 

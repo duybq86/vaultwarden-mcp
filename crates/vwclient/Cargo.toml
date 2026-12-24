@@ -1,4 +1,4 @@
-# Changed for Vaultusher in 2026 (see NOTICE): description, author entry, dependencies.
+# Changed for Vaultwarden MCP in 2026 (see NOTICE): description, author entry, dependencies.
 [package]
 name = "vwclient"
 description = "Vaultwarden/Bitwarden protocol client (from vaultwarden-mcp-broker, modified)"

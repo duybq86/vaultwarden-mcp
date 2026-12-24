@@ -332,7 +332,7 @@ impl Agent {
 
 /// What the agent's browser must not reach: the pod itself, by any name, and the vault.
 async fn agents_browser_stays_out(a: &Agent, plain: &Agent) {
-    for (host, agent) in [("vaultusher", a), ("unfiltered", plain)] {
+    for (host, agent) in [("vaultwarden-mcp", a), ("unfiltered", plain)] {
         let pod = tokio::net::lookup_host((host, 0)).await.unwrap();
         let pod = pod.map(|p| p.ip()).next().unwrap();
         for url in [
@@ -350,7 +350,11 @@ async fn agents_browser_stays_out(a: &Agent, plain: &Agent) {
         ] {
             let why = agent.opens(&url, false).await;
             // the plain browser shows that something answers there
-            assert_eq!(why.is_some(), host == "vaultusher", "{host} {url} {why:?}");
+            assert_eq!(
+                why.is_some(),
+                host == "vaultwarden-mcp",
+                "{host} {url} {why:?}"
+            );
         }
     }
     for url in [format!("http://{HERE}/"), "http://127.0.0.1:8787/".into()] {
@@ -360,7 +364,7 @@ async fn agents_browser_stays_out(a: &Agent, plain: &Agent) {
     for file in [
         "/run/secrets/token",
         "/run/secrets/master-password",
-        "/etc/vaultusher/config.toml",
+        "/etc/vaultwarden-mcp/config.toml",
     ] {
         assert!(
             a.opens(&format!("file://{file}"), false).await.is_some(),
@@ -427,7 +431,7 @@ async fn image_and_compose_file() {
     let config = example
         .replace(
             "https://vault.example.com\"",
-            "https://vault.example.test\"\nca_file = \"/etc/vaultusher/ca.crt\"",
+            "https://vault.example.test\"\nca_file = \"/etc/vaultwarden-mcp/ca.crt\"",
         )
         .replace("agent@example.com", &v.email);
     let early = "load_from = ['https://cdn.example.test']\n";
@@ -446,7 +450,7 @@ async fn image_and_compose_file() {
     );
     let open = config
         .replace("confine_network = true", "confine_network = false")
-        .replace("vaultusher:8787", "unfiltered:8787");
+        .replace("vaultwarden-mcp:8787", "unfiltered:8787");
     write("unfiltered.toml", &format!("{open}{}", allow(id)), 0o644);
     write("master-password", MASTER, 0o600);
     write("token", TOKEN, 0o600);
@@ -457,13 +461,13 @@ async fn image_and_compose_file() {
         0o644,
     );
     write("ready", "", 0o600);
-    wait_for("vaultusher").await;
+    wait_for("vaultwarden-mcp").await;
     wait_for("unfiltered").await;
 
     // who may call
-    let a = Agent("vaultusher");
+    let a = Agent("vaultwarden-mcp");
     let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-    let host = "Host: vaultusher:8787\r\n";
+    let host = "Host: vaultwarden-mcp:8787\r\n";
     assert_eq!(a.post(host, ping).await.0, 401);
     let auth = format!("Authorization: Bearer {TOKEN}\r\n");
     assert_eq!(
@@ -479,7 +483,7 @@ async fn image_and_compose_file() {
     // no DevTools port, and no filter, that an agent can reach
     for port in [9222, 1080] {
         assert!(
-            TcpStream::connect(("vaultusher", port)).await.is_err(),
+            TcpStream::connect(("vaultwarden-mcp", port)).await.is_err(),
             "{port}"
         );
     }
@@ -488,7 +492,7 @@ async fn image_and_compose_file() {
     // a sign-in, and the session in the agent's browser
     let r = a.tool("web_login", json!({"item_id": id})).await;
     assert_eq!(r["status"], "signed_in", "{r}\n{:?}", log.lock().unwrap());
-    assert_eq!(r["browser_endpoint"], "http://vaultusher:8787");
+    assert_eq!(r["browser_endpoint"], "http://vaultwarden-mcp:8787");
     assert_eq!(a.text(r["target_id"].as_str(), None).await, "Welcome");
     let sandbox = a.text(None, Some("chrome://sandbox")).await;
     assert!(

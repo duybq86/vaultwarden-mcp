@@ -1,5 +1,5 @@
-//! The browser of the agent in a network namespace of its own (`vaultusher agent-browser`), for a container that shares its
-//! network with Vaultusher. The agent controls this browser fully, so what the browser cannot reach is decided outside of it: by
+//! The browser of the agent in a network namespace of its own (`vaultwarden-mcp agent-browser`), for a container that shares its
+//! network with Vaultwarden MCP. The agent controls this browser fully, so what the browser cannot reach is decided outside of it: by
 //! the kernel, and by the proxy of [`crate::confine`]. See docs/design.md, section 7.
 //!
 //! Two processes: this one stays in the network of the container and runs the proxy. The other one ([`INSIDE`]) moves into the

@@ -19,7 +19,7 @@ use crate::confine::Internal;
 pub struct Config {
     pub vault: VaultConfig,
     pub browser: BrowserConfig,
-    /// For `vaultusher daemon`.
+    /// For `vaultwarden-mcp daemon`.
     pub daemon: Option<DaemonConfig>,
     /// Items an agent may use. Empty: everything is denied.
     #[serde(default)]

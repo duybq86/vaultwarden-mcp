@@ -139,7 +139,7 @@ pub async fn handle(s: &Service, line: &[u8]) -> Option<Value> {
             json!({
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": false}},
-                "serverInfo": {"name": "vaultusher", "version": env!("CARGO_PKG_VERSION")},
+                "serverInfo": {"name": "vaultwarden-mcp", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": INSTRUCTIONS,
             })
         }

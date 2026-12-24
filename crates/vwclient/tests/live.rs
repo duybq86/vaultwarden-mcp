@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): device name.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): device name.
 
 //! Live test against the real Vaultwarden. Built only with `--features live`.
 //!
@@ -35,7 +35,7 @@ async fn live() {
 
     let mut cfg = Config::new(url);
     cfg.timeout = Duration::from_secs(60);
-    cfg.device_name = "vaultusher live test".into();
+    cfg.device_name = "vaultwarden-mcp live test".into();
     let client = Client::new(cfg).expect("client");
 
     let prompt = TwoFactorPrompt::new(|ch| async move {

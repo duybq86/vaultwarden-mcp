@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): one test uses vectors made for this project.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): one test uses vectors made for this project.
 
 //! Unit tests of the crypto layer on fixed vectors (port of crypto_test.go).
 
@@ -26,7 +26,7 @@ fn to_hex(b: &[u8]) -> String {
 /// takes a salt that is not an e-mail.
 #[test]
 fn password_hash_and_email_normalization() {
-    let pw = b"vaultusher made-up password";
+    let pw = b"vaultwarden-mcp made-up password";
     for email in [
         "made.up@example.test",
         "Made.UP@example.test",
@@ -40,7 +40,7 @@ fn password_hash_and_email_normalization() {
         .expect("kdf");
         assert_eq!(
             kdf::hash_password(&mk, pw).as_str(),
-            "3vZqQ5SwRSDBwr/+Sqlu19L62M/Bh3+Z9lxiSfYBfrg=",
+            "eDzsFMGBV7/cNXgrcnAvAWVqjotcsgLfXHWev3b6qGs=",
             "pbkdf2 {email:?}"
         );
     }
@@ -48,7 +48,7 @@ fn password_hash_and_email_normalization() {
         kdf::derive_master_key(pw, "made-up salt", &KdfParams::argon2id(5, 48, 3)).expect("kdf");
     assert_eq!(
         kdf::hash_password(&mk, pw).as_str(),
-        "vPOiPOiaTSyogsdZyuq/t3vQ7RGaxPsFfFOhkRoDA3Y="
+        "oJnVz2F+D62w7n36DmOcM75uUFiQGGV0N+EJHMAmx4o="
     );
 }
 

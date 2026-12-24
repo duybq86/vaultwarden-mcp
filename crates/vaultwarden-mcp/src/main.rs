@@ -3,12 +3,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use vaultusher::config::{Config, DaemonConfig};
-use vaultusher::confine;
-use vaultusher::guard::{harden_process, quiet_panics};
-use vaultusher::http::Token;
-use vaultusher::service::Service;
-use vaultusher::{agent, http, mcp};
+use vaultwarden_mcp::config::{Config, DaemonConfig};
+use vaultwarden_mcp::confine;
+use vaultwarden_mcp::guard::{harden_process, quiet_panics};
+use vaultwarden_mcp::http::Token;
+use vaultwarden_mcp::service::Service;
+use vaultwarden_mcp::{agent, http, mcp};
 
 /// Overwrites every buffer when it is freed: the copies that JSON, TLS and pipes make of a secret end there.
 #[global_allocator]
@@ -16,10 +16,10 @@ static ALLOCATOR: zeroizing_alloc::ZeroAlloc<std::alloc::System> =
     zeroizing_alloc::ZeroAlloc(std::alloc::System);
 
 const USAGE: &str =
-    "usage: vaultusher serve --config <file>    MCP server on standard input and output
-       vaultusher daemon --config <file>   MCP server over HTTP
-       vaultusher check --config <file>    check the configuration without contacting anything
-       vaultusher agent-browser --vault-host <host> [--internal <host>=<address>[/<bits>]]... -- <browser> [<argument>]...
+    "usage: vaultwarden-mcp serve --config <file>    MCP server on standard input and output
+       vaultwarden-mcp daemon --config <file>   MCP server over HTTP
+       vaultwarden-mcp check --config <file>    check the configuration without contacting anything
+       vaultwarden-mcp agent-browser --vault-host <host> [--internal <host>=<address>[/<bits>]]... -- <browser> [<argument>]...
                                            the agent's browser, kept away from internal addresses and from the vault";
 
 fn main() -> ExitCode {
@@ -27,12 +27,12 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|a| a == confine::COMMAND) {
         // Nothing before this: the process must have one thread, and be allowed to write its own id maps.
         let e = confine::enter(&args[1..]);
-        eprintln!("vaultusher: no network namespace: {e}");
+        eprintln!("vaultwarden-mcp: no network namespace: {e}");
         return ExitCode::FAILURE;
     }
     if args.first().is_some_and(|a| a == agent::INSIDE) {
         let e = agent::inside(&args[1..]);
-        eprintln!("vaultusher: the agent's browser did not start: {e}");
+        eprintln!("vaultwarden-mcp: the agent's browser did not start: {e}");
         return ExitCode::FAILURE;
     }
     quiet_panics();
@@ -55,7 +55,7 @@ fn main() -> ExitCode {
         let Some(e) = end else {
             return ExitCode::SUCCESS;
         };
-        eprintln!("vaultusher: {e}");
+        eprintln!("vaultwarden-mcp: {e}");
         return ExitCode::FAILURE;
     }
     let (mode, path) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -63,7 +63,7 @@ fn main() -> ExitCode {
         ["daemon", "--config", p] => (Mode::Http, PathBuf::from(p)),
         ["check", "--config", p] => (Mode::Check, PathBuf::from(p)),
         ["--version"] => {
-            println!("vaultusher {}", env!("CARGO_PKG_VERSION"));
+            println!("vaultwarden-mcp {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         _ => {
@@ -74,7 +74,7 @@ fn main() -> ExitCode {
     let (service, http) = match prepare(&path, mode) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("vaultusher: {e}");
+            eprintln!("vaultwarden-mcp: {e}");
             return ExitCode::from(2);
         }
     };
@@ -82,7 +82,7 @@ fn main() -> ExitCode {
         println!("configuration ok");
         return ExitCode::SUCCESS;
     }
-    vaultusher::browser::sweep(&std::env::temp_dir());
+    vaultwarden_mcp::browser::sweep(&std::env::temp_dir());
     let Ok(rt) = tokio::runtime::Runtime::new() else {
         return ExitCode::FAILURE;
     };
@@ -92,7 +92,7 @@ fn main() -> ExitCode {
             return tokio::select! {
                 r = http::serve(Arc::clone(&service), token, daemon.listen) => {
                     if r.is_err() {
-                        eprintln!("vaultusher: cannot listen on {}", daemon.listen);
+                        eprintln!("vaultwarden-mcp: cannot listen on {}", daemon.listen);
                     }
                     ExitCode::FAILURE
                 }

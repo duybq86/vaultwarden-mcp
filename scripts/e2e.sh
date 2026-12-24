@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Runs the browser tests against throwaway Vaultwarden servers in Docker and against the in-process fake, side by side.
-# Needs Docker and Chrome or Chromium (VAULTUSHER_TEST_BROWSER names another program). Uses made-up data only.
+# Needs Docker and Chrome or Chromium (VAULTWARDEN_MCP_TEST_BROWSER names another program). Uses made-up data only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-image=${VAULTUSHER_TEST_IMAGE:-vaultwarden/server:1.38.0}
-name="vaultusher-test-$$"
+image=${VAULTWARDEN_MCP_TEST_IMAGE:-vaultwarden/server:1.38.0}
+name="vaultwarden-mcp-test-$$"
 logs=$(mktemp -d)
 cleanup() {
   docker rm -f "$name-e2e" "$name-passkey" "$name-client" >/dev/null 2>&1 || true
@@ -39,14 +39,14 @@ client_url=$(server client)
 run() { # name, then the command
   local n=$1
   shift
-  timeout "${VAULTUSHER_TEST_TIMEOUT:-90}" "$@" >"$logs/$n" 2>&1 || { echo "FAILED (status $?)" >>"$logs/$n"; return 1; }
+  timeout "${VAULTWARDEN_MCP_TEST_TIMEOUT:-90}" "$@" >"$logs/$n" 2>&1 || { echo "FAILED (status $?)" >>"$logs/$n"; return 1; }
 }
 t="cargo test --quiet"
-run real-e2e env VWCLIENT_TEST_URL="$e2e_url" $t -p vaultusher --test e2e -- --include-ignored --test-threads=4 & p1=$!
-run real-passkey env VWCLIENT_TEST_URL="$passkey_url" $t -p vaultusher --test passkey -- --include-ignored --nocapture & p2=$!
+run real-e2e env VWCLIENT_TEST_URL="$e2e_url" $t -p vaultwarden-mcp --test e2e -- --include-ignored --test-threads=4 & p1=$!
+run real-passkey env VWCLIENT_TEST_URL="$passkey_url" $t -p vaultwarden-mcp --test passkey -- --include-ignored --nocapture & p2=$!
 run real-client env VWCLIENT_TEST_URL="$client_url" $t -p vwclient --lib real & p3=$!
-run fake-e2e $t -p vaultusher --test e2e -- --include-ignored --test-threads=4 & p4=$!
-run http $t -p vaultusher --test http -- --include-ignored & p5=$!
+run fake-e2e $t -p vaultwarden-mcp --test e2e -- --include-ignored --test-threads=4 & p4=$!
+run http $t -p vaultwarden-mcp --test http -- --include-ignored & p5=$!
 status=0
 for p in $p1 $p2 $p3 $p4 $p5; do wait "$p" || status=1; done
 for f in "$logs"/*; do

@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): note about removed vectors.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): note about removed vectors.
 
 //! Test vectors.
 //!

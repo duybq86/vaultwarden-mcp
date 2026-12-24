@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): default device name.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): default device name.
 
 //! Client: configuration, login (KDF, token, two-factor), refresh, lock.
 
@@ -41,7 +41,7 @@ pub struct Config {
     pub allow_insecure_http: bool,
     /// Stable UUID of this installation; random per client when `None`.
     pub device_id: Option<String>,
-    /// Device name shown in Vaultwarden, default `vaultusher`.
+    /// Device name shown in Vaultwarden, default `vaultwarden-mcp`.
     pub device_name: String,
     /// `Bitwarden-Client-Name` header, default `cli`.
     pub client_name: String,
@@ -69,7 +69,7 @@ impl Config {
             insecure_skip_verify: false,
             allow_insecure_http: false,
             device_id: None,
-            device_name: "vaultusher".into(),
+            device_name: "vaultwarden-mcp".into(),
             client_name: "cli".into(),
             client_version: "2025.11.0".into(),
             max_response_bytes: 128 << 20,

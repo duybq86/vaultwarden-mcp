@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
-use vaultusher::config::Config;
-use vaultusher::service::Service;
+use vaultwarden_mcp::config::Config;
+use vaultwarden_mcp::service::Service;
 
 const TOKEN: &str = "test-token-0123456789abcdef-0123456789abcdef";
 
@@ -44,7 +44,7 @@ struct Daemon {
 }
 
 fn run(config: &std::path::Path) -> tokio::process::Child {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_vaultusher"))
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_vaultwarden-mcp"))
         .args(["daemon", "--config"])
         .arg(config)
         .stdin(Stdio::null())

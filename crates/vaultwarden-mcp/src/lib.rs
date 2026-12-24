@@ -1,9 +1,9 @@
-//! Vaultusher: an MCP server that signs in with credentials from a Vaultwarden vault and never returns their values.
+//! Vaultwarden MCP: an MCP server that signs in with credentials from a Vaultwarden vault and never returns their values.
 //! The design and its limits are in `docs/design.md`.
 
 #[cfg(not(unix))]
 compile_error!(
-    "Vaultusher runs on Unix systems only so far: the private browser needs inherited pipes"
+    "Vaultwarden MCP runs on Unix systems only so far: the private browser needs inherited pipes"
 );
 
 pub mod agent;

@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): URI match rules and passkeys in test items; the query of a request.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules and passkeys in test items; the query of a request.
 
 //! Test kit: client-side crypto for building accounts and items (what a Bitwarden client does when it registers
 //! and saves items), a small in-process fake of the server endpoints the client uses, and helpers to drive a

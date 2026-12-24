@@ -1,7 +1,7 @@
 //! The network filter around the private browser: a network namespace without any way out, and a proxy that is the only door.
 //!
 //! The browser is started through this same program ([`COMMAND`]). That process moves into new user and network namespaces,
-//! opens a listening socket there, hands it to Vaultusher through its standard input, and becomes the browser. Vaultusher
+//! opens a listening socket there, hands it to Vaultwarden MCP through its standard input, and becomes the browser. Vaultwarden MCP
 //! accepts connections on that socket and dials from its own namespace. See docs/design.md, section 7.
 //!
 //! [`crate::agent`] puts the browser of the agent behind the same kind of proxy, with other rules.

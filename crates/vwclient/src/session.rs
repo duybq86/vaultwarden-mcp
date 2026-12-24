@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): URI match rules and passkeys in the sync answer.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules and passkeys in the sync answer.
 
 //! In-memory session: keys, tokens and the encrypted vault cache.
 

@@ -1,12 +1,12 @@
 # Builds an image for your own use: Google's terms do not allow handing Chrome on (docs/design.md, section 7).
-#   docker build -t vaultusher .
+#   docker build -t vaultwarden-mcp .
 # Rebuild it often: that is how Chrome gets its security updates.
 
 FROM rust:1.100-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
-RUN cargo build --release --locked --package vaultusher
+RUN cargo build --release --locked --package vaultwarden-mcp
 
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 # The key is checked by its fingerprint: https://www.google.com/linuxrepositories/
@@ -24,11 +24,11 @@ RUN set -eu; \
     apt-get purge -y --auto-remove curl gpg; \
     find / -xdev -perm /6000 -type f -exec chmod a-s {} +; \
     rm -rf /root/.gnupg /var/lib/apt/lists/* /var/log/*
-COPY --from=build /src/target/release/vaultusher /usr/local/bin/vaultusher
-COPY LICENSE-APACHE LICENSE-MIT NOTICE /usr/share/doc/vaultusher/
+COPY --from=build /src/target/release/vaultwarden-mcp /usr/local/bin/vaultwarden-mcp
+COPY LICENSE-APACHE LICENSE-MIT NOTICE /usr/share/doc/vaultwarden-mcp/
 # Any other user without root works too. /tmp and /dev/shm must be writable.
 USER 1000:1000
 ENV HOME=/tmp
 # tini buries the processes that a killed browser leaves behind.
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["vaultusher", "daemon", "--config", "/etc/vaultusher/config.toml"]
+CMD ["vaultwarden-mcp", "daemon", "--config", "/etc/vaultwarden-mcp/config.toml"]

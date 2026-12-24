@@ -1,27 +1,27 @@
-# Vaultusher and the browser of one agent, in one pod. An example: names, hosts and the image are placeholders.
+# Vaultwarden MCP and the browser of one agent, in one pod. An example: names, hosts and the image are placeholders.
 #
 # Before you apply it:
-# 1. Put deploy/seccomp.json on every node that may run the pod, as /var/lib/kubelet/seccomp/profiles/vaultusher.json.
+# 1. Put deploy/seccomp.json on every node that may run the pod, as /var/lib/kubelet/seccomp/profiles/vaultwarden-mcp.json.
 #    It is Docker's own profile plus three calls that Chrome's sandbox and the network filter need (docs/design.md, section 7).
 #    Without the file the pod does not start.
-# 2. Fill in the Secret, better with the tool you use for secrets than in this file. With an empty token Vaultusher does not start.
+# 2. Fill in the Secret, better with the tool you use for secrets than in this file. With an empty token Vaultwarden MCP does not start.
 # 3. Fill in the ConfigMap, and the host name of the vault a second time at --vault-host.
 # 4. Check that your cluster enforces NetworkPolicy. Some network plugins ignore it.
 #
-# Run one of these for each agent: all callers of one Vaultusher share its rules and its browser. After a change of the
+# Run one of these for each agent: all callers of one Vaultwarden MCP share its rules and its browser. After a change of the
 # ConfigMap or the Secret, restart the pod.
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: vaultusher
+  name: vaultwarden-mcp
   labels:
     pod-security.kubernetes.io/enforce: restricted
 ---
 apiVersion: v1
 kind: Secret
 metadata:
-  name: vaultusher
-  namespace: vaultusher
+  name: vaultwarden-mcp
+  namespace: vaultwarden-mcp
 type: Opaque
 stringData:
   master-password: ""
@@ -30,14 +30,14 @@ stringData:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: vaultusher
-  namespace: vaultusher
+  name: vaultwarden-mcp
+  namespace: vaultwarden-mcp
 data:
   config.toml: |
     [vault]
     url = "https://vault.example.com"
     email = "agent@example.com"
-    master_password_file = "/run/secrets/vaultusher/master-password"
+    master_password_file = "/run/secrets/vaultwarden-mcp/master-password"
 
     [browser]
     executable = "/opt/google/chrome/chrome"
@@ -46,8 +46,8 @@ data:
 
     [daemon]
     listen = "0.0.0.0:8787"
-    token_file = "/run/secrets/vaultusher/token"
-    url = "http://vaultusher.vaultusher.svc:8787"
+    token_file = "/run/secrets/vaultwarden-mcp/token"
+    url = "http://vaultwarden-mcp.vaultwarden-mcp.svc:8787"
 
     [[allow]]
     item = "00000000-0000-4000-8000-000000000001"
@@ -56,8 +56,8 @@ data:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: vaultusher
-  namespace: vaultusher
+  name: vaultwarden-mcp
+  namespace: vaultwarden-mcp
 spec:
   # Not more: a session lives in the browser of one pod.
   replicas: 1
@@ -65,11 +65,11 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      app.kubernetes.io/name: vaultusher
+      app.kubernetes.io/name: vaultwarden-mcp
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: vaultusher
+        app.kubernetes.io/name: vaultwarden-mcp
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -80,10 +80,10 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: Localhost
-          localhostProfile: profiles/vaultusher.json
+          localhostProfile: profiles/vaultwarden-mcp.json
       containers:
-        - name: vaultusher
-          image: registry.example.com/vaultusher:0.1.0
+        - name: vaultwarden-mcp
+          image: registry.example.com/vaultwarden-mcp:0.1.0
           ports:
             - name: http
               containerPort: 8787
@@ -99,20 +99,20 @@ spec:
             requests: {cpu: 100m, memory: 256Mi}
             limits: {memory: 3Gi}
           volumeMounts:
-            - {name: config, mountPath: /etc/vaultusher, readOnly: true}
-            - {name: secrets, mountPath: /run/secrets/vaultusher, readOnly: true}
+            - {name: config, mountPath: /etc/vaultwarden-mcp, readOnly: true}
+            - {name: secrets, mountPath: /run/secrets/vaultwarden-mcp, readOnly: true}
             - {name: tmp, mountPath: /tmp}
             - {name: shm, mountPath: /dev/shm}
         # The agent's browser. Its DevTools port is open on the loopback interface of the pod only. Agents reach it through
-        # Vaultusher, with the token. It gets neither the configuration nor the secrets.
+        # Vaultwarden MCP, with the token. It gets neither the configuration nor the secrets.
         # The browser is in a network namespace of its own. A proxy is its only way out, and leads to public addresses other than
         # those of the vault: not to the loopback of the pod, not to the cluster. For a site on another address add, before the
         # "--":  - --internal
         #        - intranet.example.com=10.1.2.3     (or a range: =10.1.2.0/24)
         - name: agent-browser
-          image: registry.example.com/vaultusher:0.1.0
+          image: registry.example.com/vaultwarden-mcp:0.1.0
           args:
-            - vaultusher
+            - vaultwarden-mcp
             - agent-browser
             - --vault-host
             - vault.example.com
@@ -133,10 +133,10 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: vaultusher
+            name: vaultwarden-mcp
         - name: secrets
           secret:
-            secretName: vaultusher
+            secretName: vaultwarden-mcp
             defaultMode: 0440
         # In memory, and not shared between the containers.
         - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 1Gi}}
@@ -147,11 +147,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: vaultusher
-  namespace: vaultusher
+  name: vaultwarden-mcp
+  namespace: vaultwarden-mcp
 spec:
   selector:
-    app.kubernetes.io/name: vaultusher
+    app.kubernetes.io/name: vaultwarden-mcp
   ports:
     - name: http
       port: 8787
@@ -162,18 +162,18 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: vaultusher
-  namespace: vaultusher
+  name: vaultwarden-mcp
+  namespace: vaultwarden-mcp
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: vaultusher
+      app.kubernetes.io/name: vaultwarden-mcp
   policyTypes: [Ingress, Egress]
   ingress:
     - from:
         - podSelector:
             matchLabels:
-              vaultusher.example.com/agent: "true"
+              vaultwarden-mcp.example.com/agent: "true"
       ports:
         - {protocol: TCP, port: 8787}
   egress:

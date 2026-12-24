@@ -30,7 +30,7 @@ pub struct Vault {
 
 /// A stable device id, so that the server does not see a new device at every start.
 fn device_id(cfg: &VaultConfig) -> String {
-    let h = Sha256::digest(format!("vaultusher\n{}\n{}", cfg.url, cfg.email));
+    let h = Sha256::digest(format!("vaultwarden-mcp\n{}\n{}", cfg.url, cfg.email));
     let mut b = [0u8; 16];
     b.copy_from_slice(&h[..16]);
     b[6] = b[6] & 0x0f | 0x80; // UUID version 8: custom

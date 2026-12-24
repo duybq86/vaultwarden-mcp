@@ -6,7 +6,7 @@ members = ["crates/*"]
 edition = "2024"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/duybq86/vaultusher"
+repository = "https://github.com/duybq86/vaultwarden-mcp"
 publish = false
 
 [profile.release]

@@ -109,8 +109,8 @@ function (op, rules, value) {
       passkey: passkeys.length > 0,
       offers,
       // the button that was pressed is still there: the same page still asks for the passkey
-      waiting: !!globalThis.vaultusherPressed?.isConnected && usable(globalThis.vaultusherPressed),
-      marked: globalThis.vaultusherMark || 0,
+      waiting: !!globalThis.vaultwardenMcpPressed?.isConnected && usable(globalThis.vaultwardenMcpPressed),
+      marked: globalThis.vaultwardenMcpMark || 0,
     };
   }
   const what = op.split(":")[1];
@@ -131,8 +131,8 @@ function (op, rules, value) {
     if (secret) namePost(e);
     const no = refusal(e, secret);
     if (no) return no;
-    globalThis.vaultusherMark = (globalThis.vaultusherMark || 0) + 1;
-    const b = what === "passkey" ? (globalThis.vaultusherPressed = e) : buttonOf(e);
+    globalThis.vaultwardenMcpMark = (globalThis.vaultwardenMcpMark || 0) + 1;
+    const b = what === "passkey" ? (globalThis.vaultwardenMcpPressed = e) : buttonOf(e);
     if (b) b.click();
     else if (e.form) e.form.requestSubmit ? HTMLFormElement.prototype.requestSubmit.call(e.form) : 0;
     else {

@@ -412,7 +412,7 @@ impl<'a> Page<'a> {
         let w = self
             .call(
                 "Page.createIsolatedWorld",
-                json!({"frameId": tree["frameTree"]["frame"]["id"], "worldName": "vaultusher"}),
+                json!({"frameId": tree["frameTree"]["frame"]["id"], "worldName": "vaultwarden-mcp"}),
             )
             .await?;
         let args: Vec<Value> = args.iter().map(|a| json!({"value": a})).collect();

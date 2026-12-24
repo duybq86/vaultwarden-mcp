@@ -1,22 +1,22 @@
-# Vaultusher and the browser of one agent. Put these files next to this one, readable by nobody but you (chmod 600), or name
-# another directory in VAULTUSHER_DIR:
+# Vaultwarden MCP and the browser of one agent. Put these files next to this one, readable by nobody but you (chmod 600), or name
+# another directory in VAULTWARDEN_MCP_DIR:
 #   config.toml       from config.example.toml
 #   master-password   the master password of the vault account for agents
 #   token             openssl rand -hex 32 > token
 # and set VAULT_HOST to the host name of the vault, for example in a file .env next to this one.
-# Then:  docker build -t vaultusher .. && docker compose up -d
+# Then:  docker build -t vaultwarden-mcp .. && docker compose up -d
 #
-# The containers run as VAULTUSHER_UID (default 1000), which must own these files.
+# The containers run as VAULTWARDEN_MCP_UID (default 1000), which must own these files.
 
 x-hardened: &hardened
-  image: ${VAULTUSHER_IMAGE:-vaultusher}
-  user: "${VAULTUSHER_UID:-1000}:${VAULTUSHER_GID:-1000}"
+  image: ${VAULTWARDEN_MCP_IMAGE:-vaultwarden-mcp}
+  user: "${VAULTWARDEN_MCP_UID:-1000}:${VAULTWARDEN_MCP_GID:-1000}"
   read_only: true
   cap_drop: [ALL]
   security_opt:
     - no-new-privileges:true
     # Docker's own profile, plus what a browser needs for its sandbox: docs/design.md, section 7
-    - seccomp=${VAULTUSHER_SECCOMP:-./seccomp.json}
+    - seccomp=${VAULTWARDEN_MCP_SECCOMP:-./seccomp.json}
   tmpfs:
     - /tmp:mode=1777,size=1g,noexec,nosuid,nodev
   shm_size: 512m
@@ -25,25 +25,25 @@ x-hardened: &hardened
   restart: unless-stopped
 
 services:
-  vaultusher:
+  vaultwarden-mcp:
     <<: *hardened
     networks: [agents, outside]
     volumes:
-      - ${VAULTUSHER_DIR:-.}/config.toml:/etc/vaultusher/config.toml:ro
+      - ${VAULTWARDEN_MCP_DIR:-.}/config.toml:/etc/vaultwarden-mcp/config.toml:ro
     secrets: [master-password, token]
 
   # The agent's browser. Its DevTools port has no password, so it is open on the loopback interface only, which these two
-  # containers share. Agents reach it through Vaultusher, with the token.
+  # containers share. Agents reach it through Vaultwarden MCP, with the token.
   # The browser itself does not see that interface. It has a network of its own, and a proxy as the only way out, which leads to
   # public addresses other than those of the vault. For a site on another address add, before the "--":
   #   - --internal
   #   - intranet.example.com=10.1.2.3     (or a range: =10.1.2.0/24)
-  # After Vaultusher was started anew, start this one anew as well: docker compose up -d --force-recreate
+  # After Vaultwarden MCP was started anew, start this one anew as well: docker compose up -d --force-recreate
   agent-browser:
     <<: *hardened
-    network_mode: service:vaultusher
+    network_mode: service:vaultwarden-mcp
     command:
-      - vaultusher
+      - vaultwarden-mcp
       - agent-browser
       - --vault-host
       - ${VAULT_HOST:?set it to the host name of the vault}
@@ -62,13 +62,13 @@ services:
   #   secrets: [token]
 
 networks:
-  # Between agents and Vaultusher; no way to the internet.
+  # Between agents and Vaultwarden MCP; no way to the internet.
   agents:
     internal: true
   outside:
 
 secrets:
   master-password:
-    file: ${VAULTUSHER_DIR:-.}/master-password
+    file: ${VAULTWARDEN_MCP_DIR:-.}/master-password
   token:
-    file: ${VAULTUSHER_DIR:-.}/token
+    file: ${VAULTWARDEN_MCP_DIR:-.}/token

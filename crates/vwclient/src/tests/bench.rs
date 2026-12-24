@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): new field.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): new field.
 
 //! Simple measurements. Run: `cargo test -p vwclient --release -- --ignored --nocapture bench_`
 //!

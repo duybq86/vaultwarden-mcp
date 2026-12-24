@@ -1,5 +1,5 @@
 [package]
-name = "vaultusher"
+name = "vaultwarden-mcp"
 description = "MCP server that lets agents use Vaultwarden credentials without reading them"
 edition.workspace = true
 version.workspace = true

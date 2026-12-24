@@ -46,7 +46,7 @@ pub async fn agent_browser(cfg: &BrowserConfig) -> Result<Cdp> {
     Cdp::connect(&endpoint(cfg).ok_or(AgentError::BrowserUnavailable)?).await
 }
 
-const PREFIX: &str = "vaultusher-";
+const PREFIX: &str = "vaultwarden-mcp-";
 const LOCK: &str = "lock";
 /// Its name until it is locked and complete.
 const NEW_LOCK: &str = "lock.new";
@@ -54,7 +54,7 @@ const NEW_LOCK: &str = "lock.new";
 const UNFINISHED: Duration = Duration::from_secs(600);
 const PROFILE: &str = "profile";
 /// The content of the lock file. It tells our directories from others that happen to have the same name.
-const MARK: &[u8] = b"private browser of vaultusher\n";
+const MARK: &[u8] = b"private browser of vaultwarden-mcp\n";
 
 /// The environment variables the private browser gets. Others can make it write down TLS keys (`SSLKEYLOGFILE`), load
 /// foreign code or take extra flags.
@@ -215,7 +215,7 @@ fn make_profile(dir: &Path) -> std::io::Result<PathBuf> {
     Ok(profile)
 }
 
-/// Removes directories of private browsers whose Vaultusher was killed before it could do so.
+/// Removes directories of private browsers whose Vaultwarden MCP was killed before it could do so.
 pub fn sweep(base: &Path) {
     for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
         if !e.file_name().to_string_lossy().starts_with(PREFIX) {
@@ -591,18 +591,23 @@ mod tests {
             std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         make("other", MARK, None, 0o700);
-        make("vaultusher-extra", MARK, Some("notes"), 0o700);
-        make("vaultusher-foreign", b"", None, 0o700);
-        make("vaultusher-longer", &[MARK, b"x"].concat(), None, 0o700);
-        make("vaultusher-open", MARK, None, 0o755);
-        std::fs::create_dir(base.path().join("vaultusher-nolock")).unwrap();
+        make("vaultwarden-mcp-extra", MARK, Some("notes"), 0o700);
+        make("vaultwarden-mcp-foreign", b"", None, 0o700);
+        make(
+            "vaultwarden-mcp-longer",
+            &[MARK, b"x"].concat(),
+            None,
+            0o700,
+        );
+        make("vaultwarden-mcp-open", MARK, None, 0o755);
+        std::fs::create_dir(base.path().join("vaultwarden-mcp-nolock")).unwrap();
         let mut want: Vec<_> = [
             "other",
-            "vaultusher-extra",
-            "vaultusher-foreign",
-            "vaultusher-longer",
-            "vaultusher-nolock",
-            "vaultusher-open",
+            "vaultwarden-mcp-extra",
+            "vaultwarden-mcp-foreign",
+            "vaultwarden-mcp-longer",
+            "vaultwarden-mcp-nolock",
+            "vaultwarden-mcp-open",
         ]
         .map(str::to_owned)
         .into();
@@ -629,12 +634,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let base = tempfile::tempdir().unwrap();
         for (name, content, old, stays) in [
-            ("vaultusher-empty1", None, true, false),
-            ("vaultusher-fresh1", None, false, true),
-            ("vaultusher-my-own-name", None, true, true),
-            ("vaultusher-marked", Some(MARK), false, false),
-            ("vaultusher-blank1", Some(&b""[..]), true, true),
-            ("vaultusher-other1", Some(&b"mine"[..]), true, true),
+            ("vaultwarden-mcp-empty1", None, true, false),
+            ("vaultwarden-mcp-fresh1", None, false, true),
+            ("vaultwarden-mcp-my-own-name", None, true, true),
+            ("vaultwarden-mcp-marked", Some(MARK), false, false),
+            ("vaultwarden-mcp-blank1", Some(&b""[..]), true, true),
+            ("vaultwarden-mcp-other1", Some(&b"mine"[..]), true, true),
         ] {
             let d = base.path().join(name);
             std::fs::create_dir(&d).unwrap();
@@ -650,7 +655,7 @@ mod tests {
             assert_eq!(d.exists(), stays, "{name}");
         }
         // one that is being made: marked, but locked
-        let d = base.path().join("vaultusher-making");
+        let d = base.path().join("vaultwarden-mcp-making");
         std::fs::create_dir(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(d.join(NEW_LOCK), MARK).unwrap();

