@@ -538,6 +538,8 @@ pub struct FakeState {
     pub token_delay_ms: u64,
     /// the next this many requests to the token endpoint and to sync answer 503 (a server that is not ready)
     pub fail_next: u32,
+    /// what the token endpoint answers instead of looking at the request: status and body
+    pub token_answer: Option<(u16, String)>,
     /// the next this many requests to the token endpoint and to sync are cut off without an answer (a transport error)
     pub drop_next: u32,
     /// holds the next `refresh_token` grant at the token endpoint until the test lets it go
@@ -677,6 +679,9 @@ fn handle(acct: &Account, state: &Mutex<FakeState>, r: &Req) -> Resp {
             )
         }
         "/identity/connect/token" => {
+            if let Some((status, body)) = &f.token_answer {
+                return Resp::raw(*status, body);
+            }
             let form = r.form();
             let new_tokens = |f: &mut FakeState| {
                 f.issued += 1;

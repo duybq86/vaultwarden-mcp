@@ -19,7 +19,7 @@ crates/vwclient, from the upstream crate of the same name:
   and items of version 2
 - src/totp.rs: one lint setting, the number of the current period
 - src/tests/bench.rs, src/tests/flow.rs: new fields
-- src/tests/lookup.rs, src/tests/mod.rs: new tests
+- src/tests/lookup.rs, src/tests/mod.rs, src/tests/real.rs: new tests
 - src/tests/crypto.rs, src/tests/vectors.rs: vectors that upstream had taken from the Bitwarden SDK are replaced by
   vectors made for this project
 - tests/live.rs: device name

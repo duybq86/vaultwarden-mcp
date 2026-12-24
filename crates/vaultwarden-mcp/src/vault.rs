@@ -17,11 +17,23 @@ use crate::guard::Guard;
 /// How old the copy of the vault may be when it is used. So long an item that was shared or taken away can go unnoticed.
 const FRESH: Duration = Duration::from_secs(60);
 
+/// How long the vault is left alone after it could not be opened or synced. Each failure in a row doubles it.
+const PAUSE: Duration = Duration::from_secs(5);
+const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+
+/// After a failure that can pass: what it was, and when to try again.
+struct Paused {
+    error: AgentError,
+    since: Instant,
+    wait: Duration,
+}
+
 #[derive(Default)]
 struct State {
     synced: Option<Instant>,
     /// The sign-in failed for a reason that stays: trying again would not help, and could lock the account.
     refused: Option<AgentError>,
+    paused: Option<Paused>,
 }
 
 /// The vault of the configured account. Read only.
@@ -131,34 +143,54 @@ impl Vault {
         if let Some(e) = st.refused {
             return Err(e);
         }
-        if let Err(e) = self.renew(&mut st).await {
-            Guard::new().log("vault", json!({"result": e.code()}));
-            return Err(e);
+        if let Some(p) = st.paused.as_ref().filter(|p| p.since.elapsed() < p.wait) {
+            return Err(p.error);
+        }
+        let r = self.renew(&mut st).await;
+        let last = st.paused.take();
+        if let Err(error) = r {
+            Guard::new().log("vault", json!({"result": error.code()}));
+            st.paused = Some(Paused {
+                error,
+                since: Instant::now(),
+                wait: last.map_or(PAUSE, |p| (p.wait * 2).min(LONGEST_PAUSE)),
+            });
+            return Err(error);
         }
         Ok(st)
     }
 
     async fn renew(&self, st: &mut State) -> Result<()> {
-        if !self.client.is_unlocked() {
-            st.synced = None;
-            if let Err(e) = self.unlock().await {
-                let passes = matches!(e, AgentError::VaultUnavailable | AgentError::BadVaultData);
-                st.refused = (!passes).then_some(e);
-                return Err(e);
-            }
-        }
-        if st.synced.is_none_or(|t| t.elapsed() > FRESH) {
-            if let Err(e) = self.client.sync().await {
-                // An expired session: the next call unlocks again.
-                if matches!(e, Error::AuthFailed | Error::Locked) {
-                    self.client.lock();
-                    return Err(AgentError::VaultUnavailable);
+        // A session can have ended, and that shows only when it is used: then there is a new one, once.
+        let mut may_have_ended = self.client.is_unlocked();
+        loop {
+            if !self.client.is_unlocked() {
+                st.synced = None;
+                if let Err(e) = self.unlock().await {
+                    let passes =
+                        matches!(e, AgentError::VaultUnavailable | AgentError::BadVaultData);
+                    st.refused = (!passes).then_some(e);
+                    return Err(e);
                 }
-                return Err(map_account(e));
             }
-            st.synced = Some(Instant::now());
+            if st.synced.is_some_and(|t| t.elapsed() <= FRESH) {
+                return Ok(());
+            }
+            match self.client.sync().await {
+                Ok(_) => {
+                    st.synced = Some(Instant::now());
+                    return Ok(());
+                }
+                Err(Error::AuthFailed | Error::Locked) => {
+                    self.client.lock();
+                    if !may_have_ended {
+                        return Err(AgentError::VaultUnavailable);
+                    }
+                    may_have_ended = false;
+                }
+                Err(e) => return Err(map_account(e)),
+            }
         }
-        Ok(())
     }
 
     /// The vault as it is now, for as long as the view is kept: it is synced only through here, one at a time. Everything that belongs
@@ -173,11 +205,14 @@ impl Vault {
         })
     }
 
-    /// Makes the copy of the vault look this much older.
+    /// Makes the copy of the vault, and the last failure, look this much older.
     #[cfg(test)]
     pub async fn age(&self, by: Duration) {
         let mut st = self.state.lock().await;
         st.synced = st.synced.and_then(|t| t.checked_sub(by));
+        if let Some(p) = &mut st.paused {
+            p.since = p.since.checked_sub(by).unwrap();
+        }
     }
 }
 

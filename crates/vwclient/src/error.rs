@@ -41,7 +41,8 @@ pub enum Error {
     /// The keys of the account, as the server sent them, do not fit together or have a wrong signature.
     #[error("vwclient: the keys of the account were refused: {0}")]
     AccountKeys(&'static str),
-    /// Wrong master password, wrong API key, wrong second-factor code, or the session expired.
+    /// Wrong master password, wrong API key, wrong second-factor code, or the session expired. At the sign-in only when the server says so in
+    /// a way that is known; any other refusal is [`Error::Server`].
     #[error("vwclient: authentication failed")]
     AuthFailed,
     /// Transport failure or unexpected server answer.

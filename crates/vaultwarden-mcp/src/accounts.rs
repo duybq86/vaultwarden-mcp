@@ -352,6 +352,136 @@ mod tests {
         }
     }
 
+    /// The page of a proxy, or an error of the server itself, says nothing about the password. It passes, and so does its effect; and the
+    /// server is not asked all the time meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_that_says_nothing_about_the_account_passes() {
+        let f = Fake::start(account()).await;
+        f.add_item(&item("first"));
+        let dir = tempfile::tempdir().unwrap();
+        let asked = || f.st().calls["/identity/connect/token"];
+        let words = |s: &str| {
+            json!({"message": s, "error": "", "error_description": "", "object": "error"})
+                .to_string()
+        };
+        for (status, body) in [
+            (403, "<html><h1>403 Forbidden</h1></html>".to_owned()),
+            (401, String::new()),
+            (403, json!({"error": "access_denied"}).to_string()),
+            (400, words("Error loading the user")),
+            (429, words("Too many login requests")),
+            (503, String::new()),
+        ] {
+            let s = service(&f.srv.url, &f.acct.email, dir.path());
+            f.st().token_answer = Some((status, body.clone()));
+            f.st().calls.clear();
+            for n in 1..=3 {
+                for _ in 0..3 {
+                    let r = names(&s).await;
+                    assert_eq!(r, Err(AgentError::VaultUnavailable), "{status} {body}");
+                }
+                assert_eq!(asked(), n, "{status} {body}");
+                // 5 seconds, then 10, then 20
+                s.vault.age(Duration::from_secs(4 << (n - 1))).await;
+                assert!(names(&s).await.is_err());
+                assert_eq!(asked(), n, "too early: {status} {body}");
+                s.vault.age(Duration::from_secs(1 << (n - 1))).await;
+            }
+            f.st().token_answer = None;
+            assert_eq!(names(&s).await.unwrap(), ["first"], "{status} {body}");
+            // the next failure starts with the short pause again
+            f.st().sync_status = 500;
+            s.vault.age(Duration::from_secs(61)).await;
+            assert_eq!(names(&s).await, Err(AgentError::VaultUnavailable));
+            f.st().sync_status = 0;
+            s.vault.age(Duration::from_secs(5)).await;
+            assert_eq!(names(&s).await.unwrap(), ["first"]);
+        }
+        // the pause does not grow without end
+        f.st().token_answer = Some((403, String::new()));
+        let s = service(&f.srv.url, &f.acct.email, dir.path());
+        for _ in 0..10 {
+            assert!(names(&s).await.is_err());
+            s.vault.age(Duration::from_secs(300)).await;
+        }
+        f.st().token_answer = None;
+        assert_eq!(names(&s).await.unwrap(), ["first"]);
+    }
+
+    /// What the server says about the account stays until a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_of_the_account_stays() {
+        let f = Fake::start(account()).await;
+        f.add_item(&item("first"));
+        let dir = tempfile::tempdir().unwrap();
+        let refused = AgentError::VaultLoginRefused;
+        let words = |field: &str, s: &str| Some((400, json!({field: s, "error": ""}).to_string()));
+        for (answer, expected) in [
+            (
+                words("message", "Username or password is incorrect. Try again"),
+                refused,
+            ),
+            (
+                words("Message", "Username or password is incorrect. Try again."),
+                refused,
+            ),
+            (words("message", "This user has been disabled"), refused),
+            (words("message", "Incorrect client_secret"), refused),
+            (
+                Some((400, json!({"error": "invalid_grant"}).to_string())),
+                refused,
+            ),
+            (
+                Some((400, json!({"error": "invalid_client_version"}).to_string())),
+                AgentError::VaultClientTooOld,
+            ),
+            (
+                Some((
+                    400,
+                    json!({"error": "invalid_grant", "TwoFactorProviders": ["0"]}).to_string(),
+                )),
+                AgentError::VaultTwoStep,
+            ),
+        ] {
+            let s = service(&f.srv.url, &f.acct.email, dir.path());
+            f.st().token_answer.clone_from(&answer);
+            f.st().calls.clear();
+            assert_eq!(names(&s).await, Err(expected), "{answer:?}");
+            f.st().token_answer = None;
+            s.vault.age(Duration::from_secs(3600)).await;
+            assert_eq!(names(&s).await, Err(expected), "{answer:?}");
+            assert_eq!(f.st().calls["/identity/connect/token"], 1);
+        }
+        // the fake server's own answer to a wrong password
+        let s = service(&f.srv.url, "somebody-else@example.test", dir.path());
+        assert_eq!(names(&s).await, Err(refused));
+        s.vault.age(Duration::from_secs(3600)).await;
+        assert_eq!(names(&s).await, Err(refused));
+    }
+
+    /// A session that the server has ended is replaced within the call; one that it refuses each time is not, over and over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ended_session_is_replaced_once() {
+        let f = Fake::start(account()).await;
+        f.add_item(&item("first"));
+        let dir = tempfile::tempdir().unwrap();
+        let s = service(&f.srv.url, &f.acct.email, dir.path());
+        assert_eq!(names(&s).await.unwrap(), ["first"]);
+        f.st().access = "ended".into();
+        f.st().refresh.clear();
+        s.vault.age(Duration::from_secs(61)).await;
+        assert_eq!(names(&s).await.unwrap(), ["first"]);
+
+        f.st().sync_status = 401;
+        f.st().calls.clear();
+        s.vault.age(Duration::from_secs(61)).await;
+        assert_eq!(names(&s).await, Err(AgentError::VaultUnavailable));
+        let calls = f.st().calls.clone();
+        assert!(calls["/api/sync"] <= 4, "{calls:?}");
+        assert_eq!(names(&s).await, Err(AgentError::VaultUnavailable));
+        assert_eq!(f.st().calls, calls);
+    }
+
     /// Uses are counted by the id, so another spelling must not begin a new count.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_item_has_one_id_however_it_is_written() {

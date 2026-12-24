@@ -399,13 +399,49 @@ struct TokenError {
     error: Option<String>,
     #[serde(default)]
     error_description: Option<String>,
+    /// The text of an error of Vaultwarden, which leaves `error` empty.
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(rename = "Message", default)]
+    old_message: Option<String>,
     #[serde(rename = "TwoFactorProviders", default)]
     providers: Option<Vec<serde_json::Value>>,
     #[serde(rename = "TwoFactorProviders2", default)]
     providers2: Option<std::collections::HashMap<String, serde::de::IgnoredAny>>,
 }
 
+/// How Vaultwarden words a refusal that stays, in small letters and without the full stop: it has no code for these. Its other errors
+/// look the same, also one of its database, so no other text may count.
+const REFUSALS: [&str; 9] = [
+    "username or password is incorrect. try again",
+    "malformed client_id",
+    "invalid client_id",
+    "incorrect client_secret",
+    "this user has been disabled",
+    "this user has been disabled (api key login)",
+    "please verify your email before trying again",
+    "sso sign-in is required",
+    "no enabled and usable two factor providers are available for this account",
+];
+
 impl TokenError {
+    /// Whether this is an answer about the account. All else, like the page of a proxy, says nothing about it.
+    fn known(&self) -> bool {
+        let text = |t: &Option<String>| {
+            t.as_deref().is_some_and(|t| {
+                let t = t.trim().trim_end_matches('.').to_lowercase();
+                REFUSALS.contains(&t.as_str())
+            })
+        };
+        matches!(
+            self.error.as_deref(),
+            Some("invalid_grant" | "invalid_client")
+        ) || self.too_old()
+            || self.new_device()
+            || text(&self.message)
+            || text(&self.old_message)
+    }
+
     fn providers(&self) -> Vec<TwoFactorProvider> {
         let mut out: Vec<TwoFactorProvider> = Vec::new();
         let mut add = |n: u32| {
@@ -456,12 +492,16 @@ pub(crate) struct TokenRejection {
     providers: Vec<TwoFactorProvider>,
     new_device: bool,
     too_old: bool,
+    /// The status, when the answer says nothing about the account.
+    unknown: Option<u16>,
 }
 
 impl TokenRejection {
     /// What a rejection means when no second factor can help.
     fn error(&self) -> Error {
-        if self.too_old {
+        if let Some(st) = self.unknown {
+            Error::status("token", st)
+        } else if self.too_old {
             Error::ClientTooOld
         } else if self.new_device {
             Error::NewDeviceVerification
@@ -786,6 +826,7 @@ impl Client {
                     providers: te.providers(),
                     new_device: te.new_device(),
                     too_old: te.too_old(),
+                    unknown: (!te.known()).then_some(st),
                 })))
             }
             _ => Err(Error::status("token", st)),
@@ -830,7 +871,7 @@ impl Client {
             TokenOutcome::Granted(tr) => return Ok(*tr),
             TokenOutcome::Rejected(r) => r,
         };
-        if rej.providers.is_empty() {
+        if rej.providers.is_empty() || rej.unknown.is_some() {
             return Err(rej.error());
         }
         let supported: Vec<TwoFactorProvider> = rej
@@ -927,7 +968,12 @@ impl Client {
             let token = Zeroizing::new(tr.access_token.as_bytes().to_vec());
             let prof: Profile = self
                 .get_json_with("profile", &format!("{}/accounts/profile", self.api), &token)
-                .await?;
+                .await
+                .map_err(|e| match e {
+                    // the server has just accepted the password
+                    Error::AuthFailed => Error::status("profile", 401),
+                    e => e,
+                })?;
             if enc_key.is_empty() {
                 enc_key = prof.key.unwrap_or_default();
             }

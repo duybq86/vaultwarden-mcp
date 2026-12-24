@@ -1,3 +1,5 @@
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): two more refusals.
+
 //! Integration tests against a real Vaultwarden in a throwaway instance (port of integration_test.go). They run
 //! only when `VWCLIENT_TEST_URL` is set (for example `http://127.0.0.1:18080` through `kubectl port-forward` to a
 //! temporary pod with `SIGNUPS_ALLOWED=true` and no SMTP); otherwise they are skipped. Each test registers its
@@ -196,6 +198,11 @@ async fn integration_end_to_end() {
             matches!(c.unlock(bad).await, Err(Error::AuthFailed)),
             "{name}: wrong password"
         );
+        let nobody = Credentials::new(format!("no-{}", a.email), "wrong");
+        assert!(
+            matches!(c.unlock(nobody).await, Err(Error::AuthFailed)),
+            "{name}: no such account"
+        );
     }
 }
 
@@ -307,6 +314,10 @@ async fn integration_two_factor_and_api_key() {
         matches!(c.unlock(bad).await, Err(Error::AuthFailed)),
         "wrong api key"
     );
+    for id in ["user.00000000-0000-4000-8000-000000000000", "user"] {
+        let r = c.unlock(a.creds().with_api_key(id, "wrong")).await;
+        assert!(matches!(r, Err(Error::AuthFailed)), "client id {id}: {r:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
