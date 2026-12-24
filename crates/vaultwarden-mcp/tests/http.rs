@@ -677,6 +677,7 @@ async fn strangers_who_hold_on_are_the_ones_to_go() {
     let auth = [("Host", SHARED), ("Authorization", b.as_str())];
     let status = call("status", &json!({}));
     let mut held = Vec::new();
+    let begin = std::time::Instant::now();
     for i in 0..700 {
         let mut c = TcpStream::connect(&d.at).await.unwrap();
         // nothing, a part of a head, and a head whose length is never reached
@@ -688,26 +689,29 @@ async fn strangers_who_hold_on_are_the_ones_to_go() {
         c.write_all(part.as_bytes()).await.unwrap();
         held.push(c);
         if i % 70 == 69 {
-            let begin = std::time::Instant::now();
+            let call = std::time::Instant::now();
             assert_eq!(d.post(&auth, &status).await.0, 200);
-            assert!(begin.elapsed() < Duration::from_secs(2), "after {i}");
+            assert!(call.elapsed() < Duration::from_secs(2), "after {i}");
         }
     }
     // those that have had their time go when others come
     tokio::time::sleep(Duration::from_millis(1100)).await;
     held.push(TcpStream::connect(&d.at).await.unwrap());
-    let mut open = usize::MAX;
-    for _ in 0..20 {
-        // on a busy machine the last ones take a moment to go
-        open = 0;
-        for c in &mut held {
-            let end = tokio::time::timeout(Duration::from_millis(5), c.read_u8()).await;
-            open += usize::from(end.is_err());
-        }
-        if open <= 512 {
+    let still = |c: &TcpStream| {
+        let r = c.try_read(&mut [0]);
+        r.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+    };
+    // On a busy machine the last ones take a moment to go. But after 10 seconds all of them have to go anyway, for want of a head: what is
+    // seen then says nothing about the limit.
+    let mut open;
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        open = held.iter().filter(|c| still(c)).count();
+        if open <= 512 || begin.elapsed() > Duration::from_secs(8) {
             break;
         }
     }
+    assert!(begin.elapsed() < Duration::from_secs(9), "too slow to tell");
     assert!((1..=512).contains(&open), "{open} are still there");
     d.stop().await;
 }
