@@ -391,7 +391,7 @@ Notes:
   client configuration files. Secret files must belong to the user or root, and
   only the owner and group may read them. In Kubernetes set `defaultMode: 0440` with `fsGroup`.
 - An account with two-factor login needs its personal API key (`client_id`, `client_secret_*`).
-- When the vault cannot be opened for a reason that stays, it is not tried again until restart. The [codes](../README.md#when-the-vault-does-not-open) tell the reasons apart, and the log gets one line with the code.
+- When the vault cannot be opened for a reason that stays, it is not tried again until restart. A refused sign-in is such a reason only if the server says so with a known code or, since Vaultwarden has none for most of them, a known text. Its other errors, one of its database among them, come with the same status, and so does the page of a proxy: after those there is a pause, which grows from 5 seconds to 5 minutes. The [codes](../README.md#when-the-vault-does-not-open) tell the reasons apart, and the log gets one line with the code.
 - The connection to the vault never uses a proxy, whatever the environment says.
 - For the desktop, the recommended target is the daemon under its own user. Stdio is the quick start.
 
@@ -419,7 +419,7 @@ The server stores all of this and could change it. So before anything is opened,
 
 An encrypted value says which cipher and key it is for, and what is in it. All of that has to be what the place needs: the server cannot give out a signing key as a private key, or a text as a key. A header or a cipher that is not known is refused. In an item, the type inside has to be the type the server names. What is not detected: an older state of an item or of the whole vault, or an item that the server leaves out.
 
-The format is in Bitwarden's documentation and in the source of its SDK. That source was read to learn the format, and none of it is here. The ciphers and signatures come from RustCrypto (`aes-gcm`, `chacha20poly1305`, `ml-dsa`; MIT or Apache-2.0). `ml-dsa` has not had an independent audit. It is used for these signatures only, and no secret can get out if it accepts a wrong one: a server could then present an own public key for the account, which this client never uses, or another security state. Written here are the reader for CBOR and COSE (`cbor.rs`, `cose.rs`), so that a secret in an item is not copied by a library, and the derivation of the key in XAES-256-GCM, a few lines, checked with the vectors of its specification.
+The format is in Bitwarden's documentation and in the source of its SDK. That source was read to learn the format, and none of it is here. The ciphers and signatures come from RustCrypto (`aes-gcm`, `chacha20poly1305`, `ml-dsa`; MIT or Apache-2.0). `ml-dsa` has not had an independent audit. It is used for these signatures only, and no secret can get out if it accepts a wrong one: a server could then present an own public key for the account, which this client never uses, or another security state. Written here are the reader for CBOR and COSE (`cbor.rs`, `cose.rs`), so that a secret in an item is not copied by a library, with limits on the depth, on the length of lists and maps and on the number of values, since a value takes far more memory than its one byte in the input, and the derivation of the key in XAES-256-GCM, a few lines, checked with the vectors of its specification.
 
 ### HTTP
 

@@ -130,7 +130,7 @@ $t = Read-Host 'Token' -AsSecureString
 
 `connect` refuses a token file that others can read, and says how to mend it. The file has to be on a disk of the machine, not on a network share. **Use this only on a machine that nobody else uses**: every user of it can connect to port 9222 and take the sessions, or take the port before the browser does and be given them. Orca on Windows is not supported: that was never tried.
 
-The server and `connect` have to be of the same version. After an update of one, update the other; else calls give `version_mismatch` or `server_unavailable`.
+The server and `connect` have to speak the same version of the protocol between them, which changes less often than the program. If they do not, calls give `version_mismatch`: update the older one. With the same protocol an older `connect` works on. Only an error that it does not know yet, such as the codes of the vault [below](#when-the-vault-does-not-open), shows up there as `server_unavailable`; the log of the server has the code.
 
 [The design](docs/design.md#sessions-for-a-browser-elsewhere) has the steps of the hand-over and what is left open.
 
@@ -166,10 +166,12 @@ The call gives one of these codes, and the log of Vaultwarden MCP has a line wit
 | `vault_format_unsupported` | The account uses an encryption that this version does not know | Look for a newer version of Vaultwarden MCP |
 | `vault_keys_refused` | The keys of the account do not fit together or have a wrong signature. Nothing was opened with them | Find out who changed them: the account itself, or the server |
 | `unlock_failed` | The master password or the API key could not be read, or the server announces a weak key derivation | Check the files and commands in the configuration, and the settings of the account |
-| `vault_unavailable` | The server did not answer, or not in a usable way | It is tried again with the next call |
+| `vault_unavailable` | The server did not answer, or not in a usable way: also when a proxy refused the sign-in, or the server with a text that is not known | Nothing, if it passes: it is tried again. If it stays, look at the server and what is in front of it |
 | `bad_vault_data` | A stored value could not be decrypted | Save the item again in the web vault |
 
-The first six stay until Vaultwarden MCP is restarted: it does not try again, so that the server does not lock the account. Accounts of both versions of Bitwarden's encryption work, also those that the web vault of Vaultwarden 1.38.0 makes. An item that cannot be read is missing in `find_items`; the log says how many there are (`unreadable_items`).
+The first six stay until Vaultwarden MCP is restarted: it does not sign in again, so that the server does not lock the account. After the other two it leaves the server alone for 5 seconds, then for twice as long after each further failure, up to 5 minutes. Calls in between get the same code at once.
+
+Accounts of both versions of Bitwarden's encryption work, also those that the web vault of Vaultwarden 1.38.0 makes. An item that cannot be read is missing in `find_items`. With `[all_items]` the log then says how many such items the account has (`unreadable_items`). With `[[allow]]` rules only, the log says nothing about them.
 
 ## Limits
 
