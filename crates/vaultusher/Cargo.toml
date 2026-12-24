@@ -18,7 +18,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
-p256 = { version = "0.13", default-features = false, features = ["arithmetic", "pkcs8"] }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "pkcs8"] }
 scrub = { path = "../scrub" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -42,7 +42,7 @@ rustix = { version = "1", features = ["fs", "net", "pipe", "process"] }
 
 [dev-dependencies]
 h2 = "0.4"
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 rcgen = "0.14"
 tokio-rustls = "0.26"
 vwclient = { path = "../vwclient", features = ["testkit"] }

@@ -59,7 +59,7 @@ impl Token {
             .get(header::AUTHORIZATION)
             .and_then(|v| v.as_bytes().split_at_checked(7))
             .filter(|(kind, _)| kind.eq_ignore_ascii_case(b"bearer "))
-            .is_some_and(|(_, t)| Sha256::digest(t).ct_eq(&self.0).into())
+            .is_some_and(|(_, t)| <[u8; 32]>::from(Sha256::digest(t)).ct_eq(&self.0).into())
     }
 }
 
