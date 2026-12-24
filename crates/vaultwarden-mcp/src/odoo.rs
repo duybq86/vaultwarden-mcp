@@ -62,6 +62,11 @@ impl Codes {
 /// One sign-in.
 pub struct Login<'a> {
     pub site: &'a mut Site,
+    pub with: Means<'a>,
+}
+
+/// What a sign-in may use.
+pub struct Means<'a> {
     pub vault: &'a Vault,
     pub item: &'a ItemRef,
     pub binding: &'a Binding,
@@ -126,13 +131,13 @@ impl Login<'_> {
     /// See [`AgentError`].
     pub async fn run(&mut self) -> Result<Zeroizing<String>> {
         let login = self.site.at(LOGIN)?;
-        if !self.binding.allows(&login) {
+        if !self.with.binding.allows(&login) {
             return Err(AgentError::OriginMismatch);
         }
         let page = self.site.get(LOGIN).await?;
         let token = self.recognise(&page).await?;
         let token = token.as_bytes();
-        let mut next = match self.key {
+        let mut next = match self.with.key {
             Some(key) => {
                 let answer = self.assertion(key, &login).await?.to_string();
                 // The page sends its other fields along, empty, and parts of Odoo look for them.
@@ -147,8 +152,11 @@ impl Login<'_> {
                 self.step(&a, AgentError::PasskeyRejected)?
             }
             None => {
-                let user = self.vault.username(self.item)?;
-                let password = self.vault.secret(self.item, "password", self.guard)?;
+                let user = self.with.vault.username(self.with.item)?;
+                let password =
+                    self.with
+                        .vault
+                        .secret(self.with.item, "password", self.with.guard)?;
                 let fields: [(&str, &[u8]); 4] = [
                     ("csrf_token", token),
                     ("login", user.expose()),
@@ -160,7 +168,7 @@ impl Login<'_> {
             }
         };
         if next.path() == CODE {
-            if self.key.is_some() {
+            if self.with.key.is_some() {
                 return Err(AgentError::PasskeyRejected); // a passkey counts as both factors
             }
             next = self.code().await?;
@@ -183,7 +191,7 @@ impl Login<'_> {
                         .is_some_and(|p| p.get("type") == "password")
             })
             .ok_or(AgentError::SiteUnsupported)?;
-        let fits = match self.key {
+        let fits = match self.with.key {
             Some(_) => form.input("webauthn_response").is_some(),
             None => !wants_captcha(page),
         };
@@ -199,9 +207,12 @@ impl Login<'_> {
 
     /// Reads the answer to a secret: a redirect on the same site goes on, the same page again is a refusal. No other redirect is
     /// followed: 307 and 308 ask to send the secret again.
-    fn step(&self, a: &Answer, refused: AgentError) -> Result<Url> {
+    fn step(&mut self, a: &Answer, refused: AgentError) -> Result<Url> {
         match (a.status, &a.location) {
-            (302 | 303, Some(to)) if self.site.owns(to) => Ok(to.clone()),
+            (302 | 303, Some(to)) if self.site.owns(to) => {
+                self.site.entered = true;
+                Ok(to.clone())
+            }
             (300..=399, _) => Err(AgentError::RequestBlocked),
             (200, _) => Err(refused),
             _ => Err(AgentError::NavigationFailed),
@@ -212,7 +223,7 @@ impl Login<'_> {
         let a = self.site.post_json(CHALLENGE, &call(json!({}))).await?;
         let options = result(&a).ok_or(AgentError::NoPasskeyRequest)?;
         let rp = options["rpId"].as_str().unwrap_or("");
-        if rp != key.rp_id || !self.binding.allows_passkey(login, rp) {
+        if rp != key.rp_id || !self.with.binding.allows_passkey(login, rp) {
             return Err(AgentError::PasskeyMismatch);
         }
         let challenge = options["challenge"].as_str().unwrap_or("");
@@ -221,13 +232,19 @@ impl Login<'_> {
 
     /// The second step: the one-time code, once.
     async fn code(&mut self) -> Result<Url> {
-        if !self.binding.allows(&self.site.at(CODE)?) {
+        if !self.with.binding.allows(&self.site.at(CODE)?) {
             return Err(AgentError::OriginMismatch);
         }
         let page = self.site.get(CODE).await?;
         let (_, token) = form_with(&page, &["totp_token"]).ok_or(AgentError::SiteUnsupported)?;
-        self.codes.next(self.vault, self.item).await?;
-        let code = self.vault.secret(self.item, "totp", self.guard)?;
+        self.with
+            .codes
+            .next(self.with.vault, self.with.item)
+            .await?;
+        let code = self
+            .with
+            .vault
+            .secret(self.with.item, "totp", self.with.guard)?;
         let fields: [(&str, &[u8]); 2] = [
             ("csrf_token", token.as_bytes()),
             ("totp_token", code.expose()),
@@ -242,10 +259,10 @@ impl Login<'_> {
         let in_ = result(&a).is_some_and(|r| r["uid"].as_u64().is_some_and(|u| u > 0));
         let id = self.site.cookie(COOKIE).unwrap_or("");
         // A site could put what it was sent into its cookie.
-        if !in_ || !plain(id) || self.guard.leaks(id) {
+        if !in_ || !plain(id) || self.with.guard.leaks(id) {
             return Err(AgentError::SessionNotTransferred);
         }
-        self.guard.protect(id.as_bytes(), "session");
+        self.with.guard.protect(id.as_bytes(), "session");
         Ok(Zeroizing::new(id.to_owned()))
     }
 }

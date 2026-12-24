@@ -80,6 +80,8 @@ pub enum AgentError {
     ExportFailed,
     #[error("the sign-in did not finish in time")]
     Timeout,
+    #[error("the sign-in was stopped; what it had opened was taken back")]
+    Stopped,
     #[error("the page could not be opened")]
     NavigationFailed,
     #[error("the browser could not be reached or started")]
@@ -130,6 +132,7 @@ impl AgentError {
             Self::BadTlsItem => "bad_tls_item",
             Self::ExportFailed => "export_failed",
             Self::Timeout => "timeout",
+            Self::Stopped => "stopped",
             Self::NavigationFailed => "navigation_failed",
             Self::BrowserUnavailable => "browser_unavailable",
             Self::UnsafeBrowser => "unsafe_browser",

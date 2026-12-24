@@ -283,6 +283,11 @@ Steps:
 5. Ask the site who is signed in. Without an answer there is no session.
 6. Put the session cookie, and no other, into the agent's browser. If that fails, take it out again and end the session at the site.
 
+Whenever a sign-in ends without success after the site accepted a secret, the session is ended at the site and removed from the browser: also
+when the time is over, the client goes away, or Vaultwarden MCP gets `SIGTERM`. This takes at most 10 seconds, and the program waits for it before it
+ends. A client that kills the program sooner cuts it short. When the time is over while the request with the password is still
+under way, there is no session id yet, so a session that the site then makes cannot be ended from here.
+
 Rules for the requests:
 
 - No redirect is followed. After a secret was sent, 302 and 303 to the same origin count as "accepted", and the next address is again a fixed one. Any
@@ -291,8 +296,10 @@ Rules for the requests:
 - A one-time code is used once in its period. A second sign-in waits for the next one, up to 33 seconds with the usual period. Two
   Vaultwarden MCP processes do not know of each other's codes; Odoo then refuses the second use.
 - The certificate has to be valid. `ca_file` in a rule names the authority of an internal site, and then only that one counts for it. There
-  is no switch to turn the check off. Proxies and `SSLKEYLOGFILE` from the environment have no effect.
-- At most 2 MiB per answer, 20 seconds per request, and `login_timeout_seconds` for the whole sign-in.
+  is no switch to turn the check off. Without `ca_file` the authorities of the system count; `SSL_CERT_FILE` and `SSL_CERT_DIR` in the environment
+  change which ones those are, so whoever starts the program decides that. Proxies and `SSLKEYLOGFILE` from the environment have no effect.
+- At most 2 MiB per answer, 20 seconds per request, and `login_timeout_seconds` for the whole sign-in. Handing the session over may take that long
+  again, and then the first page 15 seconds.
 - The passkey is signed in this process, for the relying party of the key and the origin of the item only, with the same flags and the
   counter 0 as in section 8. The key never leaves it.
 
@@ -305,15 +312,19 @@ set --curl` reads a file, but loses `HttpOnly`. What we do gets both:
 
 1. Each item has an isolated profile of its own in Orca, `vaultwarden-mcp <item id>`. The user's profiles, cookies and tabs are not touched. A new tab opens
    in it at `/web/health`, a page of Odoo without any script.
-2. The cookie goes through a file (mode 0600, in `XDG_RUNTIME_DIR` if there is one), which is deleted at once.
+2. The cookie goes through a file (mode 0600, in a private directory in `XDG_RUNTIME_DIR` if there is one), which is deleted at once.
 3. The tab asks Odoo who is signed in. Odoo sets the same cookie again with every such answer, now with `HttpOnly`. If a script can still
    read it afterwards, or nobody is signed in, the cookie is deleted, the tab is closed, and the call fails.
 4. Only then does the tab go to `/odoo`.
 
-What is left: for a fraction of a second the cookie is there without `HttpOnly`, on a page without scripts. Odoo does not mark its cookie
+What is left: for a fraction of a second the cookie is there without `HttpOnly`. The new tab shows a page without scripts then, but the profile is
+the same at every sign-in with the item. So a tab from an earlier sign-in that is still open can read the new cookie in that moment, if a script on
+it looks, and it goes on with the new session. That tab is on the same site and the agent could read the cookie anyway. `cookies set --curl` ignores a path and
+`HttpOnly`, so there is no simple way around this; closing old tabs first avoids it. Odoo does not mark its cookie
 `Secure`, so neither is the one that it sets again. The tab opens in the workspace that Vaultwarden MCP runs in, so
 it has to be started there, over stdio, and `[daemon]` with `orca` is refused. The file has to be readable for Orca, so both run on one
-machine. If Vaultwarden MCP is killed in the middle, the session may stay in the profile. An agent can read the cookie with `orca cookie get`, as an
+machine. If Vaultwarden MCP is killed in the middle (`kill -9`), the session may stay in the profile, without `HttpOnly`, and the file
+with it stays until the next start removes it. An agent can read the cookie with `orca cookie get`, as an
 agent with DevTools can: the session is what it was given.
 
 Not supported: other versions, among them the ones in between that Odoo Online uses; a choice between databases; captchas; sign-in through
@@ -739,8 +750,9 @@ site, a fake attacker site and a throwaway Vaultwarden 1.38.0 container on loopb
 `tests/site.rs`, part of the first command, signs in over HTTP at a made-up Odoo, with a stand-in for `orca` that writes down its arguments. It checks
 that only the session cookie arrives and is in no argument; that a refused password is sent once, and a code once in its period; that 307, 308 and a 303 to another host end the
 sign-in, and that the other host hears nothing; that a page which is no login page of Odoo 19 or 20, or has a captcha, gets no secret; the
-address rule at each step; limits of size and time; private addresses; certificates with and without `ca_file`; and that a session which Orca
-does not keep safe is removed and ended.
+address rule at each step; limits of size and time; private addresses; certificates with and without `ca_file`; that a session which Orca
+does not keep safe is removed and ended; and that the same happens after `SIGTERM`, when the client goes away, when Orca hangs, and when the time is over after
+the password was accepted.
 
 `scripts/odoo.sh` starts Odoo 19 and 20 with a temporary database in Docker and signs in with password, code and passkey, also twice in one period, and with a
 wrong password. It reads the tab, its storage and all cookies the way an agent can, and looks for the secrets there, in the answers and in
@@ -807,8 +819,7 @@ the session to the connection, its end with the last tab, the check of the relyi
 passkeys, the counter, the flags, the checks of documents, frames and service workers, the limit of signatures, the block on
 fetching ahead, its check at the start, the block on HTTP/2 and on the old prerender, the allocator and the killing of the browser were each removed once to see that a
 test fails. The same was done with the checks of the SSH agent (binding, session, server, key, algorithm, SHA-1, uses, size of a message), the modes, the removal of
-files, and the checks of a TLS item, and with sixteen checks of the sign-in over HTTP. One of these is not covered: that with `ca_file` the
-authorities of the system no longer count, since a test has no certificate of a public authority.
+files, and the checks of a TLS item, and with the checks of the sign-in over HTTP.
 
 The leak check for MCP output uses the same encoder list as the scrubber, so an encoding unknown to both would be missed.
 

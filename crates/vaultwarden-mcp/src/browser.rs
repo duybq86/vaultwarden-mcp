@@ -295,6 +295,8 @@ impl Private {
 
 /// How long the question of [`never_fetches_ahead`] may take in all.
 const ASK: Duration = Duration::from_secs(15);
+/// How long to wait for the first page of a session that is known to work.
+pub(crate) const FIRST_PAGE: Duration = Duration::from_secs(15);
 
 /// Asks the browser whether the preference of [`make_profile`] is in effect. Only its settings pages can tell the value that
 /// counts after policies; this one is the smallest. No answer in time counts as a no. This looks once, at the start: a policy
@@ -428,32 +430,39 @@ pub async fn hand_over(
 }
 
 /// Opens a session that was made without a browser. The same as [`hand_over`] otherwise, but the site itself is asked whether the
-/// session works.
+/// session works, and all of it has to happen within `limit`. When it does not, the connection ends and the browser forgets the session.
 ///
 /// # Errors
 /// See [`hand_over`].
-pub async fn open(to: Cdp, s: &Session<'_>) -> Result<String> {
+pub async fn open(to: Cdp, s: &Session<'_>, limit: Duration) -> Result<String> {
+    let (context, page) = tokio::time::timeout(limit, fill(&to, s))
+        .await
+        .unwrap_or(Err(AgentError::Timeout))?;
+    // The session works. How long the site takes to show its first page does not matter.
+    let _ = tokio::time::timeout(FIRST_PAGE, page.navigate(s.home.as_str())).await;
+    page.detach().await;
+    let target = page.target;
+    tokio::spawn(keep(to, context));
+    Ok(target)
+}
+
+async fn fill<'a>(to: &'a Cdp, s: &Session<'_>) -> Result<(String, Page<'a>)> {
     let (name, value) = s.cookie;
     let cookie = json!({"name": name, "value": value, "url": s.quiet.as_str(), "path": "/",
         "secure": s.quiet.scheme() == "https", "httpOnly": true, "sameSite": "Lax"});
-    let context = new_context(&to).await?;
+    let context = new_context(to).await?;
     to.call(
         None,
         "Storage.setCookies",
         json!({"cookies": [cookie], "browserContextId": context}),
     )
     .await?;
-    let page = Page::open(&to, Some(&context)).await?;
+    let page = Page::open(to, Some(&context)).await?;
     page.navigate(s.quiet.as_str()).await?;
     if page.run(&s.question(), &[]).await? != GOOD {
         return Err(AgentError::SessionNotTransferred);
     }
-    // The session works. How long the site takes to show its first page does not matter.
-    let _ = page.navigate(s.home.as_str()).await;
-    page.detach().await;
-    let target = page.target;
-    tokio::spawn(keep(to, context));
-    Ok(target)
+    Ok((context, page))
 }
 
 /// Holds the connection while the context has a tab. The agent may open more tabs in it and close the first one.

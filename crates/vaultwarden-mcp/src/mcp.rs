@@ -109,7 +109,11 @@ fn text<'a>(args: &'a Value, key: &str, max: usize) -> Result<Option<&'a str>, A
     }
 }
 
-async fn call_tool(s: &Service, name: &str, args: &Value) -> Option<Result<Value, AgentError>> {
+async fn call_tool(
+    s: &Arc<Service>,
+    name: &str,
+    args: &Value,
+) -> Option<Result<Value, AgentError>> {
     let known: &[&str] = match name {
         "status" | "ssh_identities" | "ssh_agent_info" => &[],
         "find_items" => &["query"],
@@ -152,7 +156,7 @@ fn rpc_error(id: &Value, code: i64, message: &'static str) -> Value {
 ///
 /// The text of a request is never repeated in the answer. Scrubbing it would tell a caller whether a guess equals a
 /// protected value, and not scrubbing it could leak one.
-pub async fn handle(s: &Service, line: &[u8]) -> Option<Value> {
+pub async fn handle(s: &Arc<Service>, line: &[u8]) -> Option<Value> {
     let Ok(m) = serde_json::from_slice::<Value>(line) else {
         return Some(rpc_error(&Value::Null, -32700, "parse error"));
     };
@@ -244,7 +248,7 @@ where
             }
         });
     }
-    // Short calls get to answer; a sign-in does not hold up the exit.
+    // Short calls get to answer; a sign-in is stopped, and `Service::stop` waits until it has cleaned up.
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
         while running.join_next().await.is_some() {}
     })

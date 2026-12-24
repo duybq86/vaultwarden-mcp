@@ -1,14 +1,14 @@
 //! What the tools do, independent of the transport.
 
 use std::collections::HashMap;
-use std::sync::{OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot, watch};
 use url::Url;
 use vwclient::{ItemType, Secret};
 
@@ -31,6 +31,8 @@ use crate::tls::Pair;
 use crate::vault::Vault;
 
 const MAX_FOUND: usize = 50;
+/// For taking back what a sign-in has opened, when it fails or is stopped.
+const TAKE_BACK: Duration = Duration::from_secs(10);
 /// How long exported files stay.
 const EXPORT_TIME: time::Duration = time::Duration::HOUR;
 
@@ -46,6 +48,8 @@ pub struct Service {
     cas: HashMap<String, Vec<reqwest::Certificate>>,
     /// Held during a sign-in: one at a time.
     sign_in: Mutex<()>,
+    /// Set at the end of the program.
+    stopping: watch::Sender<bool>,
     /// Set once the program runs, if a rule needs it.
     share: OnceLock<Share>,
     ssh: std::sync::Mutex<Known>,
@@ -65,6 +69,14 @@ enum Target<'a> {
     DevTools(Cdp),
     /// The program, the id of the profile, and its name.
     Orca(Orca<'a>, String, String),
+}
+
+/// What a sign-in over HTTP has opened. It outlives the sign-in, so that it can be taken back however that ends.
+#[derive(Default)]
+struct Opened {
+    site: Option<Site>,
+    /// The id of a tab in Orca.
+    tab: Option<String>,
 }
 
 /// Runs slow arithmetic away from the threads that serve connections.
@@ -128,6 +140,7 @@ impl Service {
             codes: odoo::Codes::default(),
             cas,
             sign_in: Mutex::default(),
+            stopping: watch::Sender::new(false),
             share: OnceLock::new(),
             ssh: std::sync::Mutex::default(),
             activity: std::sync::Mutex::new(Activity {
@@ -221,6 +234,14 @@ impl Service {
                 eprintln!("{{\"event\":\"exported_files_removed\"}}");
             }
         }
+    }
+
+    /// Ends a sign-in that is under way and waits until it has taken back what it had opened, but not for ever.
+    pub async fn stop(&self) {
+        self.stopping.send_replace(true);
+        // Whoever waits for this lock comes first, and gives up at once.
+        let limit = TAKE_BACK + Duration::from_secs(1);
+        let _ = tokio::time::timeout(limit, self.sign_in.lock()).await;
     }
 
     /// The end of the program: forgets the vault and removes the socket and all files.
@@ -321,16 +342,37 @@ impl Service {
         Ok(json!({"items": found, "more": more}))
     }
 
-    /// Signs in to a web site with an item.
+    /// Signs in to a web site with an item. The work is done in a task of its own: when the caller goes away, that task stops and
+    /// takes back what it has opened.
     ///
     /// # Errors
     /// See [`AgentError`].
-    pub async fn web_login(&self, id: &str, url: Option<&str>) -> Result<Value> {
+    pub async fn web_login(self: &Arc<Self>, id: &str, url: Option<&str>) -> Result<Value> {
+        let (_here, gone) = oneshot::channel::<()>(); // the first half goes away with the caller
+        let (s, id, url) = (Arc::clone(self), id.to_owned(), url.map(str::to_owned));
+        tokio::spawn(async move { s.login_until(gone, &id, url.as_deref()).await })
+            .await
+            .unwrap_or(Err(AgentError::Stopped))
+    }
+
+    async fn login_until(
+        &self,
+        gone: oneshot::Receiver<()>,
+        id: &str,
+        url: Option<&str>,
+    ) -> Result<Value> {
         let mut busy = self.busy();
+        let mut stopping = self.stopping.subscribe();
+        let stop = async {
+            tokio::select! {
+                _ = gone => {}
+                _ = stopping.wait_for(|s| *s) => {}
+            }
+        };
         // Lives as long as this call, and the secrets in it too.
         let guard = Guard::new();
         let r = self
-            .try_login(id, url, &guard)
+            .try_login(id, url, &guard, stop)
             .await
             .map(|v| guard.clean(v));
         busy.success = r.is_ok();
@@ -343,14 +385,57 @@ impl Service {
         r
     }
 
-    async fn try_login(&self, id: &str, url: Option<&str>, guard: &Guard) -> Result<Value> {
+    async fn try_login(
+        &self,
+        id: &str,
+        url: Option<&str>,
+        guard: &Guard,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Value> {
         let rule = self.cfg.rule(id).ok_or(AgentError::NotAllowed)?;
-        let by_passkey = rule.allows(Action::PasskeyLogin);
-        if !by_passkey && !rule.allows(Action::WebLogin) {
+        if !rule.allows(Action::PasskeyLogin) && !rule.allows(Action::WebLogin) {
             return Err(AgentError::NotAllowed);
         }
         self.usable(rule)?;
         let _one = self.sign_in.lock().await;
+        let mut opened = Opened::default();
+        let end = tokio::select! {
+            biased;
+            () = stop => Err(AgentError::Stopped),
+            r = self.sign_in_with(rule, url, guard, &mut opened) => r,
+        };
+        if end.is_err() {
+            self.take_back(opened).await;
+        }
+        end
+    }
+
+    /// Ends the session at the site and removes it from the browser, side by side: either of them may hang.
+    async fn take_back(&self, mut opened: Opened) {
+        let leave = async {
+            if let Some(site) = opened.site.as_mut().filter(|s| s.entered) {
+                let _ = tokio::time::timeout(TAKE_BACK, odoo::leave(site)).await;
+            }
+        };
+        let close = async {
+            if let (Some(program), Some(tab)) = (&self.cfg.browser.orca, &opened.tab) {
+                let orca = Orca(program);
+                let close = orca.take_back(tab, odoo::COOKIE);
+                let _ = tokio::time::timeout(TAKE_BACK, close).await;
+            }
+        };
+        tokio::join!(leave, close);
+    }
+
+    async fn sign_in_with(
+        &self,
+        rule: &AllowRule,
+        url: Option<&str>,
+        guard: &Guard,
+        opened: &mut Opened,
+    ) -> Result<Value> {
+        let id = &rule.item;
+        let by_passkey = rule.allows(Action::PasskeyLogin);
         self.usable(rule)?;
         let item = self.vault.item(id).await?.ok_or(AgentError::NotAllowed)?;
         let binding = Self::binding(rule, &item.uri_rules);
@@ -375,7 +460,19 @@ impl Service {
         };
         if let Some(SiteKind::Odoo) = rule.site {
             return self
-                .sign_in_to_odoo(rule, &item, &binding, &start, key.as_ref(), guard)
+                .sign_in_to_odoo(
+                    rule,
+                    &start,
+                    odoo::Means {
+                        vault: &self.vault,
+                        item: &item,
+                        binding: &binding,
+                        guard,
+                        codes: &self.codes,
+                        key: key.as_ref(),
+                    },
+                    opened,
+                )
                 .await;
         }
         self.take_use(rule)?;
@@ -428,11 +525,11 @@ impl Service {
         // nobody can recognise.
         let at = start.join("/").map_err(|_| AgentError::BadArguments)?;
         let tab = browser::hand_over(&private, agent, &at, &start, &binding, guard).await?;
-        Ok(self.opened(&tab, &at))
+        Ok(self.in_devtools(&tab, &at))
     }
 
     /// What the agent hears about a tab in the browser it reaches through `DevTools`.
-    fn opened(&self, tab: &str, at: &Url) -> Value {
+    fn in_devtools(&self, tab: &str, at: &Url) -> Value {
         let token = if self.shared_browser().is_some() {
             " The endpoint wants the same Authorization header as this server."
         } else {
@@ -453,39 +550,33 @@ impl Service {
     async fn sign_in_to_odoo(
         &self,
         rule: &AllowRule,
-        item: &vwclient::ItemRef,
-        binding: &Binding,
         start: &Url,
-        key: Option<&vwclient::Passkey>,
-        guard: &Guard,
+        with: odoo::Means<'_>,
+        opened: &mut Opened,
     ) -> Result<Value> {
+        let limit = self.cfg.browser.timeout();
+        let Opened { site, tab } = opened;
         let at = |p| start.join(p).map_err(|_| AgentError::BadArguments);
         let (home, quiet, renew) = (at(odoo::HOME)?, at(odoo::QUIET)?, at(odoo::SESSION)?);
-        // The browser first: without it, there is no reason to use a secret.
-        let to = match &self.cfg.browser.orca {
-            Some(program) => {
-                let orca = Orca(program);
-                let label = format!("vaultwarden-mcp {}", rule.item.to_lowercase());
-                let profile = orca.profile(&label).await?;
-                Target::Orca(orca, profile, label)
-            }
-            None => Target::DevTools(browser::agent_browser(&self.cfg.browser).await?),
-        };
         let internal = rule.internal.iter().filter_map(|i| Internal::parse(i));
         let ca = self.cas.get(&rule.item).cloned();
-        let mut site = Site::new(start, internal.collect(), ca).await?;
-        self.take_use(rule)?;
-        let mut login = odoo::Login {
-            site: &mut site,
-            vault: &self.vault,
-            item,
-            binding,
-            guard,
-            codes: &self.codes,
-            key,
+        let sign_in = async {
+            // The browser first: without it, there is no reason to use a secret.
+            let to = match &self.cfg.browser.orca {
+                Some(program) => {
+                    let orca = Orca(program);
+                    let label = format!("vaultwarden-mcp {}", rule.item.to_lowercase());
+                    let profile = orca.profile(&label).await?;
+                    Target::Orca(orca, profile, label)
+                }
+                None => Target::DevTools(browser::agent_browser(&self.cfg.browser).await?),
+            };
+            let site = site.insert(Site::new(start, internal.collect(), ca).await?);
+            self.take_use(rule)?;
+            let mut login = odoo::Login { site, with };
+            Ok((to, login.run().await?))
         };
-        // The steps after this have limits of their own, and clean up after themselves.
-        let session = tokio::time::timeout(self.cfg.browser.timeout(), login.run())
+        let (to, session) = tokio::time::timeout(limit, sign_in)
             .await
             .unwrap_or(Err(AgentError::Timeout))?;
         let s = site::Session {
@@ -494,16 +585,18 @@ impl Service {
             renew: &renew,
             home: &home,
         };
-        let end = match to {
-            Target::DevTools(cdp) => browser::open(cdp, &s)
+        // Waiting for the period of a one-time code can take most of the first limit, so this has one of its own.
+        match to {
+            Target::DevTools(cdp) => browser::open(cdp, &s, limit)
                 .await
-                .map(|tab| self.opened(&tab, &home)),
+                .map(|tab| self.in_devtools(&tab, &home)),
             Target::Orca(orca, profile, label) => {
-                orca.open(&profile, &s).await.map(|tab| json!({
+                let page = orca.open(&profile, &s, limit, tab).await?;
+                Ok(json!({
                     "status": "signed_in",
                     "session_in": "orca",
-                    "page_id": tab.page,
-                    "profile_id": tab.profile,
+                    "page_id": page,
+                    "profile_id": profile,
                     "profile": label,
                     "url": home.as_str(),
                     "next": "The signed-in tab is open in the browser of Orca, in a profile of its own. Continue in it with \
@@ -511,11 +604,7 @@ impl Service {
                              --profile <profile_id>` shares the session, others do not. The session stays in that profile until someone signs out.",
                 }))
             }
-        };
-        if end.is_err() {
-            odoo::leave(&mut site).await;
         }
-        end
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {

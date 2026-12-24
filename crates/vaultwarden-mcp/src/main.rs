@@ -89,6 +89,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     vaultwarden_mcp::browser::DIRS.sweep(&std::env::temp_dir());
+    vaultwarden_mcp::orca::sweep();
     let Ok(rt) = tokio::runtime::Runtime::new() else {
         return ExitCode::FAILURE;
     };
@@ -106,9 +107,9 @@ fn main() -> ExitCode {
         }
         let files = Arc::clone(&service);
         tokio::spawn(async move { files.expire_files().await });
-        if let Some((token, daemon)) = http {
+        let code = if let Some((token, daemon)) = http {
             let idle = Duration::from_secs(u64::from(daemon.idle_lock_minutes) * 60);
-            return tokio::select! {
+            tokio::select! {
                 r = http::serve(Arc::clone(&service), token, daemon.listen) => {
                     if r.is_err() {
                         eprintln!("vaultwarden-mcp: cannot listen on {}", daemon.listen);
@@ -117,16 +118,19 @@ fn main() -> ExitCode {
                 }
                 () = service.lock_when_idle(idle) => ExitCode::FAILURE,
                 () = stop_signal() => ExitCode::SUCCESS,
-            };
-        }
-        let input = tokio::io::BufReader::new(tokio::io::stdin());
-        tokio::select! {
-            () = mcp::serve(Arc::clone(&service), input, tokio::io::stdout()) => {}
-            () = stop_signal() => {}
-        }
-        ExitCode::SUCCESS
+            }
+        } else {
+            let input = tokio::io::BufReader::new(tokio::io::stdin());
+            tokio::select! {
+                () = mcp::serve(Arc::clone(&service), input, tokio::io::stdout()) => {}
+                () = stop_signal() => {}
+            }
+            ExitCode::SUCCESS
+        };
+        service.stop().await;
+        code
     });
-    // Drops the tasks, which closes a private browser. A thread blocked on standard input is left behind.
+    // Drops the tasks. A thread blocked on standard input is left behind.
     rt.shutdown_timeout(std::time::Duration::from_secs(2));
     service.close();
     code

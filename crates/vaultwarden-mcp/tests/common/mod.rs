@@ -275,6 +275,7 @@ pub struct Server {
     transcript: String,
     next: u64,
     dir: tempfile::TempDir,
+    env: Vec<(String, PathBuf)>,
     /// Further values that must not appear in anything the server writes.
     pub secrets: Vec<Vec<u8>>,
 }
@@ -296,6 +297,19 @@ impl Server {
         master: &str,
         program: &std::path::Path,
         limit: u64,
+    ) -> Self {
+        Self::start_env(v, endpoint, rules, master, program, limit, &[]).await
+    }
+
+    /// The same with more environment variables.
+    pub async fn start_env(
+        v: &TestVault,
+        endpoint: &str,
+        rules: &str,
+        master: &str,
+        program: &std::path::Path,
+        limit: u64,
+        env: &[(String, PathBuf)],
     ) -> Self {
         let dir = tempfile::tempdir().expect("dir");
         let pw = dir.path().join("master");
@@ -322,6 +336,7 @@ impl Server {
             .env("SSLKEYLOGFILE", dir.path().join("tls-keys"))
             .env("RUST_LOG", "trace")
             .env("RUST_BACKTRACE", "full")
+            .envs(env.iter().cloned())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -337,6 +352,7 @@ impl Server {
             transcript: String::new(),
             next: 1,
             dir,
+            env: env.to_vec(),
             secrets: Vec::new(),
         };
         let r = s
@@ -443,6 +459,7 @@ impl Server {
             .args([command, "--config"])
             .arg(self.dir.path().join("config.toml"))
             .env("TMPDIR", self.dir.path())
+            .envs(self.env.iter().cloned())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .status()

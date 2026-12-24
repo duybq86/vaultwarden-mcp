@@ -111,6 +111,9 @@ fn odoo(kind: &str, r: &Req, evil: &str) -> Resp {
         )),
         ("POST", "/web/login/totp") => to(303, "/odoo"),
         ("POST", "/web/session/get_session_info") => {
+            if kind == "slow session" {
+                std::thread::sleep(Duration::from_secs(7));
+            }
             let mut a = rpc(if kind == "nobody" { json!({"uid": null}) } else { json!({"uid": 5}) });
             let id = if kind == "echo" {
                 B64.encode(PASSWORD.repeat(3))
@@ -140,18 +143,26 @@ fn keep(log: &Log, r: Req) -> Req {
 }
 
 /// Stands in for `orca`: writes down its arguments, the cookie file and its mode, and answers like Orca. `answer` is what the page
-/// says after it has asked for the session again.
+/// says after it has asked for the session again. Two other values: with `hang` the command that sets the cookie never ends, and with `odd id`
+/// the new tab has a strange id.
 fn fake_orca(dir: &std::path::Path, answer: &str) -> (PathBuf, PathBuf) {
     let log = dir.join("orca.log");
+    let hang = if answer == "hang" {
+        "exec sleep 60 9>&-"
+    } else {
+        ""
+    };
+    let tab = if answer == "odd id" { "--all x" } else { "t-1" };
     let script = format!(
         r#"exec 9>>'{log}'; flock 9; echo "$*" >&9
 ok() {{ echo "{{\"id\":\"x\",\"ok\":true,\"result\":$1}}"; }}
 case "$*" in
   "tab profile list"*) ok '{{"profiles":[{{"id":"default","scope":"default","label":"Default"}}]}}';;
   "tab profile create"*) ok '{{"profile":{{"id":"p-1","scope":"isolated"}}}}';;
-  *--headless*|"tab create"*) echo "$*" | sed 's/.*--url \([^ ]*\).*/\1/' >'{dir}/url'; ok '{{"browserPageId":"t-1"}}';;
+  *--headless*|"tab create"*) echo "$*" | sed 's/.*--url \([^ ]*\).*/\1/' >'{dir}/url'; ok '{{"browserPageId":"{tab}"}}';;
   *"--expression location.href "*) ok "{{\"result\":\"$(cat '{dir}/url')\"}}";;
-  *"cookies set --curl"*) f=$(echo "$*" | sed 's/.*--curl \([^ ]*\).*/\1/'); echo "FILE $(stat -c %a "$f") $(cat "$f")" >&9; ok '{{"set":true}}';;
+  *"cookies set --curl"*) f=$(echo "$*" | sed 's/.*--curl \([^ ]*\).*/\1/'); echo "FILE $(stat -c %a "$f") $(cat "$f")" >&9; {hang}
+    ok '{{"set":true}}';;
   eval*) ok '{{"result":"{answer}"}}';;
   *) ok '{{}}';;
 esac"#,
@@ -170,6 +181,8 @@ struct World {
     url: String,
     /// For a sign-in, in seconds.
     limit: u64,
+    /// The authorities that the system trusts, if not the real ones.
+    trusted: Option<PathBuf>,
     _webs: [Web; 2],
 }
 
@@ -227,7 +240,8 @@ async fn world(kind: &'static str) -> World {
         evil_log,
         dir: tempfile::tempdir().unwrap(),
         url,
-        limit: if kind == "slow" { 5 } else { 20 },
+        limit: if kind.starts_with("slow") { 5 } else { 20 },
+        trusted: None,
         _webs: [web, evil],
     }
 }
@@ -242,13 +256,22 @@ impl World {
         let (orca, _) = fake_orca(self.dir.path(), answer);
         let rules = format!("orca = {orca:?}\n{rules}");
         // the endpoint and the program of the private browser lead nowhere
-        let mut s = Server::start_program(
+        let runtime = self.dir.path().join("run");
+        let _ = std::fs::create_dir(&runtime);
+        let mut env = vec![("XDG_RUNTIME_DIR".to_owned(), runtime)];
+        env.extend(
+            self.trusted
+                .clone()
+                .map(|f| ("SSL_CERT_FILE".to_owned(), f)),
+        );
+        let mut s = Server::start_env(
             &self.vault,
             "http://127.0.0.1:9",
             &rules,
             common::MASTER,
             "/nonexistent".as_ref(),
             self.limit,
+            &env,
         )
         .await;
         s.secrets.push(SID.into());
@@ -281,6 +304,36 @@ impl World {
     /// Everything the stand-in was told.
     fn orca(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("orca.log")).unwrap_or_default()
+    }
+    /// What is left where the cookie file is made.
+    fn runtime_files(&self) -> usize {
+        let dir = std::fs::read_dir(self.dir.path().join("run"));
+        dir.unwrap().count()
+    }
+    /// Starts a sign-in whose cookie never gets into the tab, and waits until its file is there.
+    async fn stuck(&self) -> Server {
+        let rules = rule(&self.vault.ids[0], "web_login", "");
+        let mut s = self.server_with("hang", &rules).await;
+        let call = json!({"name": "web_login", "arguments": {"item_id": self.vault.ids[0]}});
+        s.send("tools/call", call).await;
+        for _ in 0..200 {
+            if self.orca().contains("FILE") {
+                assert_eq!(self.runtime_files(), 1);
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no cookie file");
+    }
+    /// The one session that was made is gone from the site and from Orca.
+    fn assert_taken_back(&self) {
+        let told = self.orca();
+        assert!(told.contains("cookie delete --page t-1 --name session_id"));
+        assert!(told.contains("tab close --page t-1"), "{told}");
+        assert!(!told.contains("goto"));
+        assert_eq!(self.count("POST /web/login"), 1);
+        assert_eq!(self.count("POST /web/session/destroy"), 1);
+        assert_eq!(self.runtime_files(), 0);
     }
     /// No tab was opened, and the other site heard nothing.
     fn assert_nothing_opened(&self) {
@@ -524,6 +577,72 @@ async fn a_session_that_orca_does_not_keep_safe_is_taken_back() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_that_is_stopped_takes_everything_back() {
+    let w = world("").await;
+    let mut s = w.stuck().await;
+    s.signal("TERM").await;
+    w.assert_taken_back();
+    assert!(s.finish().await.contains("\"stopped\""));
+
+    // the client goes away
+    let w = world("").await;
+    let s = w.stuck().await;
+    assert!(s.finish().await.contains("\"stopped\""));
+    w.assert_taken_back();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_run_removes_the_file_of_a_killed_one() {
+    let w = world("").await;
+    let mut s = w.stuck().await;
+    s.kill_hard().await;
+    assert_eq!(w.runtime_files(), 1);
+    let foreign = w.dir.path().join("run/vaultwarden-mcp-session-foreign");
+    std::fs::create_dir(&foreign).unwrap();
+    std::fs::write(foreign.join("cookie"), "x").unwrap();
+    s.run_again("serve").await;
+    assert_eq!(w.runtime_files(), 1);
+    assert!(foreign.join("cookie").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orca_that_hangs_ends_in_time() {
+    let mut w = world("").await;
+    w.limit = 5;
+    let rules = rule(&w.vault.ids[0], "web_login", "");
+    let mut s = w.server_with("hang", &rules).await;
+    let begin = std::time::Instant::now();
+    assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "timeout");
+    assert!(begin.elapsed() < Duration::from_secs(15));
+    w.assert_taken_back();
+    s.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_comes_too_late_is_ended() {
+    let w = world("slow session").await;
+    let mut s = w.server(0).await;
+    assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "timeout");
+    assert_eq!(w.count("POST /web/login"), 1);
+    assert_eq!(w.count("POST /web/session/destroy"), 1);
+    w.assert_nothing_opened();
+    s.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_with_a_strange_id_is_closed() {
+    let w = world("").await;
+    let rules = rule(&w.vault.ids[0], "web_login", "");
+    let mut s = w.server_with("odd id", &rules).await;
+    assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "browser_unavailable");
+    let told = w.orca();
+    assert!(told.contains("tab close --page=--all x"), "{told}");
+    assert!(!told.contains("FILE"));
+    assert_eq!(w.count("POST /web/session/destroy"), 1);
+    s.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rules_still_count_and_private_addresses_are_closed() {
     let w = world("refuse").await;
     let mut s = w
@@ -574,13 +693,23 @@ async fn the_certificate_has_to_be_vouched_for() {
     let w = world("").await;
     let url = web.url.replace("127.0.0.1", "localhost");
     let vault = TestVault::with(&[login_item("Odoo", &url)]).await;
-    let w = World {
+    let mut w = World {
         vault,
         url,
         log,
         ..w
     };
-    for (name, pem) in [("none", None), ("other", Some(other)), ("right", Some(ca))] {
+    let system = w.dir.path().join("system");
+    std::fs::write(&system, &ca).unwrap();
+    for (name, pem) in [
+        ("none", None),
+        ("other", Some(&other)),
+        ("right", Some(&ca)),
+        // with an authority in the rule, those of the system do not count
+        ("other, not system", Some(&other)),
+        ("system", None),
+    ] {
+        w.trusted = name.contains("system").then(|| system.clone());
         let more = pem.map_or(String::new(), |pem| {
             let f = w.dir.path().join(name);
             std::fs::write(&f, pem).unwrap();
@@ -593,12 +722,13 @@ async fn the_certificate_has_to_be_vouched_for() {
         let r = w.login(&mut s, 0).await;
         let keys = s.config_file().with_file_name("tls-keys");
         assert!(!keys.exists(), "SSLKEYLOGFILE has no effect");
-        if name == "right" {
+        if ["right", "system"].contains(&name) {
             r.unwrap();
         } else {
             assert_eq!(r.unwrap_err(), "certificate_refused", "{name}");
             assert!(w.lines().is_empty());
         }
+        w.log.lock().unwrap().clear();
         s.finish().await;
     }
 }

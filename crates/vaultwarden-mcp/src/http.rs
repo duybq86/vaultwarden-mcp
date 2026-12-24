@@ -324,7 +324,7 @@ pub async fn serve(service: Arc<Service>, token: Token, listen: SocketAddr) -> s
                 let s = Arc::clone(&s);
                 async move { Ok::<_, Infallible>(s.answer(r).await) }
             });
-            // When the client hangs up, the handler is dropped, and a sign-in that is under way with it.
+            // When the client hangs up, the handler is dropped, and a sign-in that is under way stops and cleans up.
             let _ = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEAD_TIME)

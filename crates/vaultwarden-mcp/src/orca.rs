@@ -16,7 +16,9 @@ use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use url::Url;
 
+use crate::browser::FIRST_PAGE;
 use crate::error::{AgentError, Result};
+use crate::owndir::Kind;
 use crate::site::Session;
 
 const COMMAND: Duration = Duration::from_secs(30);
@@ -24,13 +26,6 @@ const MAX_OUTPUT: u64 = 4 << 20;
 
 /// The `orca` program.
 pub struct Orca<'a>(pub &'a Path);
-
-/// A tab that was opened.
-#[derive(Debug)]
-pub struct Tab {
-    pub page: String,
-    pub profile: String,
-}
 
 /// An id that Orca gave out. It becomes an argument of the next command, so it must not look like an option.
 fn id(v: &Value) -> Result<String> {
@@ -44,13 +39,25 @@ fn id(v: &Value) -> Result<String> {
         .ok_or(AgentError::BrowserUnavailable)
 }
 
-/// A directory for the cookie file: in memory where the system has such a place.
-fn private_dir() -> std::io::Result<tempfile::TempDir> {
+const FILE: &str = "cookie";
+
+/// The directories for the cookie file.
+const DIRS: Kind = Kind {
+    prefix: "vaultwarden-mcp-session-",
+    mark: b"session cookie of vaultwarden-mcp\n",
+    holds: |name| name == FILE,
+};
+
+/// Where these directories can be: in memory if the system has such a place, else with the temporary files.
+fn places() -> impl Iterator<Item = PathBuf> {
     let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let made = run
-        .filter(|d| d.is_absolute())
-        .and_then(|d| tempfile::tempdir_in(d).ok());
-    made.map_or_else(tempfile::tempdir, Ok)
+    let run = run.filter(|d| d.is_absolute());
+    run.into_iter().chain([std::env::temp_dir()])
+}
+
+/// Removes cookie files that a killed Vaultwarden MCP left behind.
+pub fn sweep() {
+    places().for_each(|p| DIRS.sweep(&p));
 }
 
 impl Orca<'_> {
@@ -104,11 +111,41 @@ impl Orca<'_> {
         id(&self.run(&new).await?["profile"]["id"])
     }
 
-    /// Opens a tab with this session in a profile. When something fails, the session and the tab are taken away again.
+    /// Opens a tab with this session in a profile, within `limit`, and returns its id. While `tab` holds an id, that tab and the session
+    /// in it are there: when this fails or is stopped, [`Orca::take_back`] is still to be done.
     ///
     /// # Errors
-    /// [`AgentError::SessionNotTransferred`], [`AgentError::BrowserUnavailable`], [`AgentError::BrowserCommand`].
-    pub async fn open(&self, profile: &str, s: &Session<'_>) -> Result<Tab> {
+    /// [`AgentError::SessionNotTransferred`], [`AgentError::BrowserUnavailable`], [`AgentError::BrowserCommand`], [`AgentError::Timeout`].
+    pub async fn open(
+        &self,
+        profile: &str,
+        s: &Session<'_>,
+        limit: Duration,
+        tab: &mut Option<String>,
+    ) -> Result<String> {
+        let page = tokio::time::timeout(limit, self.try_open(profile, s, tab))
+            .await
+            .unwrap_or(Err(AgentError::Timeout))?;
+        // The session works. How long the site takes to show its first page does not matter.
+        let go = ["goto", "--page", &page, "--url", s.home.as_str()];
+        let _ = tokio::time::timeout(FIRST_PAGE, self.run(&go)).await;
+        Ok(page)
+    }
+
+    /// Removes the session from a tab and closes it.
+    pub async fn take_back(&self, page: &str, cookie: &str) {
+        let _ = self
+            .run(&["cookie", "delete", "--page", page, "--name", cookie])
+            .await;
+        let _ = self.run(&["tab", "close", "--page", page]).await;
+    }
+
+    async fn try_open(
+        &self,
+        profile: &str,
+        s: &Session<'_>,
+        tab: &mut Option<String>,
+    ) -> Result<String> {
         let mut end = Err(AgentError::BrowserUnavailable);
         // On a server the first way fails when no desktop shows its tabs.
         for headless in [false, true] {
@@ -119,26 +156,29 @@ impl Orca<'_> {
                 args.push("--headless");
             }
             let page = match self.run(&args).await {
-                Ok(r) => id(&r["browserPageId"])?,
+                Ok(r) => match id(&r["browserPageId"]) {
+                    Ok(page) => page,
+                    Err(e) => {
+                        // Nothing is in this tab yet. In this form the id cannot be taken for an option.
+                        if let Some(odd) = r["browserPageId"].as_str() {
+                            let page = format!("--page={}", odd.replace('\0', ""));
+                            let _ = self.run(&["tab", "close", &page]).await;
+                        }
+                        return Err(e);
+                    }
+                },
                 Err(e) => {
                     end = Err(e);
                     continue;
                 }
             };
+            *tab = Some(page.clone());
             match self.fill(&page, s).await {
-                Ok(()) => {
-                    return Ok(Tab {
-                        page,
-                        profile: profile.into(),
-                    });
-                }
+                Ok(()) => return Ok(page),
                 Err(e) => end = Err(e),
             }
-            let name = s.cookie.0;
-            let _ = self
-                .run(&["cookie", "delete", "--page", &page, "--name", name])
-                .await;
-            let _ = self.run(&["tab", "close", "--page", &page]).await;
+            self.take_back(&page, s.cookie.0).await;
+            *tab = None;
         }
         end
     }
@@ -148,9 +188,10 @@ impl Orca<'_> {
         let (name, value) = s.cookie;
         {
             let failed = AgentError::BrowserUnavailable;
-            let dir = private_dir().map_err(|_| failed)?;
+            let made = places().find_map(|p| DIRS.make(&p).ok());
+            let (dir, _lock) = made.ok_or(failed)?;
             // the path goes into a command line that Orca splits itself
-            let path = dir.path().join("cookie");
+            let path = dir.path().join(FILE);
             let plain = |b| u8::is_ascii_alphanumeric(&b) || b"/._-".contains(&b);
             let name_of = path
                 .to_str()
@@ -171,14 +212,11 @@ impl Orca<'_> {
         let r = self
             .run(&["eval", "--page", page, "--expression", &ask])
             .await?;
-        if r["result"] != crate::site::GOOD {
-            return Err(AgentError::SessionNotTransferred);
+        if r["result"] == crate::site::GOOD {
+            Ok(())
+        } else {
+            Err(AgentError::SessionNotTransferred)
         }
-        // The session works. How long the site takes to show its first page does not matter.
-        let _ = self
-            .run(&["goto", "--page", page, "--url", s.home.as_str()])
-            .await;
-        Ok(())
     }
 
     /// Checks that the tab is on this page: a site could send it somewhere else, and the cookie and the script are for this one.

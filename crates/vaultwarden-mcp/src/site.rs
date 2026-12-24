@@ -65,6 +65,8 @@ pub struct Site {
     http: reqwest::Client,
     origin: Url,
     jar: Vec<Cookie>,
+    /// The site accepted a secret, so there may be a session to end.
+    pub entered: bool,
 }
 
 /// An answer of the site. Redirects are answers too.
@@ -123,6 +125,7 @@ impl Site {
             http: b.build().map_err(|_| AgentError::NavigationFailed)?,
             origin,
             jar: Vec::new(),
+            entered: false,
         })
     }
 
@@ -385,15 +388,22 @@ pub fn forms(page: &str) -> Vec<Form> {
                 }
             }
             "script" | "style" | "textarea" | "title" | "template" => {
-                let close = format!("</{name}");
-                // ASCII only, so that positions stay the same
-                let at = rest.to_ascii_lowercase().find(&close);
-                rest = at.map_or("", |i| &rest[i..]);
+                rest = end_of(rest, &name);
             }
             _ => {}
         }
     }
     out
+}
+
+/// What starts with the end tag of an element. Looks at each byte once: a page of many such elements must not take long.
+fn end_of<'a>(text: &'a str, name: &str) -> &'a str {
+    let mut ends = text.match_indices("</").map(|(i, _)| &text[i..]);
+    let ours = |r: &&str| {
+        let word = r.as_bytes().get(2..2 + name.len());
+        word.is_some_and(|w| w.eq_ignore_ascii_case(name.as_bytes()))
+    };
+    ends.find(ours).unwrap_or("")
 }
 
 /// The attributes up to the end of a tag, and what follows it.
@@ -465,6 +475,18 @@ mod tests {
         ] {
             let _ = forms(odd); // ends
         }
+    }
+
+    #[test]
+    fn a_long_page_takes_no_longer_than_its_length() {
+        let begin = std::time::Instant::now();
+        for part in ["<title></TITLE>", "<script></x>", "</script><style>"] {
+            let mut page = part.repeat(MAX_ANSWER / part.len());
+            page += "</title></script></style><form><input name=a></form>";
+            assert_eq!(forms(&page).len(), 1, "{part}");
+        }
+        // milliseconds; copying the rest each time takes minutes
+        assert!(begin.elapsed() < Duration::from_secs(10));
     }
 
     #[tokio::test]
