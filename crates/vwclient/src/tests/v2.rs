@@ -210,6 +210,20 @@ async fn refuses_account_keys_that_do_not_fit() {
             false,
         ),
         (
+            "signed public key for another algorithm",
+            enc,
+            "signedPublicKey",
+            sig(
+                1,
+                &W::names(vec![
+                    ("algorithm", W::Int(1)),
+                    ("contentFormat", W::Int(0)),
+                    ("publicKey", W::Bytes(der.clone())),
+                ]),
+            ),
+            true,
+        ),
+        (
             "public key of somebody else",
             enc,
             "publicKey",
