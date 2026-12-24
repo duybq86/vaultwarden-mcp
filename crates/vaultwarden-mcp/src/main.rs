@@ -17,9 +17,10 @@ static ALLOCATOR: zeroizing_alloc::ZeroAlloc<std::alloc::System> =
 
 const USAGE: &str =
     "usage: vaultwarden-mcp serve --config <file>    MCP server on standard input and output
-       vaultwarden-mcp daemon --config <file>   MCP server over HTTP
+       vaultwarden-mcp daemon --config <file> [--vault-host <host>]
+                                           MCP server over HTTP; the host is the one that agent-browser was given
        vaultwarden-mcp check --config <file>    check the configuration without contacting anything
-       vaultwarden-mcp agent-browser --vault-host <host> [--internal <host>=<address>[/<bits>]]... -- <browser> [<argument>]...
+       vaultwarden-mcp agent-browser --vault-host <host> [--internal <host>[:<port>]=<address>[/<bits>]]... -- <browser> [<argument>]...
                                            the agent's browser, kept away from internal addresses and from the vault";
 
 fn main() -> ExitCode {
@@ -58,9 +59,14 @@ fn main() -> ExitCode {
         eprintln!("vaultwarden-mcp: {e}");
         return ExitCode::FAILURE;
     }
+    let mut vault_host = None;
     let (mode, path) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["serve", "--config", p] => (Mode::Stdio, PathBuf::from(p)),
         ["daemon", "--config", p] => (Mode::Http, PathBuf::from(p)),
+        ["daemon", "--config", p, "--vault-host", h] => {
+            vault_host = Some(h.to_owned());
+            (Mode::Http, PathBuf::from(p))
+        }
         ["check", "--config", p] => (Mode::Check, PathBuf::from(p)),
         ["--version"] => {
             println!("vaultwarden-mcp {}", env!("CARGO_PKG_VERSION"));
@@ -71,7 +77,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let (service, http) = match prepare(&path, mode) {
+    let (service, http) = match prepare(&path, mode, vault_host.as_deref()) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("vaultwarden-mcp: {e}");
@@ -123,11 +129,32 @@ enum Mode {
 /// The service, and for HTTP what the daemon needs.
 type Prepared = (Arc<Service>, Option<(Token, DaemonConfig)>);
 
+/// In the container, the vault is named twice: in the configuration, and to the proxy of the agent's browser, which must not see the
+/// configuration. A proxy that keeps the agent away from the wrong host would be of no use, so both have to be the same.
+fn same_vault(cfg: &Config, vault_host: Option<&str>) -> Result<(), String> {
+    let shared =
+        cfg.browser.confine_network && cfg.daemon.as_ref().is_some_and(|d| d.url.is_some());
+    let url = url::Url::parse(&cfg.vault.url).ok();
+    let own = url.as_ref().and_then(url::Url::host_str);
+    let own = own.map(|h| h.trim_matches(['[', ']']));
+    match vault_host {
+        Some(h) if own == Some(h) => Ok(()),
+        Some(_) => Err("--vault-host is not the host of vault.url in the configuration".into()),
+        None if shared => Err("with confine_network and daemon.url, --vault-host has to say the same host here and to \
+                               agent-browser"
+            .into()),
+        None => Ok(()),
+    }
+}
+
 /// Reads the configuration, and for HTTP the token. Fails when something that protects the secrets is missing.
-fn prepare(path: &Path, mode: Mode) -> Result<Prepared, String> {
+fn prepare(path: &Path, mode: Mode, vault_host: Option<&str>) -> Result<Prepared, String> {
     let mut cfg = Config::load(path).map_err(|e| e.to_string())?;
     if mode == Mode::Stdio {
         cfg.daemon = None;
+    }
+    if mode == Mode::Http {
+        same_vault(&cfg, vault_host)?;
     }
     let http = match &cfg.daemon {
         Some(d) => Some((Token::load(&d.token_file)?, d.clone())),

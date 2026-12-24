@@ -201,6 +201,47 @@ async fn does_not_start_without_a_token() {
     assert_eq!(run(&file).wait().await.unwrap().code(), Some(2));
 }
 
+/// The proxy of the agent's browser and the configuration have to name the same vault.
+#[tokio::test]
+async fn does_not_start_with_another_vault_host() {
+    let v = vault().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("c.toml");
+    let token = dir.path().join("token");
+    let daemon = format!("token_file = {token:?}\nurl = 'https://{PUBLIC}'");
+    let text = configure(dir.path(), &v, "http://127.0.0.1:9", &daemon);
+    let text = text
+        .replace("[browser]\n", "[browser]\nconfine_network = true\n")
+        .replace(&v.url, "https://vault.example.test");
+    private(&file, &text);
+    let start = async |host: Option<&str>| {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_vaultwarden-mcp"));
+        c.args(["daemon", "--config"]).arg(&file);
+        if let Some(h) = host {
+            c.args(["--vault-host", h]);
+        }
+        let out = c.kill_on_drop(true).output();
+        let out = tokio::time::timeout(Duration::from_secs(5), out).await;
+        let out = out.unwrap().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        String::from_utf8(out.stderr).unwrap()
+    };
+    for host in [
+        None,
+        Some("other.example.test"),
+        Some("vault.example.test:443"),
+    ] {
+        assert!(start(host).await.contains("--vault-host"), "{host:?}");
+    }
+    // the right one gets past this check, and stops at the next problem
+    std::fs::remove_file(&token).unwrap();
+    assert!(
+        start(Some("vault.example.test"))
+            .await
+            .contains("token_file")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn locks_when_idle_and_not_during_a_call() {
     let v = vault().await;

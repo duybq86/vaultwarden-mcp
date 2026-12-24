@@ -60,7 +60,8 @@ impl Options {
 }
 
 /// A host name or address, and nothing around it.
-fn host(s: &str) -> Option<String> {
+#[must_use]
+pub fn host(s: &str) -> Option<String> {
     let bare = |u: &url::Url| u.host_str().map(|h| h.trim_matches(['[', ']']) == s);
     let six = s.contains(':');
     let u = url::Url::parse(&if six {
@@ -187,8 +188,8 @@ mod tests {
     #[test]
     fn command_line() {
         let parse = |s: &str| Options::parse(&s.split(' ').map(str::to_owned).collect::<Vec<_>>());
-        let o =
-            parse("--vault-host v.test --internal a.test=10.0.0.1 -- chrome --headless").unwrap();
+        let o = parse("--vault-host v.test --internal a.test:8443=10.0.0.1 -- chrome --headless")
+            .unwrap();
         assert_eq!(o.vault_host, "v.test");
         assert_eq!((o.internal.len(), o.browser.len()), (1, 2));
         assert!(parse("--vault-host fd00::1 -- chrome").is_some());
