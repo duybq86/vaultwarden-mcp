@@ -260,6 +260,10 @@ async fn world() -> World {
     // The attacker's page looks the same.
     let evil = Web::start(move |r| {
         l.add(&r);
+        if r.path == "/" {
+            // no test sends anybody here; the headers tell who came
+            eprintln!("unexpected: {} / {:?}", r.method, r.headers);
+        }
         html(&form("action=/take method=post", FIELDS))
     })
     .await;

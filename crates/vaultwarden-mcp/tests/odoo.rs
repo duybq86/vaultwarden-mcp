@@ -30,6 +30,8 @@ async fn worlds(coded: &str) -> Vec<World> {
         let s: Value = serde_json::from_str(l).unwrap();
         let get = |k: &str| s[k].as_str().unwrap().to_owned();
         let url = get("url");
+        // one for each test, like the code
+        let own = |k: &str| s[coded][k].as_str().unwrap().to_owned();
         let plain = || Item {
             totp: String::new(),
             ..login_item("Odoo", &url)
@@ -44,11 +46,11 @@ async fn worlds(coded: &str) -> Vec<World> {
             },
             Item {
                 passkeys: vec![vec![
-                    ("credentialId", format!("b64.{}", get("id"))),
+                    ("credentialId", format!("b64.{}", own("id"))),
                     field("keyType", "public-key"),
                     field("keyAlgorithm", "ECDSA"),
                     field("keyCurve", "P-256"),
-                    ("keyValue", get("key")),
+                    ("keyValue", own("key")),
                     field("rpId", "localhost"),
                     field("rpName", "Odoo"),
                     field("userHandle", "NQ"),
@@ -68,7 +70,7 @@ async fn worlds(coded: &str) -> Vec<World> {
         out.push(World {
             vault,
             version: get("version"),
-            key: B64.decode(get("key")).unwrap(),
+            key: B64.decode(own("key")).unwrap(),
             url,
         });
     }
