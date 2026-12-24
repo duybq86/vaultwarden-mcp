@@ -3,10 +3,13 @@
 use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::pem::{PemObject as _, SectionKind};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::ParsedCertificate;
 use rustls::sign::CertifiedKey;
 use zeroize::Zeroizing;
 
 use crate::error::{AgentError, Result};
+
+const BEGIN: &[u8] = b"-----BEGIN";
 
 /// PEM texts of a certificate with its chain, and of its key.
 #[derive(Debug)]
@@ -31,16 +34,18 @@ fn pem(out: &mut String, label: &str, der: &[u8]) {
 
 impl Pair {
     /// Reads the notes: certificates, the one of the key first, and exactly one key, which has to belong to it. Only these are
-    /// taken over; other text stays behind.
+    /// taken over. Text around them stays behind, but a PEM block of any other kind is an error.
     ///
     /// # Errors
     /// [`AgentError::BadTlsItem`].
     pub fn parse(notes: &[u8]) -> Result<Self> {
         let bad = AgentError::BadTlsItem;
         let mut certs = Vec::new();
+        let mut blocks = 0;
         let mut key: Option<(&str, PrivateKeyDer<'static>)> = None;
         for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(notes) {
             let (kind, der) = section.map_err(|_| bad)?;
+            blocks += 1;
             let found = match kind {
                 SectionKind::Certificate => {
                     certs.push(CertificateDer::from(der));
@@ -56,7 +61,11 @@ impl Pair {
             }
         }
         let (label, key) = key.ok_or(bad)?;
-        if certs.is_empty() {
+        // the parser passes over blocks it does not know, such as an encrypted key
+        let begins = notes.windows(BEGIN.len()).filter(|w| *w == BEGIN).count();
+        // each one, not only the first: anything can be labelled as a certificate, also a key
+        let real = |c| ParsedCertificate::try_from(c).is_ok();
+        if certs.is_empty() || begins != blocks || !certs.iter().all(real) {
             return Err(bad);
         }
         let mut out = Pair {
@@ -94,6 +103,11 @@ mod tests {
             assert_eq!(lines(&p.certificates), lines(&format!("{cert}{other}")));
             assert_eq!(lines(&p.key), lines(&key));
         }
+        let der = |label: &str| {
+            let mut s = String::new();
+            pem(&mut s, label, &a.signing_key.serialize_der());
+            s
+        };
         let encrypted = key.replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY");
         for bad in [
             String::new(),
@@ -101,6 +115,14 @@ mod tests {
             key.clone(),
             format!("{cert}{key}{key}"),
             format!("{cert}{encrypted}"),
+            // more than what belongs there
+            format!("{cert}{key}{encrypted}"),
+            format!("{cert}{}{key}", der("EC PARAMETERS")),
+            format!("{cert}{key}{}", der("PUBLIC KEY")),
+            // a key with the label of a certificate, at each place
+            format!("{cert}{}{key}", der("CERTIFICATE")),
+            format!("{}{cert}{key}", der("CERTIFICATE")),
+            format!("{cert}{key}{}", der("CERTIFICATE")),
             // the certificate of the key is not the first one
             format!("{other}{cert}{key}"),
             format!("{other}{key}"),
