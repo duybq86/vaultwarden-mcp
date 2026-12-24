@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Builds the image and runs deploy/compose.yaml with a made-up web site, an attacker and a throwaway Vaultwarden.
+# Needs Docker with Compose. Removes its containers, networks and image tag at the end.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+name="vaultusher-test-$$"
+TEST_DIR=$(mktemp -d)
+export TEST_DIR VAULTUSHER_DIR="$TEST_DIR" VAULTUSHER_IMAGE="$name" VAULTUSHER_SECCOMP="$PWD/deploy/seccomp.json"
+VAULTUSHER_UID=$(id -u) VAULTUSHER_GID=$(id -g)
+export VAULTUSHER_UID VAULTUSHER_GID
+compose() { docker compose --progress quiet -p "$name" -f deploy/compose.yaml -f scripts/container/compose.test.yaml "$@"; }
+cleanup() {
+  compose down -v --timeout 2 >/dev/null 2>&1 || true
+  docker image rm "$name" >/dev/null 2>&1 || true
+  rm -rf "$TEST_DIR"
+}
+trap cleanup EXIT
+fail() { echo "FAILED: $*" >&2; exit 1; }
+
+if [ -n "${VAULTUSHER_TEST_BUILT:-}" ]; then
+  docker tag "$VAULTUSHER_TEST_BUILT" "$name"
+else
+  docker build --quiet -t "$name" . >/dev/null
+fi
+TEST_DRIVER=$(cargo test -p vaultusher --test container --no-run --message-format=json 2>/dev/null |
+  sed -n 's/.*"executable":"\([^"]*container-[^"]*\)".*/\1/p' | tail -n1)
+export TEST_DRIVER
+test -x "$TEST_DRIVER" || fail "the driver was not built"
+cp deploy/config.example.toml "$TEST_DIR/example.toml"
+
+echo "== the image"
+in_image() { docker run --rm --read-only --cap-drop ALL --network none --entrypoint sh "$name" -c "$1"; }
+[ "$(in_image 'id -u')" != 0 ] || fail "runs as root"
+[ -z "$(in_image 'find / -xdev -perm /6000 -type f 2>/dev/null')" ] || fail "has programs that change the user"
+# with Docker's own seccomp profile there is no namespace, and so no start
+printf 'x' >"$TEST_DIR/master-password"
+printf '0123456789abcdef0123456789abcdef' >"$TEST_DIR/token"
+cp deploy/config.example.toml "$TEST_DIR/config.toml"
+chmod 600 "$TEST_DIR"/{master-password,token,config.toml}
+start() {
+  docker run --rm --name "$name-start" --user "$VAULTUSHER_UID:$VAULTUSHER_GID" --read-only --cap-drop ALL --tmpfs /tmp \
+    --security-opt no-new-privileges -v "$TEST_DIR/config.toml:/etc/vaultusher/config.toml:ro" \
+    -v "$TEST_DIR/master-password:/run/secrets/master-password:ro" -v "$TEST_DIR/token:/run/secrets/token:ro" "$@"
+}
+check=(vaultusher check --config /etc/vaultusher/config.toml)
+if out=$(start "$name" "${check[@]}" 2>&1); then fail "started without a namespace"; fi
+grep -q 'network namespace' <<<"$out" || fail "$out"
+start --security-opt "seccomp=$VAULTUSHER_SECCOMP" "$name" "${check[@]}"
+rm "$TEST_DIR"/{master-password,token,config.toml}
+
+echo "== sign-ins"
+compose up -d --quiet-pull vaultwarden driver
+for _ in $(seq 300); do [ -e "$TEST_DIR/ready" ] && break; sleep 0.2; done
+[ -e "$TEST_DIR/ready" ] || { compose logs --no-log-prefix driver; fail "the driver is not ready"; }
+compose up -d
+status=$(timeout "${VAULTUSHER_TEST_TIMEOUT:-150}" docker wait "$(compose ps -aq driver)") || status=timeout
+compose logs --no-log-prefix driver
+[ "$status" = 0 ] || { compose logs vaultusher unfiltered; fail "driver: $status"; }
+
+echo "== what is left"
+id=$(compose ps -q vaultusher)
+one=$(docker exec "$id" sh -c 'grep -E "^(Uid|CapEff|CapBnd|NoNewPrivs|Seccomp):" /proc/1/status' | tr -s '\t\n' ' ')
+echo "$one"
+grep -q 'CapEff: 0000000000000000 CapBnd: 0000000000000000 NoNewPrivs: 1 Seccomp: 2' <<<"$one" || fail "privileges"
+docker exec "$id" sh -c '! touch /usr/x 2>/dev/null' || fail "the root file system can be written"
+docker exec "$id" sh -c '! ls -d /tmp/vaultusher-* /proc/[0-9]*/exe 2>/dev/null | grep vaultusher-' || fail "a profile was left"
+processes=$(docker top "$id" -eo pid,stat,comm | tail -n +2)
+[ "$(wc -l <<<"$processes")" = 2 ] || fail "processes: $processes"
+logs=$(compose logs vaultusher 2>&1)
+echo "$logs" | grep -m1 hosts_refused || fail "refused hosts are not logged"
+for s in $(grep -oP '(?<=const MASTER: &str = ")[^"]*' crates/vaultusher/tests/common/mod.rs) test-token-0123456789; do
+  if { echo "$logs"; docker inspect "$id"; docker history --no-trunc "$name"; } | grep -qF -- "$s"; then fail "a secret shows"; fi
+done
+echo "ok"

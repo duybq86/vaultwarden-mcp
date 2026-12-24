@@ -1,0 +1,34 @@
+# Builds an image for your own use: Google's terms do not allow handing Chrome on (docs/design.md, section 7).
+#   docker build -t vaultusher .
+# Rebuild it often: that is how Chrome gets its security updates.
+
+FROM rust:1.100-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+RUN cargo build --release --locked --package vaultusher
+
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+# The key is checked by its fingerprint: https://www.google.com/linuxrepositories/
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl gpg; \
+    key=/usr/share/keyrings/google.asc; \
+    curl -fsSL https://dl.google.com/linux/linux_signing_key.pub -o "$key"; \
+    found=$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "pub" {n++} $1 == "fpr" && !f {f = $10} END {print n, f}'); \
+    test "$found" = "1 EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796"; \
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google.asc] https://dl.google.com/linux/chrome/deb/ stable main" \
+      > /etc/apt/sources.list.d/google-chrome.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends google-chrome-stable tini; \
+    apt-get purge -y --auto-remove curl gpg; \
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} +; \
+    rm -rf /root/.gnupg /var/lib/apt/lists/* /var/log/*
+COPY --from=build /src/target/release/vaultusher /usr/local/bin/vaultusher
+COPY LICENSE-APACHE LICENSE-MIT NOTICE /usr/share/doc/vaultusher/
+# Any other user without root works too. /tmp and /dev/shm must be writable.
+USER 1000:1000
+ENV HOME=/tmp
+# tini buries the processes that a killed browser leaves behind.
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["vaultusher", "daemon", "--config", "/etc/vaultusher/config.toml"]

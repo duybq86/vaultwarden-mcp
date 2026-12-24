@@ -1,0 +1,8 @@
+# Only what the image needs. No configuration and no secret can get into a layer.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!LICENSE-APACHE
+!LICENSE-MIT
+!NOTICE

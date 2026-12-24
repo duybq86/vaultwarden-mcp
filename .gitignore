@@ -10,3 +10,6 @@ id_*
 *.session
 storage-state*.json
 .docs
+/deploy/config.toml
+/deploy/master-password
+/deploy/token

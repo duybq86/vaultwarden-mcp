@@ -1,0 +1,27 @@
+# Configuration for the container. Holds no secret. See ../config.example.toml for every setting.
+# In the container the file must belong to root or to the user the container runs as, and only the owner may change it.
+
+[vault]
+url = "https://vault.example.com"
+email = "agent@example.com"
+master_password_file = "/run/secrets/master-password"
+
+[browser]
+executable = "/opt/google/chrome/chrome"
+# The browser of the agent, in the container next to this one.
+cdp_endpoint = "http://127.0.0.1:9222"
+# The private browser reaches the addresses of the item and nothing else.
+confine_network = true
+
+[daemon]
+listen = "0.0.0.0:8787"
+token_file = "/run/secrets/token"
+# How agents reach this server. Requests for any other host are refused.
+address = "vaultusher:8787"
+idle_lock_minutes = 15
+
+[[allow]]
+item = "00000000-0000-4000-8000-000000000001"
+actions = ["web_login"]
+# Other origins the login page needs scripts from. Open until the password goes in. The log names what was refused.
+# load_from = ["https://static.example.com"]

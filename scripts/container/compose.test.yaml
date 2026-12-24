@@ -1,0 +1,65 @@
+# Laid over deploy/compose.yaml by scripts/container.sh. The driver plays the agent, the web site and the attacker.
+
+x-test: &test
+  dns: [172.29.213.200] # the attacker's name server
+  volumes:
+    - ${TEST_DIR}/policy.json:/etc/opt/chrome/policies/managed/test.json:ro # trusts the certificates of the test
+    - ${TEST_DIR}/ca.pem:/etc/vaultusher/ca.crt:ro
+  restart: "no"
+
+services:
+  vaultusher:
+    <<: *test
+  agent-browser:
+    volumes:
+      - ${TEST_DIR}/policy.json:/etc/opt/chrome/policies/managed/test.json:ro
+    restart: "no"
+
+  # The same without the network filter, to see that the attacks work when nothing stops them.
+  unfiltered:
+    extends: {file: compose.yaml, service: vaultusher}
+    <<: *test
+    command: [vaultusher, daemon, --config, /etc/vaultusher/unfiltered.toml]
+    networks: [agents, outside]
+    volumes:
+      - ${TEST_DIR}/policy.json:/etc/opt/chrome/policies/managed/test.json:ro
+      - ${TEST_DIR}/ca.pem:/etc/vaultusher/ca.crt:ro
+      - ${TEST_DIR}/unfiltered.toml:/etc/vaultusher/unfiltered.toml:ro
+  unfiltered-browser:
+    image: ${VAULTUSHER_IMAGE}
+    user: "${VAULTUSHER_UID}:${VAULTUSHER_GID}"
+    network_mode: service:unfiltered
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true, "seccomp=${VAULTUSHER_SECCOMP}"]
+    tmpfs: ["/tmp:mode=1777"]
+    shm_size: 512m
+    volumes:
+      - ${TEST_DIR}/policy.json:/etc/opt/chrome/policies/managed/test.json:ro
+    command: [/opt/google/chrome/chrome, --headless=new, --remote-debugging-port=9222, --user-data-dir=/tmp/profile, --password-store=basic, --no-first-run, "about:blank"]
+
+  driver:
+    image: ${VAULTUSHER_IMAGE}
+    user: "${VAULTUSHER_UID}:${VAULTUSHER_GID}"
+    entrypoint: [/driver, --include-ignored, --nocapture]
+    environment:
+      VWCLIENT_TEST_URL: http://127.0.0.1
+      TEST_DIR: /test
+    volumes:
+      - ${TEST_DRIVER}:/driver:ro
+      - ${TEST_DIR}:/test
+    networks:
+      agents:
+      outside:
+        ipv4_address: 172.29.213.200
+        aliases: [vault.example.test, shop.example.test, cdn.example.test, other.example.test, evil.example.test]
+  vaultwarden:
+    image: ${VAULTUSHER_TEST_IMAGE:-vaultwarden/server:1.38.0}
+    environment: {I_REALLY_WANT_VOLATILE_STORAGE: "true", SIGNUPS_ALLOWED: "true"}
+    tmpfs: [/data]
+    network_mode: service:driver # the test client wants loopback for plain http
+
+networks:
+  outside:
+    ipam:
+      config: [{subnet: 172.29.213.0/24}]
