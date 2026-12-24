@@ -18,6 +18,7 @@ use crate::confine::Internal;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub vault: VaultConfig,
+    #[serde(default)]
     pub browser: BrowserConfig,
     /// For `vaultwarden-mcp daemon`.
     pub daemon: Option<DaemonConfig>,
@@ -51,8 +52,11 @@ pub struct BrowserConfig {
     /// DevTools endpoint of the browser the agent works in: `http://` and a loopback address with a port.
     #[serde(default = "default_endpoint")]
     pub cdp_endpoint: String,
-    /// Program for the private browser: Chrome or Chromium.
-    pub executable: PathBuf,
+    /// Path of the `orca` program, when the agent works in the browser that is built into Orca. Sessions then go there, and
+    /// `cdp_endpoint` is not used.
+    pub orca: Option<PathBuf>,
+    /// Program for the private browser: Chrome or Chromium. Needed for rules without `site`.
+    pub executable: Option<PathBuf>,
     /// Whether the private browser runs without a window.
     #[serde(default = "yes")]
     pub headless: bool,
@@ -103,6 +107,19 @@ fn default_timeout() -> u64 {
     60
 }
 
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        BrowserConfig {
+            cdp_endpoint: default_endpoint(),
+            orca: None,
+            executable: None,
+            headless: true,
+            login_timeout_seconds: default_timeout(),
+            confine_network: false,
+        }
+    }
+}
+
 impl BrowserConfig {
     #[must_use]
     pub fn timeout(&self) -> Duration {
@@ -136,6 +153,14 @@ impl Action {
     }
 }
 
+/// A kind of web site that Vaultwarden MCP signs in to by itself, over HTTP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteKind {
+    /// Odoo 19 and 20.
+    Odoo,
+}
+
 /// One item and what may be done with it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,6 +169,11 @@ pub struct AllowRule {
     pub item: String,
     /// Exactly one.
     pub actions: Vec<Action>,
+    /// With `web_login` and `passkey_login`: what kind of site this is. Then the sign-in goes over HTTP, without a private browser.
+    /// Nothing is guessed: a site that is something else is refused.
+    pub site: Option<SiteKind>,
+    /// With `site`: the only certificates that vouch for the site, PEM. Without it, those the system trusts.
+    pub ca_file: Option<PathBuf>,
     /// Narrows the addresses of the item to these origins. It can never add one.
     #[serde(default)]
     pub origins: Vec<String>,
@@ -152,7 +182,8 @@ pub struct AllowRule {
     #[serde(default)]
     pub load_from: Vec<String>,
     /// Private addresses for hosts of the item or of `load_from`: `host=address` or `host:port=address/bits`, port 443 if none is
-    /// given. With `confine_network` no other private address can be reached, and no loopback or link-local address at all.
+    /// given. With `site` or `confine_network` no other private address can be reached, and no loopback or link-local address
+    /// but that of an item for `localhost` with `site`.
     #[serde(default)]
     pub internal: Vec<String>,
     /// With `ssh_sign`: the public keys of the servers the key may be used at.
@@ -264,10 +295,26 @@ impl Config {
             {
                 return Err(ConfigError::Invalid("expires must be an RFC 3339 instant"));
             }
-            if !(r.load_from.is_empty() && r.internal.is_empty() || self.browser.confine_network) {
+            if r.site.is_some() && !(web && r.load_from.is_empty()) {
                 return Err(ConfigError::Invalid(
-                    "load_from and internal need browser.confine_network = true",
+                    "site is only for web_login and passkey_login, and has no use for load_from",
                 ));
+            }
+            if r.site.is_none() && r.ca_file.is_some() {
+                return Err(ConfigError::Invalid("ca_file in a rule needs site"));
+            }
+            if web && r.site.is_none() {
+                let b = &self.browser;
+                if !(r.load_from.is_empty() && r.internal.is_empty() || b.confine_network) {
+                    return Err(ConfigError::Invalid(
+                        "without site, load_from and internal need browser.confine_network = true",
+                    ));
+                }
+                if b.executable.is_none() || b.orca.is_some() {
+                    return Err(ConfigError::Invalid(
+                        "a web rule without site needs browser.executable, and does not work with browser.orca",
+                    ));
+                }
             }
             if r.internal.iter().any(|i| Internal::parse(i).is_none()) {
                 return Err(ConfigError::Invalid(
@@ -281,6 +328,18 @@ impl Config {
             {
                 return Err(ConfigError::Invalid(
                     "origins and load_from must look like https://host or https://host:port",
+                ));
+            }
+        }
+        if let Some(p) = &self.browser.orca {
+            if !p.is_absolute() {
+                return Err(ConfigError::Invalid(
+                    "browser.orca must be an absolute path",
+                ));
+            }
+            if self.daemon.is_some() {
+                return Err(ConfigError::Invalid(
+                    "browser.orca does not work with [daemon]: the tab opens in the workspace this program runs in",
                 ));
             }
         }
@@ -482,6 +541,31 @@ mod tests {
             let daemon = format!("[daemon]\ntoken_file='/t'\nlisten='0.0.0.0:8787'\nurl='{url}'\n");
             let text = format!("{BASE}confine_network=true\n{daemon}{rule}");
             assert!(Config::parse(&text).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn rules_with_a_site_need_no_browser_program() {
+        let base = BASE.replace("[browser]\nexecutable='/b'\n", "");
+        let web = "[[allow]]\nitem='a'\nactions=['web_login']\n";
+        let odoo = format!("{web}site='odoo'\n");
+        let orca = "[browser]\norca='/bin/orca'\n";
+        let ok = |t: &str| Config::parse(&format!("{base}{t}")).is_ok();
+        assert!(ok(&odoo));
+        assert!(ok(&format!("{orca}{odoo}")));
+        let more = "internal=['a.test=10.0.0.1']\nca_file='/ca'\n";
+        assert!(ok(&format!("{orca}{odoo}{more}")));
+        for bad in [
+            web.to_owned(),
+            format!("{web}site='shop'\n"),
+            format!("{odoo}load_from=['https://cdn.test']\n"),
+            format!("[browser]\nexecutable='/b'\n{web}ca_file='/ca'\n"),
+            format!("[browser]\nexecutable='/b'\norca='/bin/orca'\n{web}"),
+            format!("[browser]\norca='orca'\n{odoo}"),
+            format!("{orca}[daemon]\ntoken_file='/t'\n{odoo}"),
+            "[share]\ndirectory='/run/x'\n[[allow]]\nitem='a'\nactions=['tls_export']\nsite='odoo'\n".into(),
+        ] {
+            assert!(!ok(&bad), "{bad}");
         }
     }
 

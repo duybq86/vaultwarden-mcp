@@ -172,6 +172,14 @@ impl Vault {
         Ok(v)
     }
 
+    /// The current period of the item's one-time code and how long it still lasts.
+    ///
+    /// # Errors
+    /// [`AgentError::MissingField`], [`AgentError::BadVaultData`].
+    pub fn code_step(&self, item: &ItemRef) -> Result<(u64, Duration)> {
+        self.client.code_step(item).map_err(map)
+    }
+
     /// Decrypts the passkeys and registers the private keys with the guard before returning them.
     ///
     /// # Errors

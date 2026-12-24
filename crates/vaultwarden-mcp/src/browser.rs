@@ -184,6 +184,7 @@ impl Private {
         use tokio::net::unix::pipe;
 
         let gone = AgentError::BrowserUnavailable;
+        let executable = cfg.executable.as_ref().ok_or(gone)?;
         let base = std::env::temp_dir();
         DIRS.sweep(&base);
         let (dir, lock) = DIRS.make(&base).map_err(|_| gone)?;
@@ -195,11 +196,11 @@ impl Private {
         if cfg.confine_network {
             let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(|_| gone)?;
             cmd = Command::new(std::env::current_exe().map_err(|_| gone)?);
-            cmd.arg(confine::COMMAND).arg(&cfg.executable);
+            cmd.arg(confine::COMMAND).arg(executable);
             cmd.stdin(std::os::fd::OwnedFd::from(theirs));
             door = Some(ours);
         } else {
-            cmd = Command::new(&cfg.executable);
+            cmd = Command::new(executable);
             cmd.stdin(Stdio::null());
         }
         // http and https go out directly or through the filter. Everything else, which is WebSockets, goes to a port where
@@ -403,7 +404,27 @@ pub async fn hand_over(
             json!({"browserContextId": private.context}),
         )
         .await?;
-    let cookies = session_cookies(&all, binding, guard);
+    open(
+        session_cookies(&all, binding, guard),
+        to,
+        at,
+        start,
+        binding,
+    )
+    .await
+}
+
+/// Puts these cookies into the agent's browser, with everything that [`hand_over`] promises.
+///
+/// # Errors
+/// See [`hand_over`].
+pub async fn open(
+    cookies: Vec<Value>,
+    to: Cdp,
+    at: &Url,
+    start: &Url,
+    binding: &Binding,
+) -> Result<String> {
     if cookies.is_empty() {
         return Err(AgentError::SessionNotTransferred);
     }
@@ -455,7 +476,8 @@ mod tests {
         let ok = |e: &str| {
             endpoint(&BrowserConfig {
                 cdp_endpoint: e.into(),
-                executable: "/b".into(),
+                executable: Some("/b".into()),
+                orca: None,
                 headless: true,
                 login_timeout_seconds: 60,
                 confine_network: false,

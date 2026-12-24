@@ -18,7 +18,8 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
-p256 = { version = "0.14", default-features = false, features = ["arithmetic", "pkcs8"] }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 scrub = { path = "../scrub" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

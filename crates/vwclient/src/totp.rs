@@ -1,8 +1,8 @@
-// Changed for Vaultwarden MCP in 2026 (see NOTICE): one lint setting.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): one lint setting, the number of the current period.
 
 //! TOTP (RFC 6238) from an `otpauth://` URI or a bare base32 secret.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
@@ -41,6 +41,19 @@ pub fn totp(seed: &[u8], now: SystemTime) -> Result<Secret> {
         .map_err(|_| Error::Unsupported("time before epoch"))?
         .as_secs();
     Ok(spec.code(secs))
+}
+
+/// The number of the period that `now` falls into, and how long it still lasts. A site takes one code per period only.
+///
+/// # Errors
+/// See [`totp`].
+pub fn totp_step(seed: &[u8], now: SystemTime) -> Result<(u64, Duration)> {
+    let period = parse_seed(seed)?.period;
+    let t = now
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Unsupported("time before epoch"))?;
+    let step = t.as_secs() / period;
+    Ok((step, Duration::from_secs((step + 1) * period) - t))
 }
 
 fn hmac_with<M: Mac + KeyInit>(key: &[u8], msg: &[u8]) -> Zeroizing<Vec<u8>> {

@@ -1,4 +1,4 @@
-// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules, passkeys and SSH keys.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules, passkeys and SSH keys, the period of a code.
 
 //! Sync, exact-name lookup and lazy decryption of item fields.
 
@@ -14,7 +14,7 @@ use crate::encstring;
 use crate::error::{Error, Result};
 use crate::secret::{KeyCell, Secret};
 use crate::session::{ApiCipher, Session, SyncStats, VaultData};
-use crate::totp::totp;
+use crate::totp::{totp, totp_step};
 
 /// Bitwarden cipher type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +453,29 @@ impl Client {
     pub fn resolve(&self, item: &ItemRef, field: &str) -> Result<Secret> {
         let s = self.session()?;
         resolve_in(&s, item, field)
+    }
+
+    /// The current period of the item's one-time code and how long it still lasts. See [`totp_step`].
+    ///
+    /// # Errors
+    /// See [`Client::resolve`].
+    pub fn code_step(&self, item: &ItemRef) -> Result<(u64, std::time::Duration)> {
+        let s = self.session()?;
+        let d = s.data();
+        if d.dead {
+            return Err(Error::Locked);
+        }
+        if !d.synced {
+            return Err(Error::NotSynced);
+        }
+        let ci = by_id(&d, &item.id).ok_or(Error::NotFound)?;
+        let container = container_key(&d, ci)?;
+        let item_key = ItemKey::open(&container, ci)?;
+        let seed = login_field(item_key.bytes(), ci, |l| l.totp.as_deref())?;
+        if seed.is_empty() {
+            return Err(Error::NotFound);
+        }
+        totp_step(&seed, SystemTime::now())
     }
 
     /// Decrypts the private key of an SSH key item, as the client stored it: OpenSSH format.

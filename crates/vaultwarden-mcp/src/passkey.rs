@@ -5,8 +5,11 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use p256::SecretKey;
+use p256::ecdsa::signature::Signer as _;
+use p256::ecdsa::{DerSignature, SigningKey};
 use p256::pkcs8::DecodePrivateKey as _;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
 use vwclient::Passkey;
@@ -86,6 +89,48 @@ fn to_cdp(p: &Passkey) -> Result<Value> {
         c["userHandle"] = json!(STANDARD.encode(&*from_b64url(p.user_handle.as_bytes())?));
     }
     Ok(c)
+}
+
+/// Signs one challenge of the site at `origin`, as a browser does when a page asks for the passkey, and returns the answer in the JSON
+/// form of WebAuthn. The key stays in this process.
+///
+/// # Errors
+/// [`AgentError::NoPasskeyRequest`] for something that is not a challenge, [`AgentError::BadVaultData`].
+pub fn sign(p: &Passkey, origin: &str, challenge: &str) -> Result<Value> {
+    // 16 bytes are the least WebAuthn allows
+    if URL_SAFE_NO_PAD
+        .decode(challenge)
+        .map_or(true, |c| !(16..=1024).contains(&c.len()))
+    {
+        return Err(AgentError::NoPasskeyRequest);
+    }
+    let client = json!({"type": "webauthn.get", "challenge": challenge, "origin": origin, "crossOrigin": false})
+        .to_string();
+    let mut auth = Sha256::digest(p.rp_id.as_bytes()).to_vec();
+    // User present and verified, eligible for backup and backed up, then a counter that stays 0: see `to_cdp`.
+    auth.extend_from_slice(&[0x1d, 0, 0, 0, 0]);
+    let mut signed = auth.clone();
+    signed.extend_from_slice(&Sha256::digest(client.as_bytes()));
+    let key = SigningKey::from_pkcs8_der(&private_key(p)?).map_err(|_| AgentError::BadVaultData)?;
+    let signature: DerSignature = key.sign(&signed);
+    let id = URL_SAFE_NO_PAD.encode(credential_id(&p.credential_id)?);
+    let user = if p.discoverable && !p.user_handle.is_empty() {
+        json!(URL_SAFE_NO_PAD.encode(&*from_b64url(p.user_handle.as_bytes())?))
+    } else {
+        Value::Null
+    };
+    Ok(json!({
+        "id": id,
+        "rawId": id,
+        "type": "public-key",
+        "clientExtensionResults": {},
+        "response": {
+            "clientDataJSON": URL_SAFE_NO_PAD.encode(client),
+            "authenticatorData": URL_SAFE_NO_PAD.encode(auth),
+            "signature": URL_SAFE_NO_PAD.encode(signature.as_bytes()),
+            "userHandle": user,
+        },
+    }))
 }
 
 /// How many reported signatures are let through. One sign-in gives one report or two (see [`Cdp::signatures`]), and the two

@@ -18,6 +18,9 @@ use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::error::{AgentError, Result};
+use crate::origin::is_loopback;
+
 /// The first argument that makes this program start another one in a namespace of its own.
 pub const COMMAND: &str = "confined";
 /// The proxy as the browser sees it. The namespace is new, so the port is free.
@@ -233,6 +236,31 @@ impl Reach {
         } else {
             Dial::To(fine)
         }
+    }
+}
+
+/// The addresses of a site that this process itself signs in to, looked up once. A name that is loopback by itself (`localhost`) leads
+/// there and nowhere else. Any other name leads to public addresses and to those that `internal` lists for it.
+///
+/// # Errors
+/// [`AgentError::NavigationFailed`] for a name without an address, [`AgentError::AddressRefused`].
+pub async fn site_addresses(site: &url::Url, internal: Vec<Internal>) -> Result<Vec<IpAddr>> {
+    let origin = [site.origin().ascii_serialization()];
+    let reach = Reach::sign_in(&origin, &[], internal);
+    let place = reach.item.iter().next().ok_or(AgentError::BadArguments)?;
+    if is_loopback(site) {
+        let mut found = system_lookup(place.0.clone()).await;
+        found.retain(IpAddr::is_loopback);
+        return if found.is_empty() {
+            Err(AgentError::AddressRefused)
+        } else {
+            Ok(found)
+        };
+    }
+    match reach.addresses(place).await {
+        Dial::To(a) => Ok(a),
+        Dial::Unknown => Err(AgentError::NavigationFailed),
+        Dial::Refused => Err(AgentError::AddressRefused),
     }
 }
 

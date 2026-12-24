@@ -25,7 +25,8 @@ const INSTRUCTIONS: &str = "Uses credentials from the user's vault for you. You 
 and must not ask the user for one. Call find_items: \"action\" says what an item is for. web_login and passkey_login: call \
 web_login with the id. ssh_sign: call ssh_agent_info and use the socket with ssh or git. tls_export: call tls_export; never read or \
 print the key file, only pass its path on. After web_login, continue in the \
-browser at browser_endpoint, in the tab that web_login opened; other tabs do not share its session, and it closes when this server stops. When a call fails, report the error code to the user; do \
+tab that it opened, in the browser that session_in names (devtools: at browser_endpoint; orca: with the orca command and page_id); other \
+tabs do not share its session. When a call fails, report the error code to the user; do \
 not try to work around a refusal.";
 
 fn tools() -> Value {

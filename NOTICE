@@ -12,9 +12,9 @@ crates/vwclient, from the upstream crate of the same name:
 - src/client.rs: default device name
 - src/http.rs: user agent; proxies are never used
 - src/lib.rs: exports of the new types
-- src/session.rs, src/vault.rs: URI match rules, stored passkeys and SSH keys
+- src/session.rs, src/vault.rs: URI match rules, stored passkeys and SSH keys, the period of a one-time code
 - src/testkit.rs: URI match rules, passkeys and SSH keys in test items; the query of a request
-- src/totp.rs: one lint setting
+- src/totp.rs: one lint setting, the number of the current period
 - src/tests/bench.rs, src/tests/flow.rs: new fields
 - src/tests/crypto.rs, src/tests/vectors.rs: vectors that upstream had taken from the Bitwarden SDK are replaced by
   vectors made for this project

@@ -55,5 +55,5 @@ pub use kdf::{KdfParams, KdfType};
 pub use secret::Secret;
 pub use session::SyncStats;
 pub use state::SESSION_VERSION;
-pub use totp::totp;
+pub use totp::{totp, totp_step};
 pub use vault::{ItemInfo, ItemRef, ItemType, ItemUri, Passkey, UriMatch};

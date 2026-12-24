@@ -29,13 +29,23 @@ pub enum AgentError {
     )]
     RequestBlocked,
     #[error(
-        "the site accepted the sign-in, but the session did not work in the agent's browser; nothing was left there"
+        "the site accepted the sign-in, but the session did not work, or not in the agent's browser; nothing was left there"
     )]
     SessionNotTransferred,
     #[error("no login form was found on the page")]
     NoLoginForm,
     #[error("the page shows more than one password field; nothing was filled in")]
     AmbiguousForm,
+    #[error(
+        "this is not the login page of the kind of site that the rule names, in a version that is known, or it wants something that cannot be done here, such as a captcha or the choice of a database; no password, code or passkey was used"
+    )]
+    SiteUnsupported,
+    #[error(
+        "the name of the site leads to no address that is allowed; the operator has to list a private address under `internal` in the rule"
+    )]
+    AddressRefused,
+    #[error("the certificate of the site was not accepted; nothing was sent there")]
+    CertificateRefused,
     #[error("the item has no value for a field the login form needs")]
     MissingField,
     #[error(
@@ -104,6 +114,9 @@ impl AgentError {
             Self::SessionNotTransferred => "session_not_transferred",
             Self::NoLoginForm => "no_login_form",
             Self::AmbiguousForm => "ambiguous_form",
+            Self::SiteUnsupported => "site_unsupported",
+            Self::AddressRefused => "address_refused",
+            Self::CertificateRefused => "certificate_refused",
             Self::MissingField => "missing_field",
             Self::PasswordRejected => "password_rejected",
             Self::OtpRejected => "otp_rejected",

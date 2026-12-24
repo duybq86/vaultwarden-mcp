@@ -1,0 +1,604 @@
+//! Sign-in over HTTP at a made-up Odoo, with a stand-in for the `orca` program as the agent's browser. No browser is needed. The same
+//! with real Odoo servers is in `odoo.rs`.
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use common::{PASSWORD, SEED, Server, TestVault, USER, login_item, stand_in};
+use p256::pkcs8::EncodePrivateKey as _;
+use serde_json::{Value, json};
+use vwclient::testkit::{Item, Req, Resp, Server as Web};
+
+const CSRF: &str = "0123456789abcdef0123456789abcdef01234567o1800000000";
+const SID: &str = "sessionAAAABBBBCCCCDDDDEEEEFFFF0000111122223333_-xyz";
+
+/// Method, path and body of every request.
+type Log = Arc<Mutex<Vec<(String, Req)>>>;
+
+fn html(body: &str) -> Resp {
+    Resp {
+        status: 200,
+        headers: vec![
+            ("Content-Type".into(), "text/html; charset=utf-8".into()),
+            ("Set-Cookie".into(), "session_id=before; Path=/".into()),
+        ],
+        body: format!("<!doctype html><title>t</title><body>{body}").into_bytes(),
+    }
+}
+
+fn to(status: u16, place: &str) -> Resp {
+    Resp {
+        status,
+        headers: vec![
+            ("Location".into(), place.into()),
+            (
+                "Set-Cookie".into(),
+                format!("session_id={SID}; HttpOnly; Path=/"),
+            ),
+            ("Set-Cookie".into(), "other=1; Path=/".into()),
+        ],
+        body: vec![],
+    }
+}
+
+fn login_page(extra: &str) -> Resp {
+    html(&format!(
+        "<form class=\"oe_login_form d-none\" role=\"form\" action=\"/web/login\" method=\"post\" data-captcha=\"login\">
+         <input type=\"hidden\" name=\"csrf_token\" value=\"{CSRF}\"/><input type=\"text\" name=\"login\"/>
+         <input type=\"password\" name=\"password\"/><input type=\"hidden\" name=\"webauthn_response\"/>
+         <input type=\"hidden\" name=\"type\" value=\"password\"/></form>{extra}"
+    ))
+}
+
+/// The made-up site. `kind` is what is special about it, `evil` another site.
+fn odoo(kind: &str, r: &Req, evil: &str) -> Resp {
+    let f = r.form();
+    let has = |k: &str, v: &str| f.get(k).is_some_and(|x| x == v);
+    let rpc = |v: Value| Resp::json(200, &json!({"jsonrpc": "2.0", "id": null, "result": v}));
+    match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/web/login") => match kind {
+            "elsewhere" => to(303, &format!("{evil}/web/login")),
+            "databases" => to(303, "/web/database/selector"),
+            "shop" => html("<form action=/login method=post><input name=user><input name=pass type=password></form>"),
+            "captcha" => login_page("<script>odoo.__session_info__ = {\"recaptcha_public_key\": \"k\"}</script>"),
+            "two forms" => {
+                let two = login_page("").body;
+                login_page(&String::from_utf8(two).unwrap())
+            }
+            "slow" => {
+                std::thread::sleep(Duration::from_secs(7));
+                login_page("")
+            }
+            "huge" => login_page(&"x".repeat(3 << 20)),
+            _ => login_page(""),
+        },
+        ("POST", "/web/webclient/version_info") => match kind {
+            "old" => rpc(json!({"server_version_info": [18, 0, 0, "final", 0, ""]})),
+            "no version" => Resp::empty(404),
+            _ => rpc(json!({"server_version_info": [19, 0, 0, "final", 0, ""]})),
+        },
+        ("POST", "/auth/passkey/start-auth") => {
+            let rp = if kind == "other party" { "evil.test" } else { "localhost" };
+            let challenge = if kind == "no challenge" { "x" } else { "AAECAwQFBgcICQoLDA0ODw" };
+            rpc(json!({"challenge": challenge, "rpId": rp, "allowCredentials": []}))
+        }
+        ("POST", "/web/login") => {
+            if kind == "307" || kind == "308" {
+                return to(kind.parse().unwrap(), &format!("{evil}/web/login"));
+            }
+            if kind == "307 here" {
+                return to(307, "/web/login");
+            }
+            if kind == "303 away" {
+                return to(303, &format!("{evil}/odoo"));
+            }
+            let password = has("login", USER) && has("password", PASSWORD) && has("type", "password");
+            let passkey = has("type", "webauthn") && has("password", "") && has("login", "");
+            if !has("csrf_token", CSRF) || !(password || passkey) || kind == "refuse" {
+                return login_page("<p class='alert alert-danger'>Wrong login/password</p>");
+            }
+            if kind == "code" { to(303, "/web/login/totp") } else { to(303, "/odoo") }
+        }
+        ("GET", "/web/login/totp") => html(&format!(
+            "<form method='POST' action=''><input type='hidden' name='csrf_token' value='{CSRF}'/><input name='totp_token'/></form>
+             <form method='POST' action='/web/session/logout'><input type='hidden' name='csrf_token' value='{CSRF}'/></form>"
+        )),
+        ("POST", "/web/login/totp") => to(303, "/odoo"),
+        ("POST", "/web/session/get_session_info") => {
+            let mut a = rpc(if kind == "nobody" { json!({"uid": null}) } else { json!({"uid": 5}) });
+            let id = if kind == "echo" {
+                B64.encode(PASSWORD.repeat(3))
+            } else {
+                SID.to_owned()
+            };
+            a.headers.push(("Set-Cookie".into(), format!("session_id={id}; HttpOnly; Path=/")));
+            a
+        }
+        ("POST", "/web/session/destroy") => rpc(Value::Null),
+        _ => Resp::empty(404),
+    }
+}
+
+fn keep(log: &Log, r: Req) -> Req {
+    let copy = Req {
+        method: r.method.clone(),
+        path: r.path.clone(),
+        query: r.query.clone(),
+        headers: r.headers.clone(),
+        body: r.body.clone(),
+    };
+    log.lock()
+        .unwrap()
+        .push((format!("{} {}", r.method, r.path), copy));
+    r
+}
+
+/// Stands in for `orca`: writes down its arguments, the cookie file and its mode, and answers like Orca. `answer` is what the page
+/// says after it has asked for the session again.
+fn fake_orca(dir: &std::path::Path, answer: &str) -> (PathBuf, PathBuf) {
+    let log = dir.join("orca.log");
+    let script = format!(
+        r#"exec 9>>'{log}'; flock 9; echo "$*" >&9
+ok() {{ echo "{{\"id\":\"x\",\"ok\":true,\"result\":$1}}"; }}
+case "$*" in
+  "tab profile list"*) ok '{{"profiles":[{{"id":"default","scope":"default","label":"Default"}}]}}';;
+  "tab profile create"*) ok '{{"profile":{{"id":"p-1","scope":"isolated"}}}}';;
+  *--headless*|"tab create"*) echo "$*" | sed 's/.*--url \([^ ]*\).*/\1/' >'{dir}/url'; ok '{{"browserPageId":"t-1"}}';;
+  *location.href*) ok "{{\"result\":\"$(cat '{dir}/url')\"}}";;
+  *"cookies set --curl"*) f=$(echo "$*" | sed 's/.*--curl \([^ ]*\).*/\1/'); echo "FILE $(stat -c %a "$f") $(cat "$f")" >&9; ok '{{"set":true}}';;
+  eval*) ok '{{"result":"{answer}"}}';;
+  *) ok '{{}}';;
+esac"#,
+        log = log.display(),
+        dir = dir.display(),
+    );
+    let program = stand_in(dir, &script);
+    (program, log)
+}
+
+struct World {
+    vault: TestVault,
+    log: Log,
+    evil_log: Log,
+    dir: tempfile::TempDir,
+    url: String,
+    _webs: [Web; 2],
+}
+
+fn passkey_item(url: &str, rp: &str) -> Item {
+    let key = p256::SecretKey::from_slice(&vwclient::testkit::rand(32)).unwrap();
+    let mut i = login_item("Passkey", url);
+    i.passkeys = vec![vec![
+        (
+            "credentialId",
+            "0f1e2d3c-4b5a-4678-9abc-def012345678".into(),
+        ),
+        ("keyType", "public-key".into()),
+        ("keyAlgorithm", "ECDSA".into()),
+        ("keyCurve", "P-256".into()),
+        (
+            "keyValue",
+            B64.encode(key.to_pkcs8_der().unwrap().as_bytes()),
+        ),
+        ("rpId", rp.into()),
+        ("rpName", "Fake".into()),
+        ("userHandle", "NQ".into()),
+        ("userName", "fake".into()),
+        ("userDisplayName", "Fake".into()),
+        ("counter", "0".into()),
+        ("discoverable", "true".into()),
+    ]];
+    i
+}
+
+/// Items: 0 the site, 1 the site with a code of a short period, 2 bound to exactly the login page, 3 with a passkey.
+async fn world(kind: &'static str) -> World {
+    let evil_log = Log::default();
+    let l = Arc::clone(&evil_log);
+    let evil = Web::start(move |r| odoo("", &keep(&l, r), "")).await;
+    let (log, e) = (Log::default(), evil.url.clone());
+    let l = Arc::clone(&log);
+    let web = Web::start(move |r| odoo(kind, &keep(&l, r), &e)).await;
+    let url = web.url.replace("127.0.0.1", "localhost");
+    let vault = TestVault::with(&[
+        login_item("Odoo", &url),
+        Item {
+            totp: format!("otpauth://totp/a?secret={SEED}&period=4"),
+            ..login_item("Short", &url)
+        },
+        Item {
+            uri_match: Some(3),
+            ..login_item("Exact", &format!("{url}/web/login"))
+        },
+        passkey_item(&url, "localhost"),
+    ])
+    .await;
+    World {
+        vault,
+        log,
+        evil_log,
+        dir: tempfile::tempdir().unwrap(),
+        url,
+        _webs: [web, evil],
+    }
+}
+
+fn rule(id: &str, action: &str, more: &str) -> String {
+    format!("[[allow]]\nitem = {id:?}\nactions = [{action:?}]\nsite = \"odoo\"\n{more}\n")
+}
+
+impl World {
+    /// A server that uses the stand-in, with this answer of the page.
+    async fn server_with(&self, answer: &str, rules: &str) -> Server {
+        let (orca, _) = fake_orca(self.dir.path(), answer);
+        let rules = format!("orca = {orca:?}\n{rules}");
+        // the endpoint and the program of the private browser lead nowhere
+        let mut s = Server::start_program(
+            &self.vault,
+            "http://127.0.0.1:9",
+            &rules,
+            common::MASTER,
+            "/nonexistent".as_ref(),
+            5,
+        )
+        .await;
+        s.secrets.push(SID.into());
+        s
+    }
+    async fn server(&self, item: usize) -> Server {
+        let action = if item == 3 {
+            "passkey_login"
+        } else {
+            "web_login"
+        };
+        let rules = rule(&self.vault.ids[item], action, "");
+        self.server_with("true,false", &rules).await
+    }
+    async fn login(&self, s: &mut Server, item: usize) -> Result<Value, String> {
+        s.tool("web_login", json!({"item_id": self.vault.ids[item]}))
+            .await
+    }
+    fn lines(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|l| l.0.clone())
+            .collect()
+    }
+    fn count(&self, line: &str) -> usize {
+        self.lines().iter().filter(|l| *l == line).count()
+    }
+    /// Everything the stand-in was told.
+    fn orca(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("orca.log")).unwrap_or_default()
+    }
+    /// No tab was opened, and the other site heard nothing.
+    fn assert_nothing_opened(&self) {
+        assert!(!self.orca().contains("tab create"), "{}", self.orca());
+        assert!(self.evil_log.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_session_goes_to_orca() {
+    let w = world("").await;
+    let mut s = w.server(0).await;
+    let r = w.login(&mut s, 0).await.unwrap();
+    assert_eq!(r["session_in"], "orca");
+    assert_eq!(
+        (&r["page_id"], &r["profile_id"]),
+        (&json!("t-1"), &json!("p-1"))
+    );
+    assert_eq!(r["url"], json!(format!("{}/odoo", w.url)));
+    let st = s.tool("status", json!({})).await.unwrap();
+    assert_eq!(
+        (&st["browser"], &st["browser_endpoint"]),
+        (&json!("orca"), &Value::Null)
+    );
+    assert_eq!(
+        w.lines(),
+        [
+            "GET /web/login",
+            "POST /web/webclient/version_info",
+            "POST /web/login",
+            "POST /web/session/get_session_info"
+        ]
+    );
+    let told = w.orca();
+    let file: Vec<_> = told.lines().filter(|l| l.starts_with("FILE")).collect();
+    assert_eq!(file, [format!("FILE 600 session_id={SID}")]);
+    // no argument of any command holds the session, and the file is gone
+    let arguments: String = told.lines().filter(|l| !l.starts_with("FILE")).collect();
+    assert!(
+        !arguments.contains(SID) && !arguments.contains("other"),
+        "{told}"
+    );
+    common::assert_clean("commands of Orca", &told);
+    let path = arguments
+        .split("--curl ")
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap();
+    assert!(!PathBuf::from(path).exists());
+    assert!(arguments.contains("--worktree current --profile p-1 --url"));
+    assert!(
+        told.trim_end()
+            .ends_with(&format!("goto --page t-1 --url {}/odoo --json", w.url))
+    );
+    s.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_is_sent_once_in_its_period() {
+    let w = world("code").await;
+    let mut s = w.server(1).await;
+    for _ in 0..2 {
+        w.login(&mut s, 1).await.unwrap();
+    }
+    let codes: Vec<String> = w
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.0 == "POST /web/login/totp")
+        .map(|l| l.1.form()["totp_token"].clone())
+        .collect();
+    assert_eq!(codes.len(), 2);
+    assert_ne!(codes[0], codes[1]);
+    for c in codes {
+        s.secrets.push(c.into_bytes());
+    }
+    s.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_password_is_sent_once() {
+    let w = world("refuse").await;
+    let mut s = w.server(0).await;
+    assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "password_rejected");
+    assert_eq!(w.count("POST /web/login"), 1);
+    w.assert_nothing_opened();
+    s.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_redirect_takes_a_secret_along() {
+    for (kind, item) in [
+        ("307", 0),
+        ("308", 0),
+        ("307 here", 0),
+        ("303 away", 0),
+        ("307", 3),
+    ] {
+        let w = world(kind).await;
+        let mut s = w.server(item).await;
+        assert_eq!(
+            w.login(&mut s, item).await.unwrap_err(),
+            "request_blocked",
+            "{kind}"
+        );
+        assert_eq!(w.count("POST /web/login"), 1);
+        w.assert_nothing_opened();
+        s.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_is_not_known_gets_no_secret() {
+    for kind in [
+        "elsewhere",
+        "databases",
+        "shop",
+        "captcha",
+        "two forms",
+        "old",
+        "no version",
+    ] {
+        let w = world(kind).await;
+        let mut s = w.server(0).await;
+        assert_eq!(
+            w.login(&mut s, 0).await.unwrap_err(),
+            "site_unsupported",
+            "{kind}"
+        );
+        assert_eq!(w.count("POST /web/login"), 0, "{kind}");
+        w.assert_nothing_opened();
+        s.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_have_limits() {
+    for (kind, code) in [("slow", "timeout"), ("huge", "navigation_failed")] {
+        let w = world(kind).await;
+        let mut s = w.server(0).await;
+        assert_eq!(w.login(&mut s, 0).await.unwrap_err(), code);
+        assert_eq!(w.count("POST /web/login"), 0);
+        w.assert_nothing_opened();
+        s.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_address_rule_holds_for_every_step() {
+    // The item is for the login page only, so the code has nowhere to go.
+    let w = world("code").await;
+    let mut s = w.server(2).await;
+    assert_eq!(w.login(&mut s, 2).await.unwrap_err(), "origin_mismatch");
+    assert_eq!(w.count("POST /web/login"), 1);
+    assert_eq!(w.count("GET /web/login/totp"), 0);
+    let other = json!({"item_id": w.vault.ids[2], "url": w._webs[1].url});
+    assert_eq!(
+        s.tool("web_login", other).await.unwrap_err(),
+        "origin_mismatch"
+    );
+    w.assert_nothing_opened();
+    s.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passkey_goes_without_a_password() {
+    let w = world("").await;
+    let mut s = w.server(3).await;
+    w.login(&mut s, 3).await.unwrap();
+    let sent = w
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|l| l.0 == "POST /web/login")
+        .unwrap()
+        .1
+        .form();
+    let answer: Value = serde_json::from_str(&sent["webauthn_response"]).unwrap();
+    let client = B64
+        .decode(answer["response"]["clientDataJSON"].as_str().unwrap())
+        .unwrap();
+    let client: Value = serde_json::from_slice(&client).unwrap();
+    assert_eq!(client["origin"], json!(w.url));
+    assert_eq!(client["challenge"], "AAECAwQFBgcICQoLDA0ODw");
+    s.finish().await;
+    for (kind, code) in [
+        ("other party", "passkey_mismatch"),
+        ("no challenge", "no_passkey_request"),
+        ("refuse", "passkey_rejected"),
+        ("code", "passkey_rejected"),
+    ] {
+        let w = world(kind).await;
+        let mut s = w.server(3).await;
+        assert_eq!(w.login(&mut s, 3).await.unwrap_err(), code);
+        assert!(w.count("POST /web/login") <= 1);
+        assert_eq!(w.count("POST /web/login/totp"), 0);
+        w.assert_nothing_opened();
+        s.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_is_none_opens_nothing() {
+    for kind in ["nobody", "echo"] {
+        let w = world(kind).await;
+        let mut s = w.server(0).await;
+        assert_eq!(
+            w.login(&mut s, 0).await.unwrap_err(),
+            "session_not_transferred"
+        );
+        w.assert_nothing_opened();
+        s.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_orca_does_not_keep_safe_is_taken_back() {
+    // signed out, or a script can still read the cookie
+    for answer in ["false,false", "true,true"] {
+        let w = world("").await;
+        let rules = rule(&w.vault.ids[0], "web_login", "");
+        let mut s = w.server_with(answer, &rules).await;
+        assert_eq!(
+            w.login(&mut s, 0).await.unwrap_err(),
+            "session_not_transferred"
+        );
+        let told = w.orca();
+        assert!(!told.contains("goto"));
+        let count = |t: &str| told.matches(t).count();
+        assert_eq!(count("tab create"), 2, "with and without --headless");
+        assert_eq!(count("cookie delete --page t-1 --name session_id"), 2);
+        assert_eq!(count("tab close --page t-1"), 2);
+        assert_eq!(w.count("POST /web/login"), 1);
+        assert_eq!(w.count("POST /web/session/destroy"), 1);
+        s.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_still_count_and_private_addresses_are_closed() {
+    let w = world("refuse").await;
+    let mut s = w
+        .server_with(
+            "true,false",
+            &rule(&w.vault.ids[0], "web_login", "max_uses = 1"),
+        )
+        .await;
+    assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "password_rejected");
+    assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "no_uses_left");
+    s.finish().await;
+
+    let vault = TestVault::with(&[login_item("Private", "https://10.1.2.3")]).await;
+    let w = World { vault, ..w };
+    let mut s = w.server(0).await;
+    assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "address_refused");
+    s.finish().await;
+}
+
+/// An authority, and a site with a certificate of it.
+fn tls_site() -> (String, tokio_rustls::TlsAcceptor) {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut p = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca = p.self_signed(&ca_key).unwrap();
+    let issuer = rcgen::Issuer::new(p, ca_key);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+    let c = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.der().clone()], key)
+    .unwrap();
+    (ca.pem(), Arc::new(c).into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_certificate_has_to_be_vouched_for() {
+    let (ca, tls) = tls_site();
+    let (other, _) = tls_site();
+    let log = Log::default();
+    let l = Arc::clone(&log);
+    let web = Web::start_with(Some(tls), move |r| odoo("", &keep(&l, r), "")).await;
+    let w = world("").await;
+    let url = web.url.replace("127.0.0.1", "localhost");
+    let vault = TestVault::with(&[login_item("Odoo", &url)]).await;
+    let w = World {
+        vault,
+        url,
+        log,
+        ..w
+    };
+    for (name, pem) in [("none", None), ("other", Some(other)), ("right", Some(ca))] {
+        let more = pem.map_or(String::new(), |pem| {
+            let f = w.dir.path().join(name);
+            std::fs::write(&f, pem).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+            format!("ca_file = {f:?}")
+        });
+        let mut s = w
+            .server_with("true,false", &rule(&w.vault.ids[0], "web_login", &more))
+            .await;
+        let r = w.login(&mut s, 0).await;
+        let keys = s.config_file().with_file_name("tls-keys");
+        assert!(!keys.exists(), "SSLKEYLOGFILE has no effect");
+        if name == "right" {
+            r.unwrap();
+        } else {
+            assert_eq!(r.unwrap_err(), "certificate_refused", "{name}");
+            assert!(w.lines().is_empty());
+        }
+        s.finish().await;
+    }
+}

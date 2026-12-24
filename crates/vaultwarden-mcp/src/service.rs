@@ -13,16 +13,19 @@ use url::Url;
 use vwclient::{ItemType, Secret};
 
 use crate::browser;
-use crate::cdp::Page;
-use crate::config::{Action, AllowRule, Config};
+use crate::cdp::{Cdp, Page};
+use crate::config::{Action, AllowRule, Config, SiteKind, read_checked};
 use crate::confine::{Filter, Internal, Reach};
 use crate::error::{AgentError, Result};
 use crate::gate::Gate;
 use crate::guard::Guard;
 use crate::login::Login;
+use crate::odoo;
+use crate::orca::{self, Orca};
 use crate::origin::Binding;
 use crate::passkey::{self, Authenticator};
 use crate::share::{self, Share};
+use crate::site::{self, Site};
 use crate::ssh::{self, Key, Public, Refusal, Request, Session};
 use crate::tls::Pair;
 use crate::vault::Vault;
@@ -38,6 +41,9 @@ pub struct Service {
     endpoint: String,
     /// Uses per item in this run.
     uses: std::sync::Mutex<HashMap<String, u32>>,
+    codes: odoo::Codes,
+    /// By item: the certificates of `ca_file` in the rule.
+    cas: HashMap<String, Vec<reqwest::Certificate>>,
     /// Held during a sign-in: one at a time.
     sign_in: Mutex<()>,
     /// Set once the program runs, if a rule needs it.
@@ -52,6 +58,13 @@ struct Known {
     keys: HashMap<String, (Option<[u8; 32]>, Result<Public>)>,
     /// All rules were looked at once.
     complete: bool,
+}
+
+/// Where a session goes.
+enum Target<'a> {
+    DevTools(Cdp),
+    /// The program, the id of the profile, and its name.
+    Orca(Orca<'a>, String, String),
 }
 
 /// Runs slow arithmetic away from the threads that serve connections.
@@ -99,11 +112,21 @@ impl Service {
         let shared = cfg.daemon.as_ref().and_then(|d| d.url.clone());
         let endpoint = shared.unwrap_or(endpoint);
         let vault = Vault::new(cfg.vault.clone())?;
+        let mut cas = HashMap::new();
+        for r in &cfg.allow {
+            if let Some(f) = &r.ca_file {
+                let pem = read_checked(f, 0o022)
+                    .map_err(|_| "ca_file of a rule is missing, or others can change it")?;
+                cas.insert(r.item.clone(), site::read_ca(&pem)?);
+            }
+        }
         Ok(Service {
             cfg,
             vault,
             endpoint,
             uses: std::sync::Mutex::default(),
+            codes: odoo::Codes::default(),
+            cas,
             sign_in: Mutex::default(),
             share: OnceLock::new(),
             ssh: std::sync::Mutex::default(),
@@ -243,7 +266,8 @@ impl Service {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "vault_unlocked": self.vault.is_unlocked(),
-            "browser_endpoint": self.endpoint,
+            "browser": if self.cfg.browser.orca.is_some() { "orca" } else { "devtools" },
+            "browser_endpoint": self.cfg.browser.orca.is_none().then_some(&self.endpoint),
             "network_filter": self.cfg.browser.confine_network,
             "allowed_items": self.cfg.allow.len(),
         })
@@ -349,6 +373,11 @@ impl Service {
         } else {
             None
         };
+        if let Some(SiteKind::Odoo) = rule.site {
+            return self
+                .sign_in_to_odoo(rule, &item, &binding, &start, key.as_ref(), guard)
+                .await;
+        }
         self.take_use(rule)?;
         let agent = browser::agent_browser(&self.cfg.browser).await?;
         let ua = browser::user_agent(&agent).await;
@@ -399,19 +428,100 @@ impl Service {
         // nobody can recognise.
         let at = start.join("/").map_err(|_| AgentError::BadArguments)?;
         let tab = browser::hand_over(&private, agent, &at, &start, &binding, guard).await?;
+        Ok(self.opened(&tab, &at))
+    }
+
+    /// What the agent hears about a tab in the browser it reaches through `DevTools`.
+    fn opened(&self, tab: &str, at: &Url) -> Value {
         let token = if self.shared_browser().is_some() {
             " The endpoint wants the same Authorization header as this server."
         } else {
             ""
         };
-        Ok(json!({
+        json!({
             "status": "signed_in",
+            "session_in": "devtools",
             "target_id": tab,
             "url": at.as_str(),
             "browser_endpoint": self.endpoint,
             "next": format!("The signed-in tab is open in the browser at browser_endpoint, in a private window of its own. \
                      Continue in that tab: tabs you open yourself do not share its session. The tab closes when this MCP server stops.{token}"),
-        }))
+        })
+    }
+
+    /// Signs in over HTTP, in this process, and puts nothing but the session cookie into the agent's browser.
+    async fn sign_in_to_odoo(
+        &self,
+        rule: &AllowRule,
+        item: &vwclient::ItemRef,
+        binding: &Binding,
+        start: &Url,
+        key: Option<&vwclient::Passkey>,
+        guard: &Guard,
+    ) -> Result<Value> {
+        let at = |p| start.join(p).map_err(|_| AgentError::BadArguments);
+        let (home, quiet, renew) = (at(odoo::HOME)?, at(odoo::QUIET)?, at(odoo::SESSION)?);
+        // The browser first: without it, there is no reason to use a secret.
+        let to = match &self.cfg.browser.orca {
+            Some(program) => {
+                let orca = Orca(program);
+                let label = format!("vaultwarden-mcp {}", rule.item.to_lowercase());
+                let profile = orca.profile(&label).await?;
+                Target::Orca(orca, profile, label)
+            }
+            None => Target::DevTools(browser::agent_browser(&self.cfg.browser).await?),
+        };
+        let internal = rule.internal.iter().filter_map(|i| Internal::parse(i));
+        let ca = self.cas.get(&rule.item).cloned();
+        let mut site = Site::new(start, internal.collect(), ca).await?;
+        self.take_use(rule)?;
+        let mut login = odoo::Login {
+            site: &mut site,
+            vault: &self.vault,
+            item,
+            binding,
+            guard,
+            codes: &self.codes,
+            key,
+        };
+        // The steps after this have limits of their own, and clean up after themselves.
+        let session = tokio::time::timeout(self.cfg.browser.timeout(), login.run())
+            .await
+            .unwrap_or(Err(AgentError::Timeout))?;
+        let end = match to {
+            Target::DevTools(cdp) => {
+                let cookie = json!({
+                    "name": odoo::COOKIE, "value": *session, "url": start.join("/").map_err(|_| AgentError::BadArguments)?.as_str(),
+                    "path": "/", "secure": start.scheme() == "https", "httpOnly": true, "sameSite": "Lax",
+                });
+                browser::open(vec![cookie], cdp, &home, &at("/web/login")?, binding)
+                    .await
+                    .map(|tab| self.opened(&tab, &home))
+            }
+            Target::Orca(orca, profile, label) => {
+                let s = orca::Session {
+                    cookie: (odoo::COOKIE, &session),
+                    quiet: &quiet,
+                    renew: &renew,
+                    home: &home,
+                };
+                orca.open(&profile, &s).await.map(|tab| json!({
+                    "status": "signed_in",
+                    "session_in": "orca",
+                    "page_id": tab.page,
+                    "profile_id": tab.profile,
+                    "profile": label,
+                    "url": home.as_str(),
+                    "next": "The signed-in tab is open in the browser of Orca, in a profile of its own. Continue in it with \
+                             `orca snapshot --page <page_id>` and the other browser commands of orca. A tab you open with `orca tab create \
+                             --profile <profile_id>` shares the session, others do not. The session stays in that profile until someone signs out.",
+                }))
+            }
+        };
+        if end.is_err() {
+            odoo::leave(&mut site).await;
+        }
+        end
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
