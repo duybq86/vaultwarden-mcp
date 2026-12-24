@@ -18,11 +18,13 @@ master_password_file = "/run/secrets/vaultwarden-mcp-master"
 # ca_file = "/etc/ssl/private-ca.pem"
 
 [browser]
-# Chrome or Chromium for the private browser the sign-in runs in.
+# Chrome or Chromium for the private browser the sign-in runs in. Not needed when all web rules have `site`.
 executable = "/usr/bin/google-chrome"
 headless = true
 # The browser the agent works in: http, a loopback address written as a number, a port, and nothing else.
 cdp_endpoint = "http://127.0.0.1:9222"
+# Or: the agent works in the browser that is built into Orca. Only for rules with `site`, and not with [daemon].
+# orca = "/home/you/.local/bin/orca"
 
 # Puts the private browser into a network of its own that leads only to the addresses of the item. Needs Linux and a system that
 # lets programs without root make network namespaces. When that is not so, Vaultwarden MCP does not start.
@@ -51,11 +53,15 @@ item = "00000000-0000-4000-8000-000000000001"
 #   "ssh_sign"       sign in to the servers in host_keys with the SSH key in the item
 #   "tls_export"     write the certificate and private key in the notes of the item to files. Who can read the files has the key
 actions = ["web_login"]
+# What kind of site it is. Then Vaultwarden MCP signs in over HTTP, without the private browser. "odoo" is Odoo 19 and 20. Any other site is refused.
+# site = "odoo"
+# Optional, only with site: the authority of the site's certificate, PEM. Then only this one counts.
+# ca_file = "/etc/ssl/private-ca.pem"
 # Optional: keep only some of the addresses stored in the item.
 # origins = ["https://login.example.com"]
 # Optional, only with confine_network: other origins the login page needs scripts from. Open until the first secret goes in.
 # load_from = ["https://static.example.com"]
-# Optional, only with confine_network: hosts on private addresses, which are refused otherwise.
+# Optional, only with site or confine_network: hosts on private addresses, which are refused otherwise.
 # internal = ["intranet.example.com=10.1.2.3"]    # port 443; else intranet.example.com:8443=, and a range: =10.1.2.0/24
 # expires = "2027-06-30T00:00:00Z"
 # max_uses = 20    # per run of the server; for ssh_sign, each signature

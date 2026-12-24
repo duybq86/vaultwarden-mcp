@@ -14,6 +14,7 @@ The agent asks to sign in to a vault item. Vaultwarden MCP checks that the page 
 - Container image, Docker Compose file and Kubernetes example. There, a filtering proxy is the only way out for each of the two browsers. The sign-in gets to host and port of the item, and before the secret goes in also to the hosts the rule lists. The agent's browser gets to public addresses and to private ones you list, and never to an address that the name of the vault leads to
 - Web sign-in with a password and one-time code, in a separate browser that opens no port and is not offered to the agent; only session cookies are then handed to the agent's browser, in a private window that closes when Vaultwarden MCP stops
 - Web sign-in with a passkey stored in the item, for items whose rule says `passkey_login`; the private key stays in the separate browser and is removed after its use
+- **Odoo 19 and 20 without a second browser:** with `site = "odoo"` in the rule, Vaultwarden MCP signs in over HTTP by itself (password, one-time code or passkey) and puts only the session cookie into the agent's browser. No script of the page runs near the password. The agent's browser is one with a DevTools port, or the one built into Orca
 - SSH keys: `ssh` and `git` sign in through an SSH agent that never gives a key away. It signs only sign-ins at servers whose keys the rule lists, and logs each one
 - TLS certificates: written to files that only the same user can read, for programs that need files. They are removed after an hour or when the program stops
 - Everything is denied until you add a rule for an item
@@ -28,6 +29,28 @@ Linux only so far. Tested with Vaultwarden 1.38.0 and Chrome 159.
 3. Start the browser the agent will use: `google-chrome --remote-debugging-port=9222 --user-data-dir=<separate directory>`
 4. Register the MCP server, for example: `claude mcp add vaultwarden-mcp -- vaultwarden-mcp serve --config <file>`
 5. Connect the agent's browser tool to the same browser, for example Playwright MCP with `--cdp-endpoint http://127.0.0.1:9222`
+
+### Odoo, and the browser of Orca
+
+```toml
+[browser]
+orca = "/home/you/.local/bin/orca"     # `command -v orca`. Leave it out to use cdp_endpoint
+
+[[allow]]
+item = "00000000-0000-4000-8000-000000000001"
+actions = ["web_login"]                # or "passkey_login"
+site = "odoo"
+# internal = ["odoo.example.com=10.1.2.3"]    # a site on a private address has to be listed
+# ca_file = "/etc/ssl/private-ca.pem"         # and its own authority, if it has one
+```
+
+- Nothing else is needed: no Chrome, and no `executable`. The item needs the address of the site, like `https://odoo.example.com`
+- For Orca, register the MCP server over stdio, so that it runs in the workspace of the agent. The answer of `web_login` has the id of the tab, for `orca snapshot --page <id>`
+- Every item gets a profile of its own in Orca, `vaultwarden-mcp <item id>`. **The session stays there until you sign out or delete the profile** (`orca tab profile list`, `orca tab profile delete --profile <id>`); with DevTools it ends with the MCP server
+- A page that is not the login page of Odoo 19 or 20 gives `site_unsupported`, and no password is sent. So do captchas, a choice between databases, and the versions in between
+- To try it with a made-up Odoo: `scripts/odoo.sh keep` starts two and says how to sign in and how to remove them
+
+[The design](docs/design.md#sign-in-over-http) says how it works and what is left open.
 
 ## SSH keys and TLS certificates
 
@@ -70,7 +93,7 @@ It was called Vaultusher until December 2026, and nothing carries over by itself
 Vaultwarden MCP aims to keep secrets out of an agent's context, transcripts and logs. It lowers the risk; it is not a wall:
 
 - **Same user:** any process of the same operating system user can get at the secrets, and so can an agent with an unrestricted shell. Running it as another user (`vaultwarden-mcp daemon`), in the container or on another machine takes these ways away. It is still no proof against bugs in Chrome, the kernel or Vaultwarden MCP itself, and an agent with rights over the container (Docker, `kubectl exec`) is not kept out.
-- **The site:** the site and every script on its login page see the password. They can send it out in ways Vaultwarden MCP does not see (WebTransport, WebRTC over TCP, name lookups, and maybe others we do not know), or put a changed copy of it into a cookie or a page the agent then sees.
+- **The site:** the site sees the password, and in the private browser so does every script on its login page (not with `site` in the rule). They can send it out in ways Vaultwarden MCP does not see (WebTransport, WebRTC over TCP, name lookups, and maybe others we do not know), or put a changed copy of it into a cookie or a page the agent then sees.
 - **Passkeys:** only P-256 keys without a use counter, which is what Bitwarden clients create today. The site has to show a passkey button, ask for the user name first, or ask by itself when the page loads. Two limits to know: [frames that the page fills itself](docs/design.md#steps-of-a-passkey-sign-in) can ask for the passkey too, and [the number of signatures has no hard limit](docs/design.md#limits-of-passkeys).
 - **SSH:** whoever can open the socket can sign in at the listed servers while Vaultwarden MCP runs, as any account there that accepts the key. Use a key made for the agent, and limit it on the server.
 - **TLS files:** whoever can read an exported key file has the key, for good. An agent with a shell and the same user can. Use only certificates made for the agent, with a short life. After `kill -9` the files stay until the next start with the same `[share]` directory; if you remove or change that setting, remove the old directory yourself.
@@ -92,6 +115,7 @@ The full threat model is in [docs/design.md](docs/design.md).
 
 - `cargo test --workspace`
 - `scripts/e2e.sh` runs the tests with a browser, `sshd`, `git` and `curl`; it needs these, Docker, and Chrome or Chromium
+- `scripts/odoo.sh` signs in at real Odoo 19 and 20 servers in Docker (about 7 GB of images)
 - `scripts/container.sh` builds the image and tests the Compose file; it needs Docker with Compose
 
 ## License

@@ -1,6 +1,6 @@
 # Vaultwarden MCP design
 
-Status: sign-in with password, one-time code and passkey, the SSH agent and the TLS export work and are tested with fake data, over
+Status: sign-in with password, one-time code and passkey, through a private browser or (Odoo) over HTTP, the SSH agent and the TLS export work and are tested with fake data, over
 stdio, HTTP and in a container.
 No security audit has been done.
 
@@ -16,7 +16,7 @@ to wait for a person.
 | Vault access | Own Rust client, no `bw` program, read only |
 | Default policy | Everything denied; each item needs a rule in a file the agent cannot change through MCP |
 | Page binding | Exact origin of a URI stored in the item; the policy can narrow it, never widen it |
-| Browser | Always a private browser for the sign-in; then only the session is handed over |
+| Sign-in | Outside the agent's browser; then only the session is handed over. A rule that names a kind of site (`site`) signs in over HTTP, in this process; other rules use a private browser, which is to go away once HTTP covers enough sites |
 | Options | Few. A choice that weakens the protection is left out, not offered with a warning |
 | Revealing values | No tool returns a value, and there is no switch to turn that on |
 
@@ -41,6 +41,9 @@ transcript, MCP results, error texts or logs.
 | The real site is compromised, or puts the secret into its own pages or cookies | **No** |
 | A hostile process of the same operating system user | **No** |
 
+With `site` in the rule (section 6, sign-in over HTTP) no script of the site runs near the password, so the row about third-party
+scripts does not apply: the password goes into one request to one fixed address of the item, and nowhere else.
+
 ### Limits, stated plainly
 
 1. **Same user, no wall.** An agent with a shell that runs as the same user as Vaultwarden MCP can read the master password
@@ -62,7 +65,11 @@ transcript, MCP results, error texts or logs.
    while the vault is open.
 7. **Scrubbing is the second line.** Results are built from fixed texts and metadata. The scrubber catches mistakes in
    about 40 encodings plus any percent encoding; it cannot catch every change, and it ignores values under four bytes.
-8. **Kill -9.** The private browser ends when its pipes close, and the agent's browser removes the handed-over sessions.
+8. **Sign-in over HTTP parses answers of the site in this process,** which also holds the vault key. The parsers are small or widely
+   used, are memory safe, run no script and have limits for size and time. But there is no sandbox around them, as Chrome has one.
+9. **Orca.** A session that is put into Orca's browser is stored there, in a profile on disk, and outlives Vaultwarden MCP. Only signing
+   out or deleting the profile ends it.
+10. **Kill -9.** The private browser ends when its pipes close, and the agent's browser removes the handed-over sessions.
    The directory of the private browser stays until the next `serve` or sign-in removes it. It holds no cookies or storage of the site, because the sign-in runs in an in-memory browser context.
 
 The most useful measure is outside this program: **a separate Vaultwarden account for agents** that sees only the items
@@ -82,6 +89,11 @@ Licenses were read in the repositories on 2026-12-23.
 | bitwarden/agent-access | Apache-2.0 | Nothing | Early preview. It hands a credential to the remote side, which is what we avoid. Worth another look as a source for single items |
 | bitwarden/clients, vaultwarden, Bitwarden SDK | GPL / AGPL / SDK license | No code; read to learn data formats | License. Two test vectors that upstream had taken from the SDK were replaced by our own |
 
+The HTTP client of the sign-in is `reqwest` with `rustls`, both MIT or Apache-2.0. It was taken because `vwclient` already brings it: no new
+crate, and one TLS stack to keep up to date. A client on top of `hyper` alone would have meant writing our own handling of TLS and time limits.
+`p256` now also signs (its feature `ecdsa`), which was in the tree for the SSH agent. Odoo is under the LGPL; its login was read to learn what
+is sent, and none of its code is here.
+
 Written new: page binding, policy, DevTools client, network gate, private browser and hand-over, sign-in logic, MCP
 server, passkey conversion, SSH agent, TLS export.
 
@@ -93,9 +105,9 @@ check. HTTP needed only one more file (`http.rs`), so the official Rust MCP SDK 
 
 | Tool | Phase | Returns |
 |---|---|---|
-| `status` | 1 | Version, locked or not, browser endpoint, number of rules |
+| `status` | 1 | Version, locked or not, which browser gets the sessions and its endpoint, number of rules |
 | `find_items(query?)` | 1 | Id, name, origins, which sign-in methods exist. Only items with a rule |
-| `web_login(item_id, url?)`, with password or passkey | 1, 2 | `signed_in`, tab id, root address of the site, browser endpoint |
+| `web_login(item_id, url?)`, with password or passkey | 1, 2 | `signed_in`; `session_in`: `devtools` or `orca`, so where the session was put; the id of the tab there; its address; browser endpoint, or the profile in Orca. Never the cookie |
 | `ssh_identities` | 3 | Item id, public key and fingerprint of each key with a rule, or a code why it cannot be used |
 | `ssh_agent_info` | 3 | The path of the socket |
 | `tls_export(item_id)` | 3 | Paths of the written files and when they are removed, never their content |
@@ -114,7 +126,7 @@ Rules for every tool:
 One TOML file, read at start (`config.example.toml`). It must belong to the user or root, and nobody else may be able to
 change it. The file is opened once and the open file is checked, so it cannot be swapped in between. It refuses unknown fields, so a misspelt rule is an error and not a
 silent gap. A rule names one item id, exactly one action, and optionally `expires` and `max_uses` (default 20 per run). The actions are `web_login` and
-`passkey_login` (section 8), `ssh_sign` (section 9) and `tls_export` (section 10). Settings that belong to another action are refused.
+`passkey_login` (section 8), `ssh_sign` (section 9) and `tls_export` (section 10). Settings that belong to another action are refused. For web sites, `site` says what kind of site it is; without it the private browser is used.
 A restart resets the count, so `max_uses` limits runaway loops and is not a hard quota.
 
 Page binding (`origin.rs`):
@@ -246,6 +258,65 @@ profile. On Linux without an unlocked desktop keyring, add `--password-store=bas
 comes from the configuration and never from the agent: a browser chosen by the caller would receive the session. The
 connection is not encrypted, so only a loopback address written as a number is accepted. An endpoint with a user name, path or
 query is refused, since it could hold a credential and agents see the endpoint.
+
+### Sign-in over HTTP
+
+For rules with `site = "odoo"`: Odoo 19 and 20, with password, one-time code or passkey. Vaultwarden MCP speaks to the site itself (`site.rs`,
+`odoo.rs`) and no private browser starts. What stays the same: the page binding, `expires`, `max_uses`, one use of each secret per call, and
+that nothing but the session is handed over.
+
+**The kind of site is in the rule and is never guessed.** Before a secret is used, the site has to show that it is what the rule says: one form of
+the class and target that Odoo uses, with a token of its format; an answer that names version 19 or 20; for a passkey the field for it; and no
+key of a captcha. Anything else is `site_unsupported`, and no secret was sent. This keeps passwords away from pages that we do not
+understand. It is no proof that the site is honest: what makes the site the right one is its address and certificate.
+
+Steps:
+
+1. Look for the agent's browser. Without it there is no reason to use a secret.
+2. Look up the name of the site once. Public addresses are used, private ones only when `internal` in the rule lists them for this host and
+   port, and `localhost` only when the item itself says `localhost`. No other address is ever connected to. Loopback, link-local and metadata
+   addresses stay closed for every other name, as in the network filter (section 7).
+3. Get the login page and check it, as above.
+4. Send user name and password, or a signature of the passkey, to `/web/login`. The target is fixed here; what the form says does not count,
+   it only has to agree. If Odoo then asks for a code, send it to `/web/login/totp`. Each address has to be allowed by the item, so an item for exactly
+   `/web/login` cannot be used with a code.
+5. Ask the site who is signed in. Without an answer there is no session.
+6. Put the session cookie, and no other, into the agent's browser. If that fails, take it out again and end the session at the site.
+
+Rules for the requests:
+
+- No redirect is followed. After a secret was sent, 302 and 303 to the same origin count as "accepted", and the next address is again a fixed one. Any
+  other redirect ends the sign-in with `request_blocked`: 307 and 308 ask to send the password again, and another origin gets nothing.
+- Every request has a connection of its own and is never repeated by the client. A refused password, code or passkey is not tried again.
+- A one-time code is used once in its period. A second sign-in waits for the next one, up to 33 seconds with the usual period. Two
+  Vaultwarden MCP processes do not know of each other's codes; Odoo then refuses the second use.
+- The certificate has to be valid. `ca_file` in a rule names the authority of an internal site, and then only that one counts for it. There
+  is no switch to turn the check off. Proxies and `SSLKEYLOGFILE` from the environment have no effect.
+- At most 2 MiB per answer, 20 seconds per request, and `login_timeout_seconds` for the whole sign-in.
+- The passkey is signed in this process, for the relying party of the key and the origin of the item only, with the same flags and the
+  counter 0 as in section 8. The key never leaves it.
+
+**DevTools.** As above: a new window of its own that ends with Vaultwarden MCP. The cookie is `HttpOnly`, for this host only, and `Secure` on https.
+
+**Orca** (`browser.orca`). The browser that is built into Orca has no DevTools port, so the `orca` program is used. Two things pull in opposite
+directions there: `orca cookie set` keeps `HttpOnly`, but takes the value on its command line, which every user of the machine can read; `cookies
+set --curl` reads a file, but loses `HttpOnly`. What we do gets both:
+
+1. Each item has an isolated profile of its own in Orca, `vaultwarden-mcp <item id>`. The user's profiles, cookies and tabs are not touched. A new tab opens
+   in it at `/web/health`, a page of Odoo without any script.
+2. The cookie goes through a file (mode 0600, in `XDG_RUNTIME_DIR` if there is one), which is deleted at once.
+3. The tab asks Odoo who is signed in. Odoo sets the same cookie again with every such answer, now with `HttpOnly`. If a script can still
+   read it afterwards, or nobody is signed in, the cookie is deleted, the tab is closed, and the call fails.
+4. Only then does the tab go to `/odoo`.
+
+What is left: for a fraction of a second the cookie is there without `HttpOnly`, on a page without scripts. Odoo does not mark its cookie
+`Secure`, so neither is the one that it sets again. The tab opens in the workspace that Vaultwarden MCP runs in, so
+it has to be started there, over stdio, and `[daemon]` with `orca` is refused. The file has to be readable for Orca, so both run on one
+machine. If Vaultwarden MCP is killed in the middle, the session may stay in the profile. An agent can read the cookie with `orca cookie get`, as an
+agent with DevTools can: the session is what it was given.
+
+Not supported: other versions, among them the ones in between that Odoo Online uses; a choice between databases; captchas; sign-in through
+another provider; codes by mail. Odoo asks for the password again before some actions, such as a new API key, and the agent cannot go on there.
 
 ## 7. Ways to run, unlock, and where the key lives
 
@@ -664,6 +735,16 @@ logged. Logs of dependencies are not connected, and a panic reports its place wi
 `cargo test --workspace` needs neither browser nor Docker. `scripts/e2e.sh` runs the real program with real Chrome, a fake
 site, a fake attacker site and a throwaway Vaultwarden 1.38.0 container on loopback.
 
+`tests/site.rs`, part of the first command, signs in over HTTP at a made-up Odoo, with a stand-in for `orca` that writes down its arguments. It checks
+that only the session cookie arrives and is in no argument; that a refused password is sent once, and a code once in its period; that 307, 308 and a 303 to another host end the
+sign-in, and that the other host hears nothing; that a page which is no login page of Odoo 19 or 20, or has a captcha, gets no secret; the
+address rule at each step; limits of size and time; private addresses; certificates with and without `ca_file`; and that a session which Orca
+does not keep safe is removed and ended.
+
+`scripts/odoo.sh` starts Odoo 19 and 20 with a temporary database in Docker and signs in with password, code and passkey, also twice in one period, and with a
+wrong password. It reads the tab, its storage and all cookies the way an agent can, and looks for the secrets there, in the answers and in
+the log. With `VAULTWARDEN_MCP_TEST_ORCA` it does the same in Orca, there also in the lists of requests and messages.
+
 The end-to-end tests check that:
 
 - sign-in works, also step by step without a form and with forms that name no method, and the tab in the agent's browser is
@@ -715,7 +796,7 @@ root file system, that no process and no profile is left, that no secret is in l
 with Docker's own seccomp profile, that an agent in another container gets a signature and an exported file through the shared volume, which
 the agent's browser does not have, and the readiness probe and the IPv6 listener of the Kubernetes example.
 
-Not tested: SSH keys and notes made by a real Bitwarden client (the tests store them in the format of the API), other SSH servers than
+Not tested: Odoo behind a proxy or with extra modules on its login page; Orca on a desktop, and tabs that a desktop shows for a server; SSH keys and notes made by a real Bitwarden client (the tests store them in the format of the API), other SSH servers than
 OpenSSH 9.6, the hour after which files are removed (only an earlier end by the rule), a real cluster (the manifest is only checked against the schemas), arm64 (the image is for amd64), and user
 namespaces on desktop systems.
 
@@ -736,5 +817,7 @@ The leak check for MCP output uses the same encoder list as the scrubber, so an 
    license checks. Next: a try on a real cluster; codes split over several boxes; login forms in frames.
    Also to do: more tests of response headers, links and popups as ways past the gate; a
    directory whose `lock.new` has no mark, because the process was killed between making and marking the file, is never removed.
+   In progress: sign-in over HTTP instead of the private browser. **Done:** Odoo, DevTools and Orca. Next: Authentik; plain login forms; a way to
+   reach the agent's browser from a container; then Chrome, `agent-browser` and the seccomp profile can go.
 3. **Done:** SSH agent; TLS files. Next: attachments; approval by a person for chosen items.
 4. HTTP API and command line; Windows and macOS builds; outside security review before a stable release.
