@@ -778,7 +778,7 @@ async fn errors_and_echoes_hold_no_secret() {
     let nowhere = "http://127.0.0.1:9";
     let mut s = Server::start_with(&vault, nowhere, &allow(&id), common::MASTER).await;
     let tools = s.request("tools/list", json!({})).await;
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
     let r = s.tool("web_login", json!({"item_id": id})).await;
     assert_eq!(r.unwrap_err(), "browser_unavailable");
     // a guess must look like any other text

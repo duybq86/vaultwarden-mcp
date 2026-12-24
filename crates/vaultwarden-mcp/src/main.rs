@@ -8,7 +8,7 @@ use vaultwarden_mcp::confine;
 use vaultwarden_mcp::guard::{harden_process, quiet_panics};
 use vaultwarden_mcp::http::Token;
 use vaultwarden_mcp::service::Service;
-use vaultwarden_mcp::{agent, http, mcp};
+use vaultwarden_mcp::{agent, http, mcp, ssh};
 
 /// Overwrites every buffer when it is freed: the copies that JSON, TLS and pipes make of a secret end there.
 #[global_allocator]
@@ -88,11 +88,24 @@ fn main() -> ExitCode {
         println!("configuration ok");
         return ExitCode::SUCCESS;
     }
-    vaultwarden_mcp::browser::sweep(&std::env::temp_dir());
+    vaultwarden_mcp::browser::DIRS.sweep(&std::env::temp_dir());
     let Ok(rt) = tokio::runtime::Runtime::new() else {
         return ExitCode::FAILURE;
     };
+    let socket = match service.open_share() {
+        Ok(s) => s,
+        Err(e) => {
+            service.close();
+            eprintln!("vaultwarden-mcp: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let code = rt.block_on(async {
+        if let Some(l) = socket.and_then(|l| tokio::net::UnixListener::from_std(l).ok()) {
+            tokio::spawn(ssh::serve(Arc::clone(&service), l));
+        }
+        let files = Arc::clone(&service);
+        tokio::spawn(async move { files.expire_files().await });
         if let Some((token, daemon)) = http {
             let idle = Duration::from_secs(u64::from(daemon.idle_lock_minutes) * 60);
             return tokio::select! {
@@ -115,7 +128,7 @@ fn main() -> ExitCode {
     });
     // Drops the tasks, which closes a private browser. A thread blocked on standard input is left behind.
     rt.shutdown_timeout(std::time::Duration::from_secs(2));
-    service.lock();
+    service.close();
     code
 }
 
@@ -173,9 +186,14 @@ fn prepare(path: &Path, mode: Mode, vault_host: Option<&str>) -> Result<Prepared
 
 async fn stop_signal() {
     use tokio::signal::unix::{SignalKind, signal};
-    if let Ok(mut t) = signal(SignalKind::terminate()) {
+    // Without the last one, closing the terminal would end the program before it has removed its files.
+    if let (Ok(mut t), Ok(mut h)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) {
         tokio::select! {
             _ = t.recv() => {}
+            _ = h.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
         }
     } else {

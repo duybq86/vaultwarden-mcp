@@ -591,7 +591,7 @@ the output of `cat fullchain.pem privkey.pem`. The rule says `actions = ["tls_ex
 
 ### Where the files go
 
-Into a new directory with a random name for each call, inside the directory of this run (below), as `cert.pem` and `key.pem`, mode 0600. The agent
+Into a new directory for each call, inside the directory of this run (below), as `cert.pem` and `key.pem`, mode 0600. The agent
 cannot choose a path. A file that exists is never opened, let alone overwritten, and no symbolic link is followed: files and directories are made
 new, relative to an open directory.
 

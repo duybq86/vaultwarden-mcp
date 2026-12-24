@@ -1,12 +1,10 @@
 //! The private browser a sign-in runs in, and the hand-over of the session to the browser of the agent.
 
 use std::fs::File;
-use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use rustix::fs::{FlockOperation, OFlags, flock};
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use url::{Host, Url};
@@ -18,6 +16,7 @@ use crate::error::{AgentError, Result};
 use crate::guard::Guard;
 use crate::login::still_signed_out;
 use crate::origin::Binding;
+use crate::owndir::Kind;
 
 /// Checks the configured endpoint. The connection is not encrypted and carries sessions, so it must be a loopback address,
 /// written as a number: a name could resolve to another machine. Nothing but host and port is accepted, since agents get to
@@ -46,15 +45,14 @@ pub async fn agent_browser(cfg: &BrowserConfig) -> Result<Cdp> {
     Cdp::connect(&endpoint(cfg).ok_or(AgentError::BrowserUnavailable)?).await
 }
 
-const PREFIX: &str = "vaultwarden-mcp-";
-const LOCK: &str = "lock";
-/// Its name until it is locked and complete.
-const NEW_LOCK: &str = "lock.new";
-/// Making a directory takes milliseconds. One that is unfinished for this long was given up.
-const UNFINISHED: Duration = Duration::from_secs(600);
 const PROFILE: &str = "profile";
-/// The content of the lock file. It tells our directories from others that happen to have the same name.
-const MARK: &[u8] = b"private browser of vaultwarden-mcp\n";
+
+/// The directories of private browsers.
+pub const DIRS: Kind = Kind {
+    prefix: "vaultwarden-mcp-",
+    mark: b"private browser of vaultwarden-mcp\n",
+    holds: |name| name == PROFILE,
+};
 
 /// The environment variables the private browser gets. Others can make it write down TLS keys (`SSLKEYLOGFILE`), load
 /// foreign code or take extra flags.
@@ -76,7 +74,7 @@ pub(crate) const ENVIRONMENT: [&str; 10] = [
 pub struct Reaper {
     child: Child,
     dir: Option<tempfile::TempDir>,
-    /// Held while this process lives, so that [`sweep`] can tell a directory in use from one left behind.
+    /// Held while this process lives, so that [`Kind::sweep`] can tell a directory in use from one left behind.
     _lock: Option<File>,
 }
 
@@ -129,78 +127,6 @@ impl Drop for Reaper {
     }
 }
 
-/// Makes the directory of a private browser. The lock file gets its name when it is locked and complete, so that [`sweep`]
-/// never sees one that nobody holds yet.
-fn make_dir(base: &Path) -> std::io::Result<(tempfile::TempDir, File)> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let dir = tempfile::Builder::new()
-        .prefix(PREFIX)
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(base)?;
-    let new = dir.path().join(NEW_LOCK);
-    let mut lock = File::create_new(&new)?;
-    flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
-    lock.write_all(MARK)?;
-    std::fs::rename(new, dir.path().join(LOCK))?;
-    Ok((dir, lock))
-}
-
-/// Removes an empty directory that [`make_dir`] could not fill because the process was killed. Emptiness cannot prove whose
-/// it is, but nothing is lost with it. The age keeps this away from one that is being made right now.
-fn sweep_empty(dir: &Path) {
-    let old = |m: &std::fs::Metadata| {
-        m.modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|t| t > UNFINISHED)
-    };
-    let random = dir
-        .file_name()
-        .and_then(|n| n.to_str()?.strip_prefix(PREFIX))
-        .is_some_and(|r| r.len() == 6 && r.bytes().all(|b| b.is_ascii_alphanumeric()));
-    if random && ours(dir).as_ref().is_some_and(old) {
-        let _ = std::fs::remove_dir(dir); // fails if there is anything in it
-    }
-}
-
-/// The metadata of a private directory of this user.
-fn ours(dir: &Path) -> Option<std::fs::Metadata> {
-    use std::os::unix::fs::MetadataExt as _;
-    let me = rustix::process::geteuid().as_raw();
-    std::fs::symlink_metadata(dir)
-        .ok()
-        .filter(|m| m.is_dir() && m.uid() == me && m.mode() & 0o077 == 0)
-}
-
-/// Whether a directory was made by [`make_dir`] and nobody uses it any more. `name` is the name of the lock file. The returned
-/// file holds its lock.
-fn abandoned(dir: &Path, name: &str) -> Option<File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    ours(dir)?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
-        .open(dir.join(name))
-        .ok()?;
-    if !lock.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut mark = Vec::new();
-    (&lock)
-        .take(MARK.len() as u64 + 1)
-        .read_to_end(&mut mark)
-        .ok()?;
-    if mark != MARK {
-        return None;
-    }
-    // Only now: a file without the mark may be one that its maker is about to lock.
-    flock(&lock, FlockOperation::NonBlockingLockExclusive).ok()?;
-    let only_ours = std::fs::read_dir(dir)
-        .ok()?
-        .all(|e| e.is_ok_and(|e| [name, PROFILE].iter().any(|n| e.file_name() == *n)));
-    only_ours.then_some(lock)
-}
-
 /// The profile of a private browser: empty but for one preference, which stops the browser from fetching pages ahead of time.
 /// Such requests (speculation rules) go past the network gate, with whatever a page puts into the address, and the page
 /// they bring can then be shown without a request. 2 means never. Command line switches for the same had no effect. A policy
@@ -213,23 +139,6 @@ fn make_profile(dir: &Path) -> std::io::Result<PathBuf> {
         r#"{"net":{"network_prediction_options":2}}"#,
     )?;
     Ok(profile)
-}
-
-/// Removes directories of private browsers whose Vaultwarden MCP was killed before it could do so.
-pub fn sweep(base: &Path) {
-    for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
-        if !e.file_name().to_string_lossy().starts_with(PREFIX) {
-            continue;
-        }
-        let dir = e.path();
-        // The mark is written under the lock. So a file that has it and is not locked belongs to a dead process, also under
-        // its first name.
-        if let Some(_lock) = [LOCK, NEW_LOCK].iter().find_map(|n| abandoned(&dir, n)) {
-            let _ = std::fs::remove_dir_all(&dir);
-        } else {
-            sweep_empty(&dir);
-        }
-    }
 }
 
 /// A browser with an empty temporary profile. It is reachable only through two pipes held by this process; there is no
@@ -276,8 +185,8 @@ impl Private {
 
         let gone = AgentError::BrowserUnavailable;
         let base = std::env::temp_dir();
-        sweep(&base);
-        let (dir, lock) = make_dir(&base).map_err(|_| gone)?;
+        DIRS.sweep(&base);
+        let (dir, lock) = DIRS.make(&base).map_err(|_| gone)?;
         let profile = make_profile(dir.path()).map_err(|_| gone)?;
         let (child_in, our_out) = pipe_with(PipeFlags::CLOEXEC).map_err(|_| gone)?;
         let (our_in, child_out) = pipe_with(PipeFlags::CLOEXEC).map_err(|_| gone)?;
@@ -569,117 +478,6 @@ mod tests {
         ] {
             assert!(!ok(bad), "{bad}");
         }
-    }
-
-    #[test]
-    fn sweeps_only_what_nobody_holds() {
-        let base = tempfile::tempdir().unwrap();
-        // in use
-        let (held, _lock) = make_dir(base.path()).unwrap();
-        // left behind
-        let (dead, _) = make_dir(base.path()).unwrap();
-        std::fs::create_dir_all(dead.path().join(PROFILE).join("Default")).unwrap();
-        // the same name, but not ours, or not surely ours
-        let make = |n: &str, mark: &[u8], extra: Option<&str>, mode: u32| {
-            use std::os::unix::fs::PermissionsExt as _;
-            let d = base.path().join(n);
-            std::fs::create_dir(&d).unwrap();
-            std::fs::write(d.join(LOCK), mark).unwrap();
-            if let Some(x) = extra {
-                std::fs::write(d.join(x), "").unwrap();
-            }
-            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
-        };
-        make("other", MARK, None, 0o700);
-        make("vaultwarden-mcp-extra", MARK, Some("notes"), 0o700);
-        make("vaultwarden-mcp-foreign", b"", None, 0o700);
-        make(
-            "vaultwarden-mcp-longer",
-            &[MARK, b"x"].concat(),
-            None,
-            0o700,
-        );
-        make("vaultwarden-mcp-open", MARK, None, 0o755);
-        std::fs::create_dir(base.path().join("vaultwarden-mcp-nolock")).unwrap();
-        let mut want: Vec<_> = [
-            "other",
-            "vaultwarden-mcp-extra",
-            "vaultwarden-mcp-foreign",
-            "vaultwarden-mcp-longer",
-            "vaultwarden-mcp-nolock",
-            "vaultwarden-mcp-open",
-        ]
-        .map(str::to_owned)
-        .into();
-        want.push(
-            held.path()
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_owned(),
-        );
-        want.sort();
-        sweep(base.path());
-        let mut left: Vec<_> = std::fs::read_dir(base.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        left.sort();
-        assert_eq!(left, want);
-    }
-
-    #[test]
-    fn sweeps_unfinished_directories_only_when_sure() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let base = tempfile::tempdir().unwrap();
-        for (name, content, old, stays) in [
-            ("vaultwarden-mcp-empty1", None, true, false),
-            ("vaultwarden-mcp-fresh1", None, false, true),
-            ("vaultwarden-mcp-my-own-name", None, true, true),
-            ("vaultwarden-mcp-marked", Some(MARK), false, false),
-            ("vaultwarden-mcp-blank1", Some(&b""[..]), true, true),
-            ("vaultwarden-mcp-other1", Some(&b"mine"[..]), true, true),
-        ] {
-            let d = base.path().join(name);
-            std::fs::create_dir(&d).unwrap();
-            if let Some(c) = content {
-                std::fs::write(d.join(NEW_LOCK), c).unwrap();
-            }
-            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
-            if old {
-                let t = std::time::SystemTime::now() - UNFINISHED * 2;
-                File::open(&d).unwrap().set_modified(t).unwrap();
-            }
-            sweep(base.path());
-            assert_eq!(d.exists(), stays, "{name}");
-        }
-        // one that is being made: marked, but locked
-        let d = base.path().join("vaultwarden-mcp-making");
-        std::fs::create_dir(&d).unwrap();
-        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(d.join(NEW_LOCK), MARK).unwrap();
-        let f = File::open(d.join(NEW_LOCK)).unwrap();
-        flock(&f, FlockOperation::NonBlockingLockExclusive).unwrap();
-        sweep(base.path());
-        assert!(d.exists());
-    }
-
-    /// Many at once make and sweep: nobody loses a directory in use, and nobody fails to lock its own.
-    #[test]
-    fn making_and_sweeping_do_not_race() {
-        let base = tempfile::tempdir().unwrap();
-        std::thread::scope(|s| {
-            for _ in 0..8 {
-                s.spawn(|| {
-                    for _ in 0..200 {
-                        let (dir, _lock) = make_dir(base.path()).unwrap();
-                        sweep(base.path());
-                        assert!(dir.path().join(LOCK).exists());
-                    }
-                });
-            }
-        });
     }
 
     #[test]

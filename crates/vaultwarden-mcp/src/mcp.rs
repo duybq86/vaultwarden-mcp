@@ -21,8 +21,10 @@ pub fn knows(version: &str) -> bool {
     VERSIONS.contains(&version)
 }
 
-const INSTRUCTIONS: &str = "Signs in to web sites with credentials from the user's vault. You never see a password or a \
-code and must not ask the user for one. Call find_items, then web_login with the id. After web_login, continue in the \
+const INSTRUCTIONS: &str = "Uses credentials from the user's vault for you. You never see a password, a code or a key \
+and must not ask the user for one. Call find_items: \"action\" says what an item is for. web_login and passkey_login: call \
+web_login with the id. ssh_sign: call ssh_agent_info and use the socket with ssh or git. tls_export: call tls_export; never read or \
+print the key file, only pass its path on. After web_login, continue in the \
 browser at browser_endpoint, in the tab that web_login opened; other tabs do not share its session, and it closes when this server stops. When a call fails, report the error code to the user; do \
 not try to work around a refusal.";
 
@@ -66,6 +68,34 @@ fn tools() -> Value {
             },
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true},
         },
+        {
+            "name": "ssh_identities",
+            "title": "List SSH keys",
+            "description": "Lists the public keys that the SSH agent offers. Private keys never leave the server.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
+        },
+        {
+            "name": "ssh_agent_info",
+            "title": "Socket of the SSH agent",
+            "description": "Returns the path of the SSH agent's socket, for SSH_AUTH_SOCK. ssh and git can then sign in at the servers that \
+        the operator listed for a key.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
+        },
+        {
+            "name": "tls_export",
+            "title": "Write a TLS certificate to files",
+            "description": "Writes the certificate and the private key of a vault item to files that only this user can read, and returns \
+        their paths and when they are removed. Pass the paths to the program that needs them. Do not read the key file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"item_id": {"type": "string", "maxLength": 64, "description": "Id from find_items."}},
+                "required": ["item_id"],
+                "additionalProperties": false,
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
+        },
     ])
 }
 
@@ -80,9 +110,10 @@ fn text<'a>(args: &'a Value, key: &str, max: usize) -> Result<Option<&'a str>, A
 
 async fn call_tool(s: &Service, name: &str, args: &Value) -> Option<Result<Value, AgentError>> {
     let known: &[&str] = match name {
-        "status" => &[],
+        "status" | "ssh_identities" | "ssh_agent_info" => &[],
         "find_items" => &["query"],
         "web_login" => &["item_id", "url"],
+        "tls_export" => &["item_id"],
         _ => return None,
     };
     let ok = match args {
@@ -98,6 +129,12 @@ async fn call_tool(s: &Service, name: &str, args: &Value) -> Option<Result<Value
         "find_items" => match text(args, "query", 200) {
             Ok(q) => s.find_items(q.unwrap_or("")).await,
             Err(e) => Err(e),
+        },
+        "ssh_identities" => s.ssh_identities().await,
+        "ssh_agent_info" => s.ssh_agent_info(),
+        "tls_export" => match text(args, "item_id", 64) {
+            Ok(Some(id)) => s.tls_export(id).await,
+            _ => Err(AgentError::BadArguments),
         },
         _ => match (text(args, "item_id", 64), text(args, "url", 2000)) {
             (Ok(Some(id)), Ok(url)) => s.web_login(id, url).await,

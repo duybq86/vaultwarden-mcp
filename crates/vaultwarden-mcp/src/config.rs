@@ -21,6 +21,8 @@ pub struct Config {
     pub browser: BrowserConfig,
     /// For `vaultwarden-mcp daemon`.
     pub daemon: Option<DaemonConfig>,
+    /// For `ssh_sign` and `tls_export`.
+    pub share: Option<ShareConfig>,
     /// Items an agent may use. Empty: everything is denied.
     #[serde(default)]
     pub allow: Vec<AllowRule>,
@@ -77,6 +79,14 @@ pub struct DaemonConfig {
     pub idle_lock_minutes: u32,
 }
 
+/// Where other programs find what this one makes for them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShareConfig {
+    /// Each run makes a private directory of its own in this one.
+    pub directory: PathBuf,
+}
+
 fn default_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8787))
 }
@@ -107,6 +117,23 @@ pub enum Action {
     WebLogin,
     /// `web_login` with the passkey, and never with the password.
     PasskeyLogin,
+    /// Signatures of the SSH agent, for sign-ins at the servers in `host_keys`.
+    SshSign,
+    /// `tls_export`.
+    TlsExport,
+}
+
+impl Action {
+    /// Its name in the configuration.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::WebLogin => "web_login",
+            Self::PasskeyLogin => "passkey_login",
+            Self::SshSign => "ssh_sign",
+            Self::TlsExport => "tls_export",
+        }
+    }
 }
 
 /// One item and what may be done with it.
@@ -115,6 +142,7 @@ pub enum Action {
 pub struct AllowRule {
     /// Item id (UUID).
     pub item: String,
+    /// Exactly one.
     pub actions: Vec<Action>,
     /// Narrows the addresses of the item to these origins. It can never add one.
     #[serde(default)]
@@ -127,6 +155,9 @@ pub struct AllowRule {
     /// given. With `confine_network` no other private address can be reached, and no loopback or link-local address at all.
     #[serde(default)]
     pub internal: Vec<String>,
+    /// With `ssh_sign`: the public keys of the servers the key may be used at.
+    #[serde(default)]
+    pub host_keys: Vec<String>,
     /// RFC 3339 instant after which the rule is void.
     pub expires: Option<String>,
     /// Uses per run of the server.
@@ -201,9 +232,31 @@ impl Config {
             ));
         }
         for r in &self.allow {
-            if r.actions.contains(&Action::WebLogin) && r.actions.contains(&Action::PasskeyLogin) {
+            let [action] = r.actions[..] else {
+                return Err(ConfigError::Invalid("actions must name exactly one action"));
+            };
+            let web = matches!(action, Action::WebLogin | Action::PasskeyLogin);
+            if !web && !(r.origins.is_empty() && r.load_from.is_empty() && r.internal.is_empty()) {
                 return Err(ConfigError::Invalid(
-                    "a rule allows either web_login or passkey_login, not both",
+                    "origins, load_from and internal are only for web_login and passkey_login",
+                ));
+            }
+            if (action == Action::SshSign) == r.host_keys.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "ssh_sign needs host_keys, and no other action has them",
+                ));
+            }
+            if r.host_keys
+                .iter()
+                .any(|k| crate::ssh::host_key(k).is_none())
+            {
+                return Err(ConfigError::Invalid(
+                    "host_keys must look like \"ssh-ed25519 AAAA...\"; the kinds are ssh-ed25519, ssh-rsa and ecdsa-sha2-nistp256",
+                ));
+            }
+            if !web && self.share.is_none() {
+                return Err(ConfigError::Invalid(
+                    "ssh_sign and tls_export need [share] with a directory",
                 ));
             }
             if let Some(e) = &r.expires
@@ -248,6 +301,13 @@ impl Config {
                 ));
             }
         }
+        if let Some(s) = &self.share
+            && !(s.directory.is_absolute() && crate::share::fits(&s.directory))
+        {
+            return Err(ConfigError::Invalid(
+                "share.directory must be an absolute path with at most 87 characters",
+            ));
+        }
         let mut ids: Vec<String> = self.allow.iter().map(|r| r.item.to_lowercase()).collect();
         ids.sort();
         if ids.windows(2).any(|w| w[0] == w[1]) {
@@ -266,11 +326,20 @@ impl Config {
 }
 
 impl AllowRule {
+    /// The one action of the rule.
+    #[must_use]
+    pub fn allows(&self, action: Action) -> bool {
+        self.actions == [action]
+    }
+
     #[must_use]
     pub fn expired(&self, now: OffsetDateTime) -> bool {
-        self.expires
-            .as_deref()
-            .is_some_and(|e| OffsetDateTime::parse(e, &Rfc3339).map_or(true, |t| t <= now))
+        self.expires.is_some() && self.expiry().is_none_or(|t| t <= now)
+    }
+
+    #[must_use]
+    pub fn expiry(&self) -> Option<OffsetDateTime> {
+        OffsetDateTime::parse(self.expires.as_deref()?, &Rfc3339).ok()
     }
 }
 
@@ -381,6 +450,7 @@ mod tests {
             format!("{BASE}{rule}origins=['https://a.test/path']\n"),
             format!("{BASE}[[allow]]\nitem='a'\nactions=['reveal']\n"),
             format!("{BASE}[[allow]]\nitem='a'\nactions=['web_login', 'passkey_login']\n"),
+            format!("{BASE}[[allow]]\nitem='a'\nactions=[]\n"),
             BASE.replace("master_password_file='/x'\n", ""),
             // choices that no longer exist must not pass silently
             format!("{BASE}[daemon]\n"),
@@ -412,6 +482,30 @@ mod tests {
             let daemon = format!("[daemon]\ntoken_file='/t'\nlisten='0.0.0.0:8787'\nurl='{url}'\n");
             let text = format!("{BASE}confine_network=true\n{daemon}{rule}");
             assert!(Config::parse(&text).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn ssh_and_tls_rules() {
+        const HOST: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti git.test";
+        let share = "[share]\ndirectory='/run/x'\n";
+        let ssh = format!("[[allow]]\nitem='a'\nactions=['ssh_sign']\nhost_keys=['{HOST}']\n");
+        let tls = "[[allow]]\nitem='b'\nactions=['tls_export']\n";
+        let ok = |t: &str| Config::parse(&format!("{BASE}{t}")).is_ok();
+        assert!(ok(&format!("{share}{ssh}{tls}")));
+        for bad in [
+            ssh.clone(),
+            tls.to_owned(),
+            format!("{share}[[allow]]\nitem='a'\nactions=['ssh_sign']\n"),
+            format!("{share}[[allow]]\nitem='a'\nactions=['ssh_sign']\nhost_keys=[]\n"),
+            format!("{share}[[allow]]\nitem='a'\nactions=['ssh_sign']\nhost_keys=['git.test']\n"),
+            format!("{share}{tls}host_keys=['{HOST}']\n"),
+            format!("{share}{tls}origins=['https://a.test']\n"),
+            format!("{share}[[allow]]\nitem='a'\nactions=['web_login']\nhost_keys=['{HOST}']\n"),
+            format!("[share]\ndirectory='x'\n{tls}"),
+            format!("[share]\ndirectory='/{}'\n{tls}", "x".repeat(87)),
+        ] {
+            assert!(!ok(&bad), "{bad}");
         }
     }
 

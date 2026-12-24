@@ -1,11 +1,12 @@
 //! What the tools do, independent of the transport.
 
 use std::collections::HashMap;
-use std::sync::PoisonError;
+use std::sync::{OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::sync::Mutex;
 use url::Url;
 use vwclient::ItemType;
@@ -20,17 +21,26 @@ use crate::guard::Guard;
 use crate::login::Login;
 use crate::origin::Binding;
 use crate::passkey::{self, Authenticator};
+use crate::share::Share;
+use crate::ssh::{self, Key, Refusal, Request, Session};
+use crate::tls::Pair;
 use crate::vault::Vault;
 
 const MAX_FOUND: usize = 50;
+/// How long exported files stay.
+const EXPORT_TIME: time::Duration = time::Duration::HOUR;
 
 pub struct Service {
     cfg: Config,
     vault: Vault,
     /// Address of the agent's browser as agents see it: scheme, host and port.
     endpoint: String,
-    /// Uses per item in this run. Held during a sign-in: one at a time.
-    uses: Mutex<HashMap<String, u32>>,
+    /// Uses per item in this run.
+    uses: std::sync::Mutex<HashMap<String, u32>>,
+    /// Held during a sign-in: one at a time.
+    sign_in: Mutex<()>,
+    /// Set once the program runs, if a rule needs it.
+    share: OnceLock<Share>,
     activity: std::sync::Mutex<Activity>,
 }
 
@@ -68,7 +78,9 @@ impl Service {
             cfg,
             vault,
             endpoint,
-            uses: Mutex::default(),
+            uses: std::sync::Mutex::default(),
+            sign_in: Mutex::default(),
+            share: OnceLock::new(),
             activity: std::sync::Mutex::new(Activity {
                 running: 0,
                 last: Instant::now(),
@@ -117,6 +129,80 @@ impl Service {
         self.vault.lock();
     }
 
+    fn rules(&self, action: Action) -> impl Iterator<Item = &AllowRule> {
+        self.cfg.allow.iter().filter(move |r| r.allows(action))
+    }
+
+    /// Makes the directory for the files of this run, if a rule needs it, and returns the socket for the SSH agent, if a rule
+    /// needs that.
+    ///
+    /// # Errors
+    /// A text for the operator.
+    pub fn open_share(
+        &self,
+    ) -> std::result::Result<Option<std::os::unix::net::UnixListener>, String> {
+        let wants = |a| self.rules(a).next().is_some();
+        let Some(cfg) = &self.cfg.share else {
+            return Ok(None);
+        };
+        if !wants(Action::SshSign) && !wants(Action::TlsExport) {
+            return Ok(None);
+        }
+        let failed = |e: std::io::Error| format!("cannot use share.directory: {e}");
+        let share = Share::open(&cfg.directory).map_err(failed)?;
+        let share = self.share.get_or_init(|| share);
+        if !wants(Action::SshSign) {
+            return Ok(None);
+        }
+        share.socket().map(Some).map_err(failed)
+    }
+
+    /// Removes exported files whose time is over. Never returns.
+    pub async fn expire_files(&self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Some(s) = self.share.get()
+                && s.expire(OffsetDateTime::now_utc()) > 0
+            {
+                eprintln!("{{\"event\":\"exported_files_removed\"}}");
+            }
+        }
+    }
+
+    /// The end of the program: forgets the vault and removes the socket and all files.
+    pub fn close(&self) {
+        self.lock();
+        if let Some(s) = self.share.get() {
+            s.close();
+        }
+    }
+
+    fn uses(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
+        self.uses.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the rule can still be used now.
+    fn usable(&self, rule: &AllowRule) -> Result<()> {
+        if rule.expired(OffsetDateTime::now_utc()) {
+            return Err(AgentError::RuleExpired);
+        }
+        if self.uses().get(&rule.item).copied().unwrap_or(0) >= rule.max_uses {
+            return Err(AgentError::NoUsesLeft);
+        }
+        Ok(())
+    }
+
+    /// Counts one use, or refuses it.
+    fn take_use(&self, rule: &AllowRule) -> Result<()> {
+        let mut uses = self.uses();
+        let used = uses.entry(rule.item.clone()).or_insert(0);
+        if *used >= rule.max_uses {
+            return Err(AgentError::NoUsesLeft);
+        }
+        *used += 1;
+        Ok(())
+    }
+
     /// State of the server, without touching the vault.
     #[must_use]
     pub fn status(&self) -> Value {
@@ -157,7 +243,13 @@ impl Service {
             found.push(json!({
                 "id": i.id,
                 "name": i.name,
-                "type": if i.kind == ItemType::Login { "login" } else { "other" },
+                "type": match i.kind {
+                    ItemType::Login => "login",
+                    ItemType::Note => "note",
+                    ItemType::SshKey => "ssh_key",
+                    _ => "other",
+                },
+                "action": rule.actions.first().map(|a| a.name()),
                 "origins": origins,
                 "has_password": has("password"),
                 "has_totp": has("totp"),
@@ -193,18 +285,13 @@ impl Service {
 
     async fn try_login(&self, id: &str, url: Option<&str>, guard: &Guard) -> Result<Value> {
         let rule = self.cfg.rule(id).ok_or(AgentError::NotAllowed)?;
-        let by_passkey = rule.actions.contains(&Action::PasskeyLogin);
-        if !by_passkey && !rule.actions.contains(&Action::WebLogin) {
+        let by_passkey = rule.allows(Action::PasskeyLogin);
+        if !by_passkey && !rule.allows(Action::WebLogin) {
             return Err(AgentError::NotAllowed);
         }
-        if rule.expired(OffsetDateTime::now_utc()) {
-            return Err(AgentError::RuleExpired);
-        }
-        let mut uses = self.uses.lock().await;
-        let used = uses.entry(rule.item.clone()).or_insert(0);
-        if *used >= rule.max_uses {
-            return Err(AgentError::NoUsesLeft);
-        }
+        self.usable(rule)?;
+        let _one = self.sign_in.lock().await;
+        self.usable(rule)?;
         let item = self.vault.item(id).await?.ok_or(AgentError::NotAllowed)?;
         let binding = Self::binding(rule, &item.uri_rules);
         let start = match url {
@@ -226,7 +313,7 @@ impl Service {
         } else {
             None
         };
-        *used += 1;
+        self.take_use(rule)?;
         let agent = browser::agent_browser(&self.cfg.browser).await?;
         let ua = browser::user_agent(&agent).await;
         let origins = binding.origins();
@@ -290,4 +377,171 @@ impl Service {
                      Continue in that tab: tabs you open yourself do not share its session. The tab closes when this MCP server stops.{token}"),
         }))
     }
+
+    /// Each key with a rule for the SSH agent, or why it cannot be used.
+    async fn ssh_keys(&self) -> Result<Vec<(&AllowRule, Result<Key>)>> {
+        let mut out = Vec::new();
+        for rule in self.rules(Action::SshSign) {
+            let Some(item) = self.vault.item(&rule.item).await? else {
+                continue;
+            };
+            out.push((rule, self.vault.ssh_key(&item)));
+        }
+        Ok(out)
+    }
+
+    /// The public keys of the SSH agent, for `ssh_identities`.
+    ///
+    /// # Errors
+    /// Errors of the vault.
+    pub async fn ssh_identities(&self) -> Result<Value> {
+        let _busy = self.busy();
+        let mut out = Vec::new();
+        for (rule, key) in self.ssh_keys().await? {
+            let line = key.and_then(|k| Ok((k.public_line()?, k.fingerprint())));
+            out.push(match line {
+                Ok((line, fingerprint)) => json!({
+                    "item_id": rule.item,
+                    "public_key": line,
+                    "fingerprint": fingerprint,
+                    "usable": self.usable(rule).is_ok(),
+                }),
+                Err(e) => json!({"item_id": rule.item, "usable": false, "error": e.code()}),
+            });
+        }
+        Ok(json!({"identities": out}))
+    }
+
+    /// Where the socket of the SSH agent is.
+    ///
+    /// # Errors
+    /// [`AgentError::NoSshAgent`].
+    pub fn ssh_agent_info(&self) -> Result<Value> {
+        let no = AgentError::NoSshAgent;
+        self.rules(Action::SshSign).next().ok_or(no)?;
+        let path = self.share.get().and_then(Share::socket_path).ok_or(no)?;
+        Ok(json!({
+            "socket": path,
+            "next": "Set the environment variable SSH_AUTH_SOCK to this path for ssh and git. The agent signs only sign-ins at the \
+                     servers that the operator listed for the key; it does not sign files or commits, and agent forwarding does not work.",
+        }))
+    }
+
+    /// The keys to offer to a client: item id and public key. In a session only those that may be used at its server.
+    pub(crate) async fn ssh_offers(
+        &self,
+        session: Option<&Session>,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        let _busy = self.busy();
+        let keys = self.ssh_keys().await?;
+        Ok(keys
+            .into_iter()
+            .filter(|(r, _)| self.usable(r).is_ok())
+            .filter(|(r, _)| session.is_none_or(|s| lists(r, s)))
+            .filter_map(|(r, k)| Some((r.item.clone(), k.ok()?.blob)))
+            .collect())
+    }
+
+    /// Signs the sign-in of an SSH session, or refuses. Writes one log line either way.
+    pub(crate) async fn ssh_sign(
+        &self,
+        request: &Request<'_>,
+        session: Option<&Session>,
+    ) -> Option<Vec<u8>> {
+        let _busy = self.busy();
+        let mut line =
+            json!({"item": null, "host_key": session.map(|s| ssh::fingerprint(&s.host))});
+        let r = self.try_ssh_sign(request, session, &mut line).await;
+        line["result"] = json!(r.as_ref().map_or_else(|e| e.code(), |_| "signed"));
+        Guard::new().log("ssh_sign", line);
+        r.ok()
+    }
+
+    async fn try_ssh_sign(
+        &self,
+        request: &Request<'_>,
+        session: Option<&Session>,
+        line: &mut Value,
+    ) -> std::result::Result<Vec<u8>, Refusal> {
+        let session = session.ok_or(Refusal::NotBound)?; // no reason to open the vault
+        let keys = self.ssh_keys().await?;
+        let (rule, key) = keys
+            .iter()
+            .filter_map(|(r, k)| Some((r, k.as_ref().ok()?)))
+            .find(|(_, k)| k.blob == request.key)
+            .ok_or(Refusal::NotAllowed)?;
+        line["item"] = json!(rule.item);
+        if !lists(rule, session) {
+            return Err(Refusal::HostNotListed);
+        }
+        let checked = request.check(key, session)?;
+        line["algorithm"] = json!(checked.algorithm());
+        self.usable(rule)?;
+        self.take_use(rule)?;
+        checked
+            .sign()
+            .ok_or(Refusal::Other(AgentError::UnsupportedSshKey))
+    }
+
+    /// Writes the certificate and the key of an item to files.
+    ///
+    /// # Errors
+    /// See [`AgentError`].
+    pub async fn tls_export(&self, id: &str) -> Result<Value> {
+        let _busy = self.busy();
+        let guard = Guard::new();
+        let r = self.try_export(id, &guard).await.map(|v| guard.clean(v));
+        let known = self.cfg.rule(id).map(|r| r.item.as_str());
+        guard.log(
+            "tls_export",
+            json!({"item": known, "result": r.as_ref().map_or_else(|e| e.code(), |_| "written")}),
+        );
+        r
+    }
+
+    async fn try_export(&self, id: &str, guard: &Guard) -> Result<Value> {
+        let rule = self.cfg.rule(id).ok_or(AgentError::NotAllowed)?;
+        if !rule.allows(Action::TlsExport) {
+            return Err(AgentError::NotAllowed);
+        }
+        self.usable(rule)?;
+        let item = self.vault.item(id).await?.ok_or(AgentError::NotAllowed)?;
+        if item.kind != ItemType::Note {
+            return Err(AgentError::BadTlsItem);
+        }
+        let notes = self
+            .vault
+            .secret(&item, "notes", guard)
+            .map_err(|e| match e {
+                AgentError::MissingField => AgentError::BadTlsItem,
+                e => e,
+            })?;
+        let pair = Pair::parse(notes.expose())?;
+        guard.protect(pair.key.as_bytes(), "tls key");
+        let share = self.share.get().ok_or(AgentError::ExportFailed)?;
+        let until = OffsetDateTime::now_utc() + EXPORT_TIME;
+        let until = rule.expiry().map_or(until, |e| e.min(until));
+        let until = until.replace_nanosecond(0).unwrap_or(until);
+        self.usable(rule)?;
+        self.take_use(rule)?;
+        let files = [
+            ("cert.pem", pair.certificates.as_bytes()),
+            ("key.pem", pair.key.as_bytes()),
+        ];
+        let dir = share
+            .write(&files, until)
+            .map_err(|_| AgentError::ExportFailed)?;
+        Ok(json!({
+            "certificate_file": dir.join("cert.pem"),
+            "key_file": dir.join("key.pem"),
+            "removed_at": until.format(&Rfc3339).unwrap_or_default(),
+        }))
+    }
+}
+
+/// Whether the rule lists the server of the session.
+fn lists(rule: &AllowRule, session: &Session) -> bool {
+    rule.host_keys
+        .iter()
+        .any(|k| ssh::host_key(k).as_ref() == Some(&session.host))
 }

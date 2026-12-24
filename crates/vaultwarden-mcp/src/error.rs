@@ -56,6 +56,18 @@ pub enum AgentError {
     NoPasskeyRequest,
     #[error("the site did not accept the passkey; it was not tried again")]
     PasskeyRejected,
+    #[error(
+        "the item holds no SSH key that can be used: only Ed25519 and RSA from 2048 bits, in OpenSSH format without a passphrase"
+    )]
+    UnsupportedSshKey,
+    #[error("the configuration has no rule for an SSH key, so there is no SSH agent")]
+    NoSshAgent,
+    #[error(
+        "the item is not a secure note with a certificate, its chain and its one private key in PEM format, in this order"
+    )]
+    BadTlsItem,
+    #[error("the files could not be written")]
+    ExportFailed,
     #[error("the sign-in did not finish in time")]
     Timeout,
     #[error("the page could not be opened")]
@@ -100,6 +112,10 @@ impl AgentError {
             Self::UnsupportedPasskey => "unsupported_passkey",
             Self::NoPasskeyRequest => "no_passkey_request",
             Self::PasskeyRejected => "passkey_rejected",
+            Self::UnsupportedSshKey => "unsupported_ssh_key",
+            Self::NoSshAgent => "no_ssh_agent",
+            Self::BadTlsItem => "bad_tls_item",
+            Self::ExportFailed => "export_failed",
             Self::Timeout => "timeout",
             Self::NavigationFailed => "navigation_failed",
             Self::BrowserUnavailable => "browser_unavailable",

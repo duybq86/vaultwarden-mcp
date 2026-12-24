@@ -418,6 +418,15 @@ impl Server {
         self.child.wait().await.unwrap();
     }
 
+    /// Sends a signal and waits for a clean end.
+    pub async fn signal(&mut self, name: &str) {
+        let pid = self.child.id().unwrap().to_string();
+        let st = Command::new("kill").args(["-s", name, &pid]).status().await;
+        assert!(st.unwrap().success());
+        let end = tokio::time::timeout(Duration::from_secs(10), self.child.wait()).await;
+        assert!(end.expect("in time").unwrap().success());
+    }
+
     /// Runs the program again in the same place, with nothing to do: `check` or `serve`.
     pub async fn run_again(&self, command: &str) {
         let st = Command::new(env!("CARGO_BIN_EXE_vaultwarden-mcp"))
@@ -479,7 +488,15 @@ impl Server {
             .unwrap();
         let st = self.child.wait().await.unwrap();
         let left = Self::profiles_in(self.dir.path());
-        let processes = Self::processes_in(self.dir.path());
+        // Killed processes end when the kernel gets to it; the server does not wait for that.
+        let mut processes = Self::processes_in(self.dir.path());
+        for _ in 0..100 {
+            if processes == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            processes = Self::processes_in(self.dir.path());
+        }
         assert!(st.success(), "exit {st}: {log}");
         assert_eq!(processes, 0, "the private browser outlived the server");
         assert!(
