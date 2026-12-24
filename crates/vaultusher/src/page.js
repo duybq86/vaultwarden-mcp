@@ -33,7 +33,26 @@ function (op, rules, value) {
       ? users.filter((e) => e.compareDocumentPosition(passwords[0]) & Node.DOCUMENT_POSITION_FOLLOWING).pop()
       : undefined);
 
-  const pick = { username: user, password: passwords[0], otp: otps[0] };
+  // A button or link that starts a sign-in with a passkey, by its words. Short texts only: a paragraph that mentions
+  // passkeys is no button.
+  const label = (e) =>
+    [e.textContent, ...["value", "aria-label", "title", "id", "name"].map((n) => attr(e, n))]
+      .map((t) => (t || "").replace(/[\s_-]+/g, " ").trim())
+      .filter((t) => t.length < 80)
+      .join(" | ")
+      .toLowerCase();
+  const passkeys = all(document, "button, a[href], [role=button], input[type=button], input[type=submit]").filter((e) => {
+    const l = label(e);
+    return (
+      /pass ?key|web ?authn|fido2?\b|security key/.test(l) &&
+      !/creat|\badd\b|regist|enrol|set ?up|manage|delete|remove|learn|what|about|help/.test(l) &&
+      usable(e)
+    );
+  });
+
+  const offers = passkeys.some((e) => /\b(sign|log|use|with|continue|verify|unlock)\b/.test(label(e)));
+
+  const pick = { username: user, password: passwords[0], otp: otps[0], passkey: passkeys[0] };
   const buttonOf = (e) => {
     const root = e.form || e.closest("[role=form], dialog, main, section") || document.body;
     const b = all(root, "button, input[type=submit], input[type=image]").filter(usable);
@@ -87,11 +106,15 @@ function (op, rules, value) {
       user: !!user,
       passwords: passwords.length,
       otps: otps.length,
+      passkey: passkeys.length > 0,
+      offers,
+      // the button that was pressed is still there: the same page still asks for the passkey
+      waiting: !!globalThis.vaultusherPressed?.isConnected && usable(globalThis.vaultusherPressed),
       marked: globalThis.vaultusherMark || 0,
     };
   }
   const what = op.split(":")[1];
-  const secret = what !== "username";
+  const secret = what === "password" || what === "otp";
   const e = pick[what];
   if (!e) return here() ? "gone" : "origin";
   if (op.startsWith("fill:")) {
@@ -109,7 +132,7 @@ function (op, rules, value) {
     const no = refusal(e, secret);
     if (no) return no;
     globalThis.vaultusherMark = (globalThis.vaultusherMark || 0) + 1;
-    const b = buttonOf(e);
+    const b = what === "passkey" ? (globalThis.vaultusherPressed = e) : buttonOf(e);
     if (b) b.click();
     else if (e.form) e.form.requestSubmit ? HTMLFormElement.prototype.requestSubmit.call(e.form) : 0;
     else {

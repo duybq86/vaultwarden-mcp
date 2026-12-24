@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex;
-use vwclient::{Client, Config as ClientConfig, Credentials, Error, ItemInfo, ItemRef, Secret};
+use vwclient::{
+    Client, Config as ClientConfig, Credentials, Error, ItemInfo, ItemRef, Passkey, Secret,
+};
 
 use crate::config::{VaultConfig, read_checked, read_secret};
 use crate::error::{AgentError, Result};
@@ -168,6 +170,26 @@ impl Vault {
         let v = self.client.resolve(item, field).map_err(map)?;
         guard.protect(v.expose(), &format!("{}:{field}", item.id));
         Ok(v)
+    }
+
+    /// Decrypts the passkeys and registers the private keys with the guard before returning them.
+    ///
+    /// # Errors
+    /// [`AgentError::NoPasskey`], [`AgentError::BadVaultData`].
+    pub fn passkeys(&self, item: &ItemRef, guard: &Guard) -> Result<Vec<Passkey>> {
+        let keys = self.client.passkeys(item).map_err(|e| match e {
+            Error::NotFound => AgentError::NoPasskey,
+            e => map(e),
+        })?;
+        for k in &keys {
+            guard.protect(k.key_value.expose(), &format!("{}:passkey", item.id));
+            // the same key as the browser gets it
+            guard.protect(
+                &crate::passkey::private_key(k)?,
+                &format!("{}:passkey", item.id),
+            );
+        }
+        Ok(keys)
     }
 
     /// The user name: filled into the form, but not treated as a secret.

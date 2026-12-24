@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -47,6 +47,10 @@ pub async fn agent_browser(cfg: &BrowserConfig) -> Result<Cdp> {
 
 const PREFIX: &str = "vaultusher-";
 const LOCK: &str = "lock";
+/// Its name until it is locked and complete.
+const NEW_LOCK: &str = "lock.new";
+/// Making a directory takes milliseconds. One that is unfinished for this long was given up.
+const UNFINISHED: Duration = Duration::from_secs(600);
 const PROFILE: &str = "profile";
 /// The content of the lock file. It tells our directories from others that happen to have the same name.
 const MARK: &[u8] = b"private browser of vaultusher\n";
@@ -132,7 +136,7 @@ fn make_dir(base: &Path) -> std::io::Result<(tempfile::TempDir, File)> {
         .prefix(PREFIX)
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(base)?;
-    let new = dir.path().join("lock.new");
+    let new = dir.path().join(NEW_LOCK);
     let mut lock = File::create_new(&new)?;
     flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
     lock.write_all(MARK)?;
@@ -140,41 +144,89 @@ fn make_dir(base: &Path) -> std::io::Result<(tempfile::TempDir, File)> {
     Ok((dir, lock))
 }
 
-/// Whether a directory was made by [`make_dir`] and nobody uses it any more. The returned file holds its lock.
-fn abandoned(dir: &Path) -> Option<File> {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-    let me = rustix::process::geteuid().as_raw();
-    let m = std::fs::symlink_metadata(dir).ok()?;
-    if !m.is_dir() || m.uid() != me || m.mode() & 0o077 != 0 {
-        return None;
+/// Removes an empty directory that [`make_dir`] could not fill because the process was killed. Emptiness cannot prove whose
+/// it is, but nothing is lost with it. The age keeps this away from one that is being made right now.
+fn sweep_empty(dir: &Path) {
+    let old = |m: &std::fs::Metadata| {
+        m.modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|t| t > UNFINISHED)
+    };
+    let random = dir
+        .file_name()
+        .and_then(|n| n.to_str()?.strip_prefix(PREFIX))
+        .is_some_and(|r| r.len() == 6 && r.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if random && ours(dir).as_ref().is_some_and(old) {
+        let _ = std::fs::remove_dir(dir); // fails if there is anything in it
     }
+}
+
+/// The metadata of a private directory of this user.
+fn ours(dir: &Path) -> Option<std::fs::Metadata> {
+    use std::os::unix::fs::MetadataExt as _;
+    let me = rustix::process::geteuid().as_raw();
+    std::fs::symlink_metadata(dir)
+        .ok()
+        .filter(|m| m.is_dir() && m.uid() == me && m.mode() & 0o077 == 0)
+}
+
+/// Whether a directory was made by [`make_dir`] and nobody uses it any more. `name` is the name of the lock file. The returned
+/// file holds its lock.
+fn abandoned(dir: &Path, name: &str) -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    ours(dir)?;
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
-        .open(dir.join(LOCK))
+        .open(dir.join(name))
         .ok()?;
     if !lock.metadata().ok()?.is_file() {
         return None;
     }
-    flock(&lock, FlockOperation::NonBlockingLockExclusive).ok()?;
     let mut mark = Vec::new();
     (&lock)
         .take(MARK.len() as u64 + 1)
         .read_to_end(&mut mark)
         .ok()?;
+    if mark != MARK {
+        return None;
+    }
+    // Only now: a file without the mark may be one that its maker is about to lock.
+    flock(&lock, FlockOperation::NonBlockingLockExclusive).ok()?;
     let only_ours = std::fs::read_dir(dir)
         .ok()?
-        .all(|e| e.is_ok_and(|e| [LOCK, PROFILE].iter().any(|n| e.file_name() == *n)));
-    (mark == MARK && only_ours).then_some(lock)
+        .all(|e| e.is_ok_and(|e| [name, PROFILE].iter().any(|n| e.file_name() == *n)));
+    only_ours.then_some(lock)
+}
+
+/// The profile of a private browser: empty but for one preference, which stops the browser from fetching pages ahead of time.
+/// Such requests (speculation rules) go past the network gate, with whatever a page puts into the address, and the page
+/// they bring can then be shown without a request. 2 means never. Command line switches for the same had no effect. A policy
+/// of the machine wins over this value: see [`never_fetches_ahead`].
+fn make_profile(dir: &Path) -> std::io::Result<PathBuf> {
+    let profile = dir.join(PROFILE);
+    std::fs::create_dir_all(profile.join("Default"))?;
+    std::fs::write(
+        profile.join("Default/Preferences"),
+        r#"{"net":{"network_prediction_options":2}}"#,
+    )?;
+    Ok(profile)
 }
 
 /// Removes directories of private browsers whose Vaultusher was killed before it could do so.
 pub fn sweep(base: &Path) {
     for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
-        if e.file_name().to_string_lossy().starts_with(PREFIX)
-            && let Some(_lock) = abandoned(&e.path())
-        {
-            let _ = std::fs::remove_dir_all(e.path());
+        if !e.file_name().to_string_lossy().starts_with(PREFIX) {
+            continue;
+        }
+        let dir = e.path();
+        // The mark is written under the lock. So a file that has it and is not locked belongs to a dead process, also under
+        // its first name.
+        if let Some(_lock) = [LOCK, NEW_LOCK].iter().find_map(|n| abandoned(&dir, n)) {
+            let _ = std::fs::remove_dir_all(&dir);
+        } else {
+            sweep_empty(&dir);
         }
     }
 }
@@ -212,7 +264,7 @@ impl Private {
     /// Starts it with the user agent of the agent's browser, since some sites tie a session to it.
     ///
     /// # Errors
-    /// [`AgentError::BrowserUnavailable`].
+    /// [`AgentError::BrowserUnavailable`], or [`AgentError::UnsafeBrowser`] when it may fetch pages ahead of time.
     pub async fn launch(cfg: &BrowserConfig, user_agent: &str) -> Result<Private> {
         use command_fds::{CommandFdExt as _, FdMapping};
         use rustix::pipe::{PipeFlags, pipe_with};
@@ -222,6 +274,7 @@ impl Private {
         let base = std::env::temp_dir();
         sweep(&base);
         let (dir, lock) = make_dir(&base).map_err(|_| gone)?;
+        let profile = make_profile(dir.path()).map_err(|_| gone)?;
         let (child_in, our_out) = pipe_with(PipeFlags::CLOEXEC).map_err(|_| gone)?;
         let (our_in, child_out) = pipe_with(PipeFlags::CLOEXEC).map_err(|_| gone)?;
         let mut cmd = Command::new(&cfg.executable);
@@ -232,18 +285,24 @@ impl Private {
                     .filter_map(|n| Some((n, std::env::var_os(n)?))),
             )
             .arg("--remote-debugging-pipe")
-            .arg(format!(
-                "--user-data-dir={}",
-                dir.path().join(PROFILE).display()
-            ))
+            .arg(format!("--user-data-dir={}", profile.display()))
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-background-networking",
+                // a page from that cache would come back without a request, and so past the network gate
+                "--disable-back-forward-cache",
                 "--disable-breakpad",
                 "--disable-component-update",
                 "--disable-extensions",
                 "--disable-sync",
+                // The answer "103 Early Hints" makes Chrome fetch any address past the network gate. It does so for HTTP/2
+                // and HTTP/3 only, unless the first of these features is on. The second one stops `<link rel=prerender>`,
+                // which ignores the preference in `make_profile`.
+                "--disable-http2",
+                "--disable-quic",
+                "--disable-features=EnableEarlyHintsOnHttp11",
+                "--enable-features=NoStatePrefetchHoldback",
                 "--password-store=basic",
                 "--use-mock-keychain",
                 // http and https connect directly. Everything else, which is WebSockets, goes to a port where nothing
@@ -282,12 +341,44 @@ impl Private {
             pipe::Receiver::from_owned_fd(our_in).map_err(|_| gone)?,
         );
         let context = new_context(&cdp).await.map_err(|_| gone)?;
+        if !never_fetches_ahead(&cdp).await {
+            return Err(AgentError::UnsafeBrowser);
+        }
         Ok(Private {
             cdp,
             context,
             _process: process,
         })
     }
+}
+
+/// Asks the browser whether the preference of [`make_profile`] is in effect. Only its settings pages can tell the value that
+/// counts after policies; this one is the smallest. No answer counts as a no.
+async fn never_fetches_ahead(cdp: &Cdp) -> bool {
+    let ask = async {
+        let page = Page::open(cdp, None).await?;
+        page.navigate("chrome://settings/strings.m.js").await?;
+        let mut value = Value::Null;
+        for _ in 0..200 {
+            let r = page
+                .call(
+                    "Runtime.evaluate",
+                    json!({"awaitPromise": true, "returnByValue": true, "expression":
+                        "globalThis.chrome?.settingsPrivate?.getPref('net.network_prediction_options').then(p => p.value)"}),
+                )
+                .await;
+            // fails, or gives nothing, while the page is still on its way
+            value = r.map_or(Value::Null, |r| r["result"]["value"].clone());
+            if !value.is_null() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cdp.call(None, "Target.closeTarget", json!({"targetId": page.target}))
+            .await?;
+        Ok::<_, AgentError>(value == json!(2))
+    };
+    ask.await.unwrap_or(false)
 }
 
 /// The user agent string of a browser.
@@ -347,14 +438,14 @@ fn session_cookies(all: &Value, binding: &Binding, guard: &Guard) -> Vec<Value> 
 /// browser already has nor reaches other tabs. Only cookies move. The tab opens at `at`, an address that was known before
 /// the secret was used.
 ///
-/// The context lives as long as the connection `to`. Keep the connection for as long as the session is wanted, and drop it
-/// to remove the session.
+/// The context lives as long as the connection `to`. On success a task keeps the connection until the last tab of the
+/// context is closed; otherwise it ends here.
 ///
 /// # Errors
 /// [`AgentError::SessionNotTransferred`], or see [`Cdp::call`].
 pub async fn hand_over(
     private: &Private,
-    to: &Cdp,
+    to: Cdp,
     at: &Url,
     start: &Url,
     binding: &Binding,
@@ -372,20 +463,42 @@ pub async fn hand_over(
     if cookies.is_empty() {
         return Err(AgentError::SessionNotTransferred);
     }
-    let context = new_context(to).await?;
+    let context = new_context(&to).await?;
     to.call(
         None,
         "Storage.setCookies",
         json!({"cookies": cookies, "browserContextId": context}),
     )
     .await?;
-    let page = Page::open(to, Some(&context)).await?;
+    let page = Page::open(&to, Some(&context)).await?;
     page.navigate(at.as_str()).await?;
     if still_signed_out(&page, binding, start).await? {
         return Err(AgentError::SessionNotTransferred);
     }
     page.detach().await;
-    Ok(page.target)
+    let target = page.target;
+    tokio::spawn(keep(to, context));
+    Ok(target)
+}
+
+/// Holds the connection while the context has a tab. The agent may open more tabs in it and close the first one.
+async fn keep(cdp: Cdp, context: String) {
+    let discover = json!({"discover": true, "filter": [{"type": "page"}]});
+    if cdp
+        .call(None, "Target.setDiscoverTargets", discover)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    while let Ok(t) = cdp.call(None, "Target.getTargets", json!({})).await {
+        let tabs = t["targetInfos"].as_array();
+        let open = |t: &Value| t["type"] == "page" && t["browserContextId"] == json!(context);
+        if !tabs.is_some_and(|t| t.iter().any(open)) {
+            return;
+        }
+        cdp.tab_closed().await;
+    }
 }
 
 #[cfg(test)]
@@ -473,6 +586,42 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, want);
+    }
+
+    #[test]
+    fn sweeps_unfinished_directories_only_when_sure() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = tempfile::tempdir().unwrap();
+        for (name, content, old, stays) in [
+            ("vaultusher-empty1", None, true, false),
+            ("vaultusher-fresh1", None, false, true),
+            ("vaultusher-my-own-name", None, true, true),
+            ("vaultusher-marked", Some(MARK), false, false),
+            ("vaultusher-blank1", Some(&b""[..]), true, true),
+            ("vaultusher-other1", Some(&b"mine"[..]), true, true),
+        ] {
+            let d = base.path().join(name);
+            std::fs::create_dir(&d).unwrap();
+            if let Some(c) = content {
+                std::fs::write(d.join(NEW_LOCK), c).unwrap();
+            }
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            if old {
+                let t = std::time::SystemTime::now() - UNFINISHED * 2;
+                File::open(&d).unwrap().set_modified(t).unwrap();
+            }
+            sweep(base.path());
+            assert_eq!(d.exists(), stays, "{name}");
+        }
+        // one that is being made: marked, but locked
+        let d = base.path().join("vaultusher-making");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(d.join(NEW_LOCK), MARK).unwrap();
+        let f = File::open(d.join(NEW_LOCK)).unwrap();
+        flock(&f, FlockOperation::NonBlockingLockExclusive).unwrap();
+        sweep(base.path());
+        assert!(d.exists());
     }
 
     /// Many at once make and sweep: nobody loses a directory in use, and nobody fails to lock its own.

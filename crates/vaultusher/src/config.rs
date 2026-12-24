@@ -73,7 +73,10 @@ impl BrowserConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    /// `web_login` with the password and, if the site asks, the one-time code.
     WebLogin,
+    /// `web_login` with the passkey, and never with the password.
+    PasskeyLogin,
 }
 
 /// One item and what may be done with it.
@@ -160,6 +163,11 @@ impl Config {
             ));
         }
         for r in &self.allow {
+            if r.actions.contains(&Action::WebLogin) && r.actions.contains(&Action::PasskeyLogin) {
+                return Err(ConfigError::Invalid(
+                    "a rule allows either web_login or passkey_login, not both",
+                ));
+            }
             if let Some(e) = &r.expires
                 && OffsetDateTime::parse(e, &Rfc3339).is_err()
             {
@@ -299,6 +307,7 @@ mod tests {
             format!("{BASE}{rule}expires='tomorrow'\n"),
             format!("{BASE}{rule}origins=['https://a.test/path']\n"),
             format!("{BASE}[[allow]]\nitem='a'\nactions=['reveal']\n"),
+            format!("{BASE}[[allow]]\nitem='a'\nactions=['web_login', 'passkey_login']\n"),
             BASE.replace("master_password_file='/x'\n", ""),
             // choices that no longer exist must not pass silently
             format!("{BASE}mode='shared'\n"),

@@ -13,6 +13,7 @@ unsafe_code = "forbid"
 [dependencies]
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "pkcs8"] }
 scrub = { path = "../scrub" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -33,5 +34,10 @@ command-fds = { version = "0.3", features = ["tokio"] }
 rustix = { version = "1", features = ["fs", "pipe", "process"] }
 
 [dev-dependencies]
+bytes = "1"
+h2 = "0.4"
+http = "1"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+rcgen = "0.14"
+tokio-rustls = "0.26"
 vwclient = { path = "../vwclient", features = ["testkit"] }

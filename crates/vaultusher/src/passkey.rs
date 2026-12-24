@@ -1,13 +1,20 @@
-//! Turns a passkey stored in a login item into a credential for the virtual authenticator of the DevTools protocol.
-//! Experimental: covered by a test, not reachable from any MCP tool. See `docs/design.md`.
+//! Passkeys stored in a login item, used through the virtual authenticator of the DevTools protocol. See `docs/design.md`.
+
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use p256::SecretKey;
+use p256::pkcs8::DecodePrivateKey as _;
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use url::Url;
 use vwclient::Passkey;
 use zeroize::Zeroizing;
 
+use crate::cdp::{Cdp, Page};
 use crate::error::{AgentError, Result};
+use crate::origin::Binding;
 
 fn from_b64url(s: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let end = s.iter().rposition(|c| *c != b'=').map_or(0, |i| i + 1);
@@ -36,21 +43,44 @@ fn credential_id(s: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-/// The `credential` argument of `WebAuthn.addCredential`. It holds the private key: do not log it.
+/// The private key as PKCS#8, unchecked.
+pub(crate) fn private_key(p: &Passkey) -> Result<Zeroizing<Vec<u8>>> {
+    from_b64url(p.key_value.expose())
+}
+
+/// The passkey of an item that may be used at its addresses.
 ///
 /// # Errors
-/// [`AgentError::BadVaultData`] for a key type other than ECDSA P-256 or a malformed field.
-pub fn to_cdp(p: &Passkey) -> Result<Value> {
-    if p.key_algorithm != "ECDSA" || p.key_curve != "P-256" {
-        return Err(AgentError::BadVaultData);
+/// [`AgentError::PasskeyMismatch`] when none belongs to one of the addresses. [`AgentError::UnsupportedPasskey`] for
+/// another kind of key, for one that counts its uses (the new count would have to go back into the vault, which is read
+/// only here), and when it is not clear which one to use.
+pub fn choose(keys: Vec<Passkey>, binding: &Binding) -> Result<Passkey> {
+    let mut keys = keys.into_iter().filter(|k| binding.matches_rp(&k.rp_id));
+    let key = keys.next().ok_or(AgentError::PasskeyMismatch)?;
+    if keys.next().is_some()
+        || key.key_algorithm != "ECDSA"
+        || key.key_curve != "P-256"
+        || key.counter != 0
+        || SecretKey::from_pkcs8_der(&private_key(&key)?).is_err()
+    {
+        return Err(AgentError::UnsupportedPasskey);
     }
-    let key = from_b64url(p.key_value.expose())?;
+    Ok(key)
+}
+
+/// The `credential` argument of `WebAuthn.addCredential`. It holds the private key: do not log it.
+fn to_cdp(p: &Passkey) -> Result<Value> {
     let mut c = json!({
         "credentialId": STANDARD.encode(credential_id(&p.credential_id)?),
         "isResidentCredential": p.discoverable,
         "rpId": p.rp_id,
-        "privateKey": STANDARD.encode(&*key),
-        "signCount": p.counter,
+        "privateKey": STANDARD.encode(&*private_key(p)?),
+        // Does not count: every signature carries 0, as those of Bitwarden clients do. A higher number would make a strict
+        // site refuse the next sign-in with the same passkey.
+        "signCount": -1,
+        // What Bitwarden clients declare for a synced passkey. A site may refuse a change.
+        "backupEligibility": true,
+        "backupState": true,
     });
     if !p.user_handle.is_empty() {
         c["userHandle"] = json!(STANDARD.encode(&*from_b64url(p.user_handle.as_bytes())?));
@@ -58,9 +88,263 @@ pub fn to_cdp(p: &Passkey) -> Result<Value> {
     Ok(c)
 }
 
+/// How many reported signatures are let through. One sign-in gives one report or two (see [`Cdp::signatures`]), and the two
+/// cases look the same. So a page that is quick enough can get a second signature out. This limits the requests the gate sees; it
+/// does not limit how often the authenticator signs.
+const SIGNATURES: u64 = 2;
+const SETTLE: Duration = Duration::from_millis(20);
+
+/// The virtual authenticator of one tab of the private browser. Whoever can speak to that browser can read the key back, so
+/// it must never be a browser that others can reach.
+///
+/// While the key is in, the authenticator signs whatever the tab asks for, without a question. So the network gate reports
+/// every request here before it lets it go: the key is taken out before a page outside the rules can load, and before
+/// anything can be sent after a signature.
+pub struct Authenticator<'a> {
+    cdp: &'a Cdp,
+    page: &'a Page<'a>,
+    binding: &'a Binding,
+    key: &'a Passkey,
+    id: Value,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    loaded: bool,
+    removed: bool,
+    /// Top documents requested so far, and the number of loaded documents when the last one was requested.
+    requested: u64,
+    commits: u64,
+}
+
+/// A moment in the life of a tab. A key may go in only if the document that was looked at is still there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Moment {
+    requested: u64,
+    commits: u64,
+}
+
+impl<'a> Authenticator<'a> {
+    /// Adds an empty authenticator. Many sites offer passkeys only when the browser has one.
+    ///
+    /// # Errors
+    /// See [`Page::call`].
+    pub async fn add(
+        cdp: &'a Cdp,
+        page: &'a Page<'a>,
+        binding: &'a Binding,
+        key: &'a Passkey,
+    ) -> Result<Self> {
+        // A document that a service worker answers would not pass the gate. The setting works only with this domain on.
+        page.call(
+            "Network.enable",
+            json!({"maxTotalBufferSize": 0, "maxResourceBufferSize": 0}),
+        )
+        .await?;
+        page.call("Network.setBypassServiceWorker", json!({"bypass": true}))
+            .await?;
+        page.call("WebAuthn.enable", json!({})).await?;
+        let a = page
+            .call(
+                "WebAuthn.addVirtualAuthenticator",
+                json!({"options": {"protocol": "ctap2", "transport": "internal", "hasResidentKey": true,
+                    "hasUserVerification": true, "isUserVerified": true, "automaticPresenceSimulation": true}}),
+            )
+            .await?;
+        Ok(Authenticator {
+            cdp,
+            page,
+            binding,
+            key,
+            id: a["authenticatorId"].clone(),
+            state: Mutex::default(),
+        })
+    }
+
+    /// Its id in the DevTools protocol.
+    #[must_use]
+    pub fn id(&self) -> &Value {
+        &self.id
+    }
+
+    /// Whether a page at this address may ask for the key.
+    #[must_use]
+    pub fn may_ask(&self, page: &Url) -> bool {
+        self.binding.allows_passkey(page, &self.key.rp_id)
+    }
+
+    /// Take this before looking at the page.
+    pub async fn moment(&self) -> Moment {
+        Moment {
+            requested: self.state.lock().await.requested,
+            commits: self.cdp.commits(),
+        }
+    }
+
+    /// Puts the key in, unless the tab got or asked for another document since `seen`, or is waiting for one. Returns whether
+    /// the key is in. From then on it signs whatever the page asks for.
+    ///
+    /// # Errors
+    /// [`AgentError::BadVaultData`], or see [`Page::call`].
+    pub async fn load(&self, seen: Moment) -> Result<bool> {
+        let mut st = self.state.lock().await; // the gate waits: no document gets through meanwhile
+        if st.loaded {
+            return Ok(true);
+        }
+        let now = Moment {
+            requested: st.requested,
+            commits: self.cdp.commits(),
+        };
+        if st.removed || now != seen || (st.requested > 0 && st.commits == now.commits) {
+            return Ok(false);
+        }
+        st.loaded = true; // also when the answer is an error: the key may be in
+        self.page
+            .call(
+                "WebAuthn.addCredential",
+                json!({"authenticatorId": self.id, "credential": to_cdp(self.key)?}),
+            )
+            .await?;
+        Ok(true)
+    }
+
+    /// The gate calls this for every request and every document it is about to let go, and waits for the answer. `document` is
+    /// the address if it is for the tab itself, `request` tells a request from its answer.
+    ///
+    /// # Errors
+    /// [`AgentError::RequestBlocked`] after more than [`SIGNATURES`]: then none of them may leave. Any other error
+    /// means that the key may still be in.
+    pub async fn before(&self, document: Option<&Url>, request: bool) -> Result<()> {
+        let mut st = self.state.lock().await;
+        if self.cdp.signatures() > 0 {
+            self.take_out(&mut st, true).await?;
+        } else if st.loaded && document.is_some_and(|u| !self.may_ask(u)) {
+            self.take_out(&mut st, false).await?;
+        }
+        // The key is out now, so this number is final.
+        if self.cdp.signatures() > SIGNATURES {
+            return Err(AgentError::RequestBlocked);
+        }
+        if document.is_some() && request {
+            st.requested += 1;
+            st.commits = self.cdp.commits();
+        }
+        Ok(())
+    }
+
+    /// Removes the key, and for good also the authenticator: a signed-in site could otherwise create a new passkey in it.
+    async fn take_out(&self, st: &mut State, for_good: bool) -> Result<()> {
+        if st.removed || !(for_good || st.loaded) {
+            return Ok(());
+        }
+        if self.cdp.signatures() == 1 {
+            // It may have been the try before the signature, which follows at once.
+            tokio::time::sleep(SETTLE).await;
+        }
+        let id = json!({"authenticatorId": self.id});
+        if st.loaded {
+            self.page
+                .call("WebAuthn.clearCredentials", id.clone())
+                .await?;
+            st.loaded = false;
+            // Chrome does not report a signature that ends while its authenticator is being removed. So the empty
+            // authenticator stays for a moment, and the number of signatures is final after that.
+            tokio::time::sleep(SETTLE).await;
+        }
+        if for_good {
+            self.page
+                .call("WebAuthn.removeVirtualAuthenticator", id)
+                .await?;
+            st.removed = true;
+        }
+        Ok(())
+    }
+
+    /// Waits for a signature.
+    pub async fn signed(&self) {
+        self.cdp.signed().await;
+    }
+
+    /// Removes the authenticator and the key in it, if that has not happened yet.
+    ///
+    /// # Errors
+    /// See [`Page::call`].
+    pub async fn remove(&self) -> Result<()> {
+        let mut st = self.state.lock().await;
+        self.take_out(&mut st, true).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A valid key: the number 7.
+    fn der() -> Vec<u8> {
+        use p256::pkcs8::EncodePrivateKey as _;
+        let mut n = [0u8; 32];
+        n[31] = 7;
+        let k = SecretKey::from_slice(&n).unwrap();
+        k.to_pkcs8_der().unwrap().as_bytes().to_vec()
+    }
+
+    fn key(rp: &str) -> Passkey {
+        Passkey {
+            rp_id: rp.into(),
+            credential_id: "00112233-4455-6677-8899-aabbccddeeff".into(),
+            key_algorithm: "ECDSA".into(),
+            key_curve: "P-256".into(),
+            key_value: URL_SAFE_NO_PAD.encode(der()).into_bytes().into(),
+            user_handle: String::new(),
+            counter: 0,
+            discoverable: true,
+        }
+    }
+
+    fn with(f: fn(&mut Vec<u8>)) -> vwclient::Secret {
+        let mut d = der();
+        f(&mut d);
+        URL_SAFE_NO_PAD.encode(d).into_bytes().into()
+    }
+
+    #[test]
+    fn chooses_only_a_clear_and_supported_key() {
+        let uri = vwclient::ItemUri {
+            uri: "https://login.a.test".into(),
+            match_type: vwclient::UriMatch::Default,
+        };
+        let b = Binding::new(&[uri], &[]);
+        let pick = |k: Vec<Passkey>| choose(k, &b).map(|k| k.rp_id);
+        assert_eq!(pick(vec![key("b.test"), key("a.test")]).unwrap(), "a.test");
+        assert_eq!(
+            pick(vec![key("b.test")]).unwrap_err(),
+            AgentError::PasskeyMismatch
+        );
+        let changed = |f: fn(&mut Passkey)| {
+            let mut k = key("a.test");
+            f(&mut k);
+            vec![k]
+        };
+        for bad in [
+            vec![key("a.test"), key("login.a.test")],
+            changed(|k| k.counter = 1),
+            changed(|k| k.key_curve = "P-384".into()),
+            changed(|k| k.key_algorithm = "ML-DSA".into()),
+            changed(|k| k.key_value = b"AAAA".to_vec().into()),
+            changed(|k| k.key_value = with(|d| d.truncate(d.len() - 1))),
+            changed(|k| k.key_value = with(|d| d.push(0))),
+            // the right curve only as a text somewhere inside
+            changed(|k| {
+                k.key_value = with(|d| {
+                    let oid = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+                    *d = [&[0x04, 0x0a][..], &oid].concat();
+                });
+            }),
+        ] {
+            assert_eq!(pick(bad).unwrap_err(), AgentError::UnsupportedPasskey);
+        }
+    }
 
     #[test]
     fn credential_ids() {

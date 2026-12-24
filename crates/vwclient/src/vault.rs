@@ -487,7 +487,10 @@ impl Client {
                     decrypt_opt(key, f.key_value.as_deref())?.unwrap_or_default(),
                 ),
                 user_handle: text(&f.user_handle)?,
-                counter: text(&f.counter)?.parse().unwrap_or(0),
+                // missing or unreadable: nobody knows whether this key counts its uses
+                counter: text(&f.counter)?
+                    .parse()
+                    .map_err(|_| Error::Decrypt("passkey counter"))?,
                 discoverable: text(&f.discoverable)?.eq_ignore_ascii_case("true"),
             });
         }

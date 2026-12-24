@@ -57,6 +57,18 @@ pub fn is_loopback(u: &Url) -> bool {
     }
 }
 
+/// Whether the host of an address is the relying party id or a subdomain of it. This leaves out related origins, where a site
+/// lets other domains use its passkeys. Whether the id is a public suffix such as `co.uk` is for the browser to check.
+fn in_rp(u: &Url, rp_id: &str) -> bool {
+    let rp = rp_id.to_lowercase();
+    match u.host() {
+        Some(Host::Domain(h)) => {
+            !rp.is_empty() && (h == rp || (rp.contains('.') && h.ends_with(&format!(".{rp}"))))
+        }
+        _ => false, // WebAuthn knows no numeric addresses
+    }
+}
+
 fn parse_uri(raw: &str) -> Option<Url> {
     let raw = raw.trim();
     // Bitwarden lets people store a bare host; it means https here.
@@ -161,6 +173,19 @@ impl Binding {
         self.0.first().map(|r| &r.url)
     }
 
+    /// Whether a passkey of this relying party belongs to one of the addresses.
+    #[must_use]
+    pub fn matches_rp(&self, rp_id: &str) -> bool {
+        self.0.iter().any(|r| in_rp(&r.url, rp_id))
+    }
+
+    /// Whether a page may ask for a passkey of this relying party: the address is allowed, and its own host belongs to the
+    /// relying party.
+    #[must_use]
+    pub fn allows_passkey(&self, page: &Url, rp_id: &str) -> bool {
+        self.allows(page) && in_rp(page, rp_id)
+    }
+
     /// Whether a cookie of this domain belongs to one of the allowed hosts.
     #[must_use]
     pub fn owns_cookie(&self, domain: &str) -> bool {
@@ -250,6 +275,38 @@ mod tests {
         ];
         let b = Binding::new(&uris, &["https://b.test".into(), "https://c.test".into()]);
         assert_eq!(b.origins(), ["https://b.test"]);
+    }
+
+    #[test]
+    fn relying_parties() {
+        let b = bind("https://login.a.test", UriMatch::Default);
+        for ok in ["login.a.test", "a.test", "A.test"] {
+            assert!(b.matches_rp(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "test",
+            ".a.test",
+            "b.test",
+            "x.login.a.test",
+            "in.a.test",
+            "https://a.test",
+        ] {
+            assert!(!b.matches_rp(bad), "{bad}");
+        }
+        assert!(bind("http://localhost:81", UriMatch::Default).matches_rp("localhost"));
+        assert!(!bind("http://127.0.0.1:81", UriMatch::Default).matches_rp("127.0.0.1"));
+        // the page itself counts, not another address of the item
+        let two = Binding::new(
+            &[
+                uri("https://a.test/login", UriMatch::Exact),
+                uri("https://b.test", UriMatch::Default),
+            ],
+            &[],
+        );
+        let may = |p: &str| two.allows_passkey(&Url::parse(p).unwrap(), "a.test");
+        assert!(may("https://a.test/login"));
+        assert!(!may("https://a.test/other") && !may("https://b.test/"));
     }
 
     #[test]

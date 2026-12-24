@@ -1,5 +1,5 @@
 //! The sign-in itself: a loop that looks at the page, decides one step, and checks the address again inside the page at
-//! the moment it writes a value. The password and the code are each sent at most once.
+//! the moment it writes a value. The password and the code are each sent at most once, and a passkey is taken away after its first use.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,6 +13,7 @@ use crate::error::{AgentError, Result};
 use crate::gate::Gate;
 use crate::guard::Guard;
 use crate::origin::Binding;
+use crate::passkey::Authenticator;
 use crate::vault::Vault;
 
 const PAGE_JS: &str = include_str!("page.js");
@@ -23,6 +24,10 @@ const LOOK: Duration = Duration::from_secs(10);
 const REACT: Duration = Duration::from_secs(8);
 /// How long a page without a form must stay unchanged to count as signed in.
 const CALM: Duration = Duration::from_millis(1200);
+/// How long a page gets to show a passkey button before it is loaded again with the key in place.
+const SETTLE: Duration = Duration::from_secs(3);
+/// How many pages in a row may want a passkey button pressed.
+const PRESSES: u32 = 3;
 
 struct Seen {
     url: Option<Url>,
@@ -30,8 +35,21 @@ struct Seen {
     user: bool,
     passwords: u64,
     otps: u64,
+    /// There is a button that starts a sign-in with a passkey.
+    passkey: bool,
+    /// Its words say that it signs in, like "sign in with a passkey". "Passkeys" alone may be an entry of a menu.
+    offers: bool,
+    /// That button was pressed in this document and is still there.
+    waiting: bool,
     /// This document is the one the last form was sent from.
     marked: bool,
+}
+
+impl Seen {
+    /// Whether a page without a password field still looks like a login page.
+    fn asks_again(&self, url: &Url, start: &Url) -> bool {
+        self.offers || (url == start && (self.user || self.passkey))
+    }
 }
 
 pub(crate) struct Login<'a> {
@@ -53,6 +71,9 @@ async fn look(page: &Page<'_>, binding: &Binding) -> Result<Seen> {
         user: v["user"] == json!(true),
         passwords: v["passwords"].as_u64().unwrap_or(0),
         otps: v["otps"].as_u64().unwrap_or(0),
+        passkey: v["passkey"] == json!(true),
+        offers: v["offers"] == json!(true),
+        waiting: v["waiting"] == json!(true),
         marked: v["marked"].as_u64().unwrap_or(0) > 0,
     })
 }
@@ -68,7 +89,7 @@ pub(crate) async fn still_signed_out(
     let mut calm: Option<Instant> = None;
     while begin.elapsed() < LOOK {
         sleep(POLL).await;
-        let s = match look(page, binding).await {
+        let mut s = match look(page, binding).await {
             Ok(s) => s,
             Err(AgentError::BrowserCommand) => {
                 calm = None;
@@ -76,11 +97,15 @@ pub(crate) async fn still_signed_out(
             }
             Err(e) => return Err(e),
         };
-        let Some(url) = s.url.filter(|u| s.ready && u.as_str() != "about:blank") else {
+        let Some(url) = s
+            .url
+            .take()
+            .filter(|u| s.ready && u.as_str() != "about:blank")
+        else {
             calm = None;
             continue;
         };
-        if s.passwords > 0 || s.otps > 0 || !binding.at_home(&url) || (s.user && url == *start) {
+        if s.passwords > 0 || s.otps > 0 || !binding.at_home(&url) || s.asks_again(&url, start) {
             return Ok(true);
         }
         if calm.get_or_insert_with(Instant::now).elapsed() >= CALM {
@@ -152,7 +177,121 @@ impl Login<'_> {
         Ok(())
     }
 
-    /// Signs in and returns when the page after it shows no login form any more.
+    /// Looks at the page. `None` while there is nothing to judge yet; `waited` is the time since the last step.
+    async fn see(&self, waited: Duration) -> Result<Option<(Seen, Url)>> {
+        if self.gate.tripped() {
+            return Err(AgentError::RequestBlocked);
+        }
+        let mut s = match look(self.page, self.binding).await {
+            Ok(s) => s,
+            Err(AgentError::BrowserCommand) => return Ok(None), // between two documents
+            Err(e) => return Err(e),
+        };
+        let Some(url) = s.url.take() else {
+            return Ok(None);
+        };
+        if url.scheme() == "chrome-error" {
+            return Err(AgentError::NavigationFailed);
+        }
+        if url.as_str() == "about:blank" || (!s.ready && waited < LOOK) {
+            return Ok(None);
+        }
+        Ok(Some((s, url)))
+    }
+
+    /// Signs in with a passkey. The key is in the browser from the first step that can make the page ask for it until the
+    /// first signature, and never while a page outside the rules is there. The password is never used.
+    pub(crate) async fn run_passkey(&self, start: &Url, auth: &Authenticator<'_>) -> Result<()> {
+        if !self.binding.allows(start) {
+            return Err(AgentError::OriginMismatch);
+        }
+        self.page.navigate(start.as_str()).await?;
+        let (mut signed, mut sent_user, mut reloaded) = (false, false, false);
+        let mut pressed = 0;
+        let mut since = Instant::now(); // of the last step
+        let mut calm: Option<(Url, Instant)> = None;
+        loop {
+            tokio::select! {
+                () = sleep(POLL) => {}
+                () = auth.signed(), if !signed => {
+                    auth.remove().await?;
+                    signed = true;
+                    since = Instant::now();
+                }
+            }
+            let waited = since.elapsed();
+            let moment = auth.moment().await;
+            let Some((s, url)) = self.see(waited).await? else {
+                continue;
+            };
+            let here = self.binding.allows(&url);
+            if !here && (!signed || !self.binding.at_home(&url)) {
+                return Err(AgentError::OriginMismatch);
+            }
+            if signed {
+                let form = s.passwords > 0 || s.otps > 0 || s.waiting;
+                if form || (!s.marked && s.asks_again(&url, start)) {
+                    // a new document that asks again is a refusal; the same one gets time to react
+                    if !s.marked || waited > REACT {
+                        return Err(AgentError::PasskeyRejected);
+                    }
+                    calm = None;
+                    continue;
+                }
+                match &calm {
+                    Some((u, t)) if *u == url => {
+                        if t.elapsed() >= CALM {
+                            return Ok(());
+                        }
+                    }
+                    _ => calm = Some((url, Instant::now())),
+                }
+                continue;
+            }
+            let press = s.passkey && !s.marked && pressed < PRESSES;
+            let name = s.user && !sent_user && (press || s.passwords == 0);
+            // A page that asks on its own did so before the key was there: load it once more.
+            let may = auth.may_ask(&url);
+            let reload = may && !press && !name && !s.marked && !reloaded && waited > SETTLE;
+            if !(press || name || reload) {
+                if waited > LOOK {
+                    return Err(AgentError::NoPasskeyRequest);
+                }
+                continue;
+            }
+            if may {
+                self.gate.arm();
+                if !auth.load(moment).await? {
+                    // the tab is on its way to another page
+                    if waited > LOOK {
+                        return Err(AgentError::NoPasskeyRequest);
+                    }
+                    continue;
+                }
+            }
+            if name {
+                match self.vault.username(self.item) {
+                    Ok(v) => self.fill("username", &v).await?,
+                    // a button works without it; a page that wants only the name does not
+                    Err(AgentError::MissingField) if press => {}
+                    Err(e) => return Err(e),
+                }
+                sent_user = true;
+            }
+            if press {
+                self.submit("passkey").await?;
+                pressed += 1;
+            } else if name {
+                self.submit("username").await?;
+            } else {
+                self.page.call("Page.reload", json!({})).await?;
+                reloaded = true;
+            }
+            since = Instant::now();
+        }
+    }
+
+    /// Signs in with password and one-time code, and returns when the page after it shows no login form any more.
     pub(crate) async fn run(&self, start: &Url) -> Result<()> {
         if !self.binding.allows(start) {
             return Err(AgentError::OriginMismatch);
@@ -163,22 +302,10 @@ impl Login<'_> {
         let mut calm: Option<(Url, Instant)> = None;
         loop {
             sleep(POLL).await;
-            if self.gate.tripped() {
-                return Err(AgentError::RequestBlocked);
-            }
-            let s = match look(self.page, self.binding).await {
-                Ok(s) => s,
-                Err(AgentError::BrowserCommand) => continue, // between two documents
-                Err(e) => return Err(e),
-            };
             let waited = since.elapsed();
-            let Some(url) = s.url else { continue };
-            if url.scheme() == "chrome-error" {
-                return Err(AgentError::NavigationFailed);
-            }
-            if url.as_str() == "about:blank" || (!s.ready && waited < LOOK) {
+            let Some((s, url)) = self.see(waited).await? else {
                 continue;
-            }
+            };
             let here = self.binding.allows(&url);
             let sent = sent_pass || sent_otp;
             let form = s.passwords > 0 || s.otps > 0;

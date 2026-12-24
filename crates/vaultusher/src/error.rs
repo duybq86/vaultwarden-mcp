@@ -25,7 +25,7 @@ pub enum AgentError {
     )]
     UnsafeForm,
     #[error(
-        "the page tried to leave the addresses of the item during the sign-in, or to put a secret into an address; that request was stopped"
+        "the page tried to leave the addresses of the item during the sign-in, to put a secret into an address, or to use the passkey too often; it was stopped"
     )]
     RequestBlocked,
     #[error(
@@ -44,12 +44,28 @@ pub enum AgentError {
     PasswordRejected,
     #[error("the site did not accept the one-time code")]
     OtpRejected,
+    #[error("the item holds no passkey")]
+    NoPasskey,
+    #[error("the passkey belongs to a site that is not among the allowed addresses of this item")]
+    PasskeyMismatch,
+    #[error(
+        "the passkey cannot be used here: only one P-256 key without a use counter is supported"
+    )]
+    UnsupportedPasskey,
+    #[error("the page did not ask for the passkey in a way that is recognised; it was not used")]
+    NoPasskeyRequest,
+    #[error("the site did not accept the passkey; it was not tried again")]
+    PasskeyRejected,
     #[error("the sign-in did not finish in time")]
     Timeout,
     #[error("the page could not be opened")]
     NavigationFailed,
     #[error("the browser could not be reached or started")]
     BrowserUnavailable,
+    #[error(
+        "a setting or policy of this machine lets the browser fetch pages ahead of time, or this could not be checked; the sign-in was not started"
+    )]
+    UnsafeBrowser,
     #[error("the browser refused a command")]
     BrowserCommand,
     #[error("the vault could not be unlocked; the operator has to check the configuration")]
@@ -79,9 +95,15 @@ impl AgentError {
             Self::MissingField => "missing_field",
             Self::PasswordRejected => "password_rejected",
             Self::OtpRejected => "otp_rejected",
+            Self::NoPasskey => "no_passkey",
+            Self::PasskeyMismatch => "passkey_mismatch",
+            Self::UnsupportedPasskey => "unsupported_passkey",
+            Self::NoPasskeyRequest => "no_passkey_request",
+            Self::PasskeyRejected => "passkey_rejected",
             Self::Timeout => "timeout",
             Self::NavigationFailed => "navigation_failed",
             Self::BrowserUnavailable => "browser_unavailable",
+            Self::UnsafeBrowser => "unsafe_browser",
             Self::BrowserCommand => "browser_command",
             Self::UnlockFailed => "unlock_failed",
             Self::VaultUnavailable => "vault_unavailable",

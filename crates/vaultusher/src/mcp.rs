@@ -45,7 +45,8 @@ fn tools() -> Value {
         {
             "name": "web_login",
             "title": "Sign in to a web site",
-            "description": "Signs in to the web site of a vault item with its password and one-time code, and leaves the \
+            "description": "Signs in to the web site of a vault item with its password and one-time code, or with its passkey (the \
+        operator's rule for the item decides which), and leaves the \
         signed-in tab open in the browser. Works only on the addresses stored in the item.",
             "inputSchema": {
                 "type": "object",
