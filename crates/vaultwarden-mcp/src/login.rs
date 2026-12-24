@@ -191,7 +191,13 @@ impl Login<'_> {
             return Ok(None);
         };
         if url.scheme() == "chrome-error" {
-            return Err(AgentError::NavigationFailed);
+            // The gate marks the sign-in before it stops a document, and the error page of the browser comes after that. So a stop
+            // between the first look at the gate and this one is seen here.
+            return Err(if self.gate.tripped() {
+                AgentError::RequestBlocked
+            } else {
+                AgentError::NavigationFailed
+            });
         }
         if url.as_str() == "about:blank" || (!s.ready && waited < LOOK) {
             return Ok(None);
