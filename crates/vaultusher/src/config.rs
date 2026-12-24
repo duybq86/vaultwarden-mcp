@@ -69,7 +69,7 @@ pub struct DaemonConfig {
     pub token_file: PathBuf,
     /// `host:port` under which agents on other machines or in other containers reach this server. With it, the DevTools of the
     /// agent's browser are passed on there as well.
-    pub address: Option<String>,
+    pub url: Option<String>,
     #[serde(default = "default_idle")]
     pub idle_lock_minutes: u32,
 }
@@ -220,14 +220,14 @@ impl Config {
             }
         }
         if let Some(d) = &self.daemon {
-            if d.address.as_deref().is_some_and(|a| !is_address(a)) {
+            if d.url.as_deref().is_some_and(|u| !is_plain_url(u)) {
                 return Err(ConfigError::Invalid(
-                    "daemon.address must be host:port in lower case, without http://",
+                    "daemon.url must look like https://host or http://host:port, in lower case, with nothing after it",
                 ));
             }
-            if d.address.is_none() && !d.listen.ip().is_loopback() {
+            if d.url.is_none() && !d.listen.ip().is_loopback() {
                 return Err(ConfigError::Invalid(
-                    "daemon.listen is not a loopback address, so daemon.address must say how agents reach it",
+                    "daemon.listen is not a loopback address, so daemon.url must say how agents reach it",
                 ));
             }
             if !(1..=1440).contains(&d.idle_lock_minutes) {
@@ -262,13 +262,10 @@ impl AllowRule {
     }
 }
 
-/// Whether text is `host:port` the way a client writes it into the `Host` header.
-fn is_address(s: &str) -> bool {
-    url::Url::parse(&format!("http://{s}/")).is_ok_and(|u| {
-        let port = s.rsplit_once(':').map(|(_, p)| p.parse::<u16>());
-        u.port_or_known_default() == port.and_then(Result::ok)
-            && u.host_str()
-                .is_some_and(|h| s.strip_prefix(h).is_some_and(|p| p.starts_with(':')))
+/// Whether text is scheme, host and port the way a client writes them, so without the usual port of the scheme.
+fn is_plain_url(s: &str) -> bool {
+    url::Url::parse(s).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https") && u.origin().ascii_serialization() == s
     })
 }
 
@@ -376,10 +373,13 @@ mod tests {
             // choices that no longer exist must not pass silently
             format!("{BASE}[daemon]\n"),
             format!("{BASE}[daemon]\ntoken_file='/t'\nlisten='0.0.0.0:8787'\n"),
-            format!("{BASE}[daemon]\ntoken_file='/t'\naddress='http://a:1'\n"),
-            format!("{BASE}[daemon]\ntoken_file='/t'\naddress='u@a:1'\n"),
-            format!("{BASE}[daemon]\ntoken_file='/t'\naddress='a:1/x'\n"),
-            format!("{BASE}[daemon]\ntoken_file='/t'\naddress='a'\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\naddress='a:1'\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\nurl='a:1'\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\nurl='ws://a:1'\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\nurl='http://u@a:1'\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\nurl='http://a:1/'\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\nurl='https://a:443'\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\nurl='https://A.test'\n"),
             format!("{BASE}[daemon]\ntoken_file='/t'\nidle_lock_minutes=0\n"),
             format!("{BASE}{rule}load_from=['https://cdn.test']\n"),
             format!("{BASE}mode='shared'\n"),

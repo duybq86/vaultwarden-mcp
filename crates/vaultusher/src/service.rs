@@ -61,8 +61,8 @@ impl Service {
             .ok_or("browser.cdp_endpoint must be http://, a loopback address and a port, and nothing else, like http://127.0.0.1:9222")?
             .origin()
             .ascii_serialization();
-        let shared = cfg.daemon.as_ref().and_then(|d| d.address.as_ref());
-        let endpoint = shared.map_or(endpoint, |a| format!("http://{a}"));
+        let shared = cfg.daemon.as_ref().and_then(|d| d.url.clone());
+        let endpoint = shared.unwrap_or(endpoint);
         let vault = Vault::new(cfg.vault.clone())?;
         Ok(Service {
             cfg,
@@ -76,11 +76,11 @@ impl Service {
         })
     }
 
-    /// The agent's browser and the address it is passed on at, if the configuration asks for that.
+    /// The agent's browser and the URL it is passed on at, if the configuration asks for that.
     #[must_use]
     pub fn shared_browser(&self) -> Option<(Url, String)> {
-        let address = self.cfg.daemon.as_ref()?.address.clone()?;
-        Some((browser::endpoint(&self.cfg.browser)?, address))
+        let url = self.cfg.daemon.as_ref()?.url.clone()?;
+        Some((browser::endpoint(&self.cfg.browser)?, url))
     }
 
     fn activity(&self) -> std::sync::MutexGuard<'_, Activity> {

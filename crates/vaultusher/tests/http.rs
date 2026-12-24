@@ -156,7 +156,7 @@ async fn answers_only_clients_with_the_token() {
     let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
     assert_eq!(d.post(&[auth], note).await, (202, String::new()));
     assert_eq!(d.post(&[auth], &" ".repeat((1 << 20) + 1)).await.0, 413);
-    // no event stream, and no DevTools without an address to share them at
+    // no event stream, and no DevTools without a URL to share them at
     for (path, code) in [("/mcp", 405), ("/json/version", 404), ("/", 404)] {
         let r = format!(
             "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: {b}\r\nConnection: close\r\n\r\n",
@@ -230,18 +230,62 @@ async fn locks_when_idle_and_not_during_a_call() {
     task.abort();
 }
 
-/// An agent in another container drives its browser through the daemon, and only with the token.
+/// Terminates TLS in front of the daemon, like a reverse proxy. Gives its address and how to connect to it.
+async fn tls_front(to: String) -> (String, tokio_rustls::TlsConnector) {
+    use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer};
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec![PUBLIC.to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap().to_string();
+    let accept = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server));
+    tokio::spawn(async move {
+        while let Ok((c, _)) = l.accept().await {
+            let (accept, to) = (accept.clone(), to.clone());
+            tokio::spawn(async move {
+                let Ok(mut c) = accept.accept(c).await else {
+                    return;
+                };
+                let mut d = TcpStream::connect(to).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut c, &mut d).await;
+            });
+        }
+    });
+    (at, std::sync::Arc::new(client).into())
+}
+
+const PUBLIC: &str = "agent.example.test";
+
+/// An agent in another container drives its browser through the daemon behind a TLS proxy, and only with the token. No answer
+/// leads it to an address without TLS, where it would send the token again.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a browser"]
 async fn passes_devtools_of_the_agents_browser_on() {
     let v = vault().await;
     let agent = AgentBrowser::start().await;
-    let d = Daemon::start(&v, &agent.endpoint, "address = 'agent.example.test:8787'").await;
+    let d = Daemon::start(&v, &agent.endpoint, &format!("url = 'https://{PUBLIC}'")).await;
     let b = bearer();
     let get = |path: &str, auth: &str| {
-        format!(
-            "GET {path} HTTP/1.1\r\nHost: agent.example.test:8787\r\n{auth}Connection: close\r\n\r\n"
-        )
+        format!("GET {path} HTTP/1.1\r\nHost: {PUBLIC}\r\n{auth}Connection: close\r\n\r\n")
     };
     let auth = format!("Authorization: {b}\r\n");
     assert_eq!(d.raw(&get("/json/version", "")).await.0, 401);
@@ -252,18 +296,30 @@ async fn passes_devtools_of_the_agents_browser_on() {
     let ws: Value = serde_json::from_str(&body).unwrap();
     let ws = ws["webSocketDebuggerUrl"].as_str().unwrap().to_owned();
     assert!(
-        ws.starts_with("ws://agent.example.test:8787/devtools/browser/"),
+        ws.starts_with(&format!("wss://{PUBLIC}/devtools/browser/")),
         "{ws}"
     );
     let (_, tabs) = d.raw(&get("/json/list", &auth)).await;
-    assert!(!tabs.contains("127.0.0.1"), "{tabs}");
+    let status = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"status"}}"#;
+    let (_, status) = d
+        .post(&[("Authorization", &b), ("Host", PUBLIC)], status)
+        .await;
+    assert!(status.contains(&format!("https://{PUBLIC}")), "{status}");
+    for a in [&body, &tabs, &status] {
+        for bad in ["127.0.0.1", "localhost", "http://", "ws://"] {
+            assert!(!a.contains(bad), "{bad}: {a}");
+        }
+    }
 
+    // follows the address it was given, as a client does
+    let (front, tls) = tls_front(d.at.clone()).await;
     let connect = async |auth: Option<&str>| {
         let mut r = ws.as_str().into_client_request().unwrap();
         if let Some(a) = auth {
             r.headers_mut().insert("Authorization", a.parse().unwrap());
         }
-        let c = TcpStream::connect(&d.at).await.unwrap();
+        let c = TcpStream::connect(&front).await.unwrap();
+        let c = tls.connect(PUBLIC.try_into().unwrap(), c).await.unwrap();
         tokio_tungstenite::client_async(r, c).await
     };
     assert!(connect(None).await.is_err());
@@ -278,5 +334,51 @@ async fn passes_devtools_of_the_agents_browser_on() {
     };
     assert!(t.contains("targetId"), "{t}");
     assert_eq!(agent.tabs().await, 2);
+
+    // these connections are limited, and a place is free again when one ends
+    let mut open = vec![s];
+    while let Ok((s, _)) = connect(Some(&b)).await {
+        open.push(s);
+        assert!(open.len() <= 16);
+    }
+    assert_eq!(open.len(), 16);
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let auth = [("Authorization", b.as_str()), ("Host", PUBLIC)];
+    assert_eq!(d.post(&auth, ping).await.0, 200, "others still work");
+    drop(open);
+    let begin = std::time::Instant::now();
+    while connect(Some(&b)).await.is_err() {
+        assert!(begin.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     d.stop().await;
+}
+
+/// Callers that send nothing, or only a part, do not keep a place.
+#[tokio::test(flavor = "multi_thread")]
+async fn does_not_wait_for_ever() {
+    let v = vault().await;
+    let d = Daemon::start(&v, "http://127.0.0.1:9", "").await;
+    let head = |auth: &str| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\n{auth}Content-Type: application/json\r\nContent-Length: 40\r\n\r\n{{",
+            d.at
+        )
+    };
+    let limit = Duration::from_secs(15);
+    // without the token: closed at once, although it did not ask for that
+    let refused = head("");
+    let r = tokio::time::timeout(Duration::from_secs(3), d.raw(&refused)).await;
+    assert_eq!(r.unwrap().0, 401);
+    let half = head(&format!("Authorization: {}\r\n", bearer()));
+    let begin = std::time::Instant::now();
+    let slow = tokio::time::timeout(limit, d.raw(&half));
+    let silent = async {
+        let mut c = TcpStream::connect(&d.at).await.unwrap();
+        let mut b = Vec::new();
+        tokio::time::timeout(limit, c.read_to_end(&mut b)).await
+    };
+    let (slow, silent) = tokio::join!(slow, silent);
+    assert_eq!(slow.unwrap().0, 408, "{:?}", begin.elapsed());
+    silent.unwrap().unwrap();
 }

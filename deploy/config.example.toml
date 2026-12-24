@@ -16,8 +16,10 @@ confine_network = true
 [daemon]
 listen = "0.0.0.0:8787"
 token_file = "/run/secrets/token"
-# How agents reach this server. Requests for any other host are refused.
-address = "vaultusher:8787"
+# How agents reach this server. Requests for any other host are refused, and every address in an answer starts with this.
+# Behind a TLS proxy it must be the address of the proxy, like "https://vaultusher.example.com". Otherwise clients send the token
+# without encryption.
+url = "http://vaultusher:8787"
 idle_lock_minutes = 15
 
 [[allow]]

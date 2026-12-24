@@ -47,7 +47,7 @@ data:
     [daemon]
     listen = "0.0.0.0:8787"
     token_file = "/run/secrets/vaultusher/token"
-    address = "vaultusher.vaultusher.svc:8787"
+    url = "http://vaultusher.vaultusher.svc:8787"
 
     [[allow]]
     item = "00000000-0000-4000-8000-000000000001"

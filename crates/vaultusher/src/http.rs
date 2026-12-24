@@ -17,7 +17,7 @@ use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 use crate::config::read_checked;
@@ -27,7 +27,10 @@ use crate::{cdp, mcp};
 const MAX_BODY: usize = 1 << 20;
 const MAX_HEAD: usize = 16 << 10;
 const MAX_CONNECTIONS: usize = 64;
+/// WebSockets to the agent's browser. They live long, so they have a limit of their own.
+const MAX_TUNNELS: usize = 16;
 const HEAD_TIME: Duration = Duration::from_secs(10);
+const BODY_TIME: Duration = Duration::from_secs(10);
 /// Shorter tokens are refused, since somebody may have made them up.
 const MIN_TOKEN: usize = 32;
 
@@ -68,8 +71,9 @@ struct Server {
     token: Token,
     /// Accepted values of the `Host` header.
     hosts: Vec<String>,
-    /// The browser to pass DevTools on for, and the address agents know this server by.
+    /// The browser to pass DevTools on for, and the URL agents know this server by.
     browser: Option<(Url, String)>,
+    tunnels: Arc<Semaphore>,
 }
 
 fn plain(code: StatusCode) -> Answer {
@@ -107,6 +111,9 @@ impl Server {
     async fn answer(&self, r: Request<Incoming>) -> Answer {
         if let Err(code) = self.check(r.headers()) {
             let mut a = plain(code);
+            // a caller without the token does not get to keep its place
+            let close = HeaderValue::from_static("close");
+            a.headers_mut().insert(header::CONNECTION, close);
             if code == StatusCode::UNAUTHORIZED {
                 let how = HeaderValue::from_static("Bearer");
                 a.headers_mut().insert(header::WWW_AUTHENTICATE, how);
@@ -122,7 +129,10 @@ impl Server {
                 list(to, us, &path).await
             }
             (&Method::GET, p, Some((to, _))) if p.starts_with("/devtools/") => {
-                tunnel(to, &path, r).await
+                let Ok(place) = Arc::clone(&self.tunnels).try_acquire_owned() else {
+                    return plain(StatusCode::SERVICE_UNAVAILABLE);
+                };
+                tunnel(to, &path, r, place).await
             }
             _ => plain(StatusCode::NOT_FOUND),
         }
@@ -141,8 +151,11 @@ impl Server {
         if version.is_some_and(|v| !v.to_str().is_ok_and(mcp::knows)) {
             return plain(StatusCode::BAD_REQUEST);
         }
-        let Ok(body) = Limited::new(r.into_body(), MAX_BODY).collect().await else {
-            return plain(StatusCode::PAYLOAD_TOO_LARGE);
+        let body = Limited::new(r.into_body(), MAX_BODY).collect();
+        let body = match tokio::time::timeout(BODY_TIME, body).await {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => return plain(StatusCode::PAYLOAD_TOO_LARGE),
+            Err(_) => return plain(StatusCode::REQUEST_TIMEOUT),
         };
         match mcp::handle(&self.service, &body.to_bytes()).await {
             Some(v) => json(&v),
@@ -151,7 +164,7 @@ impl Server {
     }
 }
 
-/// The lists of the browser, with our address instead of its own.
+/// The lists of the browser, with our URL instead of its own.
 async fn list(to: &Url, us: &str, path: &str) -> Answer {
     let host = to.host_str().unwrap_or_default();
     let port = to.port_or_known_default().unwrap_or_default();
@@ -159,12 +172,13 @@ async fn list(to: &Url, us: &str, path: &str) -> Answer {
     let Ok(Some(mut v)) = get.await else {
         return plain(StatusCode::BAD_GATEWAY);
     };
+    let us = us.replacen("http", "ws", 1); // https gives wss
     let fix = |o: &mut Value| {
         let Some(o) = o.as_object_mut() else { return };
         o.remove("devtoolsFrontendUrl");
         if let Some(w) = o.get_mut("webSocketDebuggerUrl") {
             let path = w.as_str().and_then(|w| Url::parse(w).ok());
-            *w = path.map_or(Value::Null, |p| format!("ws://{us}{}", p.path()).into());
+            *w = path.map_or(Value::Null, |p| format!("{us}{}", p.path()).into());
         }
     };
     match &mut v {
@@ -176,7 +190,7 @@ async fn list(to: &Url, us: &str, path: &str) -> Answer {
 
 /// Passes a WebSocket on to the browser, byte by byte. The browser gets none of the caller's headers but those of the
 /// WebSocket itself.
-async fn tunnel(to: &Url, path: &str, r: Request<Incoming>) -> Answer {
+async fn tunnel(to: &Url, path: &str, r: Request<Incoming>, place: OwnedSemaphorePermit) -> Answer {
     let word = |b: u8| b.is_ascii_alphanumeric() || b"/-_".contains(&b);
     let socket = r
         .headers()
@@ -191,6 +205,7 @@ async fn tunnel(to: &Url, path: &str, r: Request<Incoming>) -> Answer {
         return plain(StatusCode::BAD_GATEWAY);
     };
     tokio::spawn(async move {
+        let _place = place;
         let Ok(client) = hyper::upgrade::on(r).await else {
             return;
         };
@@ -250,6 +265,27 @@ async fn open(to: &Url, path: &str, from: &HeaderMap) -> Option<(HeaderMap, Vec<
     Some((headers, rest, c))
 }
 
+/// The `Host` headers of a client that was given this URL. The port may be left out when it is the usual one.
+fn names(url: &str) -> Vec<String> {
+    let host = url.split_once("://").map_or(url, |(_, h)| h);
+    let usual = Url::parse(url).ok().filter(|u| u.port().is_none());
+    let port = usual.and_then(|u| u.port_or_known_default());
+    let with_port = port.map(|p| format!("{host}:{p}"));
+    [host.to_owned()].into_iter().chain(with_port).collect()
+}
+
+/// Ends connections whose other side is gone without a word, so that they do not take a place for ever.
+fn keep_alive(c: &TcpStream) {
+    use rustix::net::sockopt;
+    let _ = sockopt::set_socket_keepalive(c, true);
+    #[cfg(target_os = "linux")]
+    {
+        let _ = sockopt::set_tcp_keepidle(c, Duration::from_secs(60));
+        let _ = sockopt::set_tcp_keepintvl(c, Duration::from_secs(10));
+        let _ = sockopt::set_tcp_keepcnt(c, 6);
+    }
+}
+
 /// Serves until the caller stops waiting.
 ///
 /// # Errors
@@ -262,13 +298,14 @@ pub async fn serve(service: Arc<Service>, token: Token, listen: SocketAddr) -> s
         hosts.push(format!("localhost:{}", own.port()));
     }
     let browser = service.shared_browser();
-    hosts.extend(browser.iter().map(|(_, us)| us.clone()));
+    hosts.extend(browser.iter().flat_map(|(_, us)| names(us)));
     eprintln!("{{\"event\":\"listening\",\"at\":\"{own}\"}}");
     let server = Arc::new(Server {
         service,
         token,
         hosts,
         browser,
+        tunnels: Arc::new(Semaphore::new(MAX_TUNNELS)),
     });
     let room = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
@@ -279,6 +316,7 @@ pub async fn serve(service: Arc<Service>, token: Token, listen: SocketAddr) -> s
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
+        keep_alive(&c);
         let s = Arc::clone(&server);
         tokio::spawn(async move {
             let _place = place;
@@ -321,6 +359,18 @@ mod tests {
             std::fs::write(&f, format!("{text}\n")).unwrap();
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(Token::load(&f).is_ok(), ok, "{text} {mode:o}");
+        }
+    }
+
+    #[test]
+    fn hosts_of_a_url() {
+        for (url, want) in [
+            ("https://a.test", &["a.test", "a.test:443"][..]),
+            ("http://a.test", &["a.test", "a.test:80"]),
+            ("https://a.test:8443", &["a.test:8443"]),
+            ("http://[::1]:8787", &["[::1]:8787"]),
+        ] {
+            assert_eq!(names(url), want);
         }
     }
 
