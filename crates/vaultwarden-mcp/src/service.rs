@@ -223,8 +223,11 @@ impl Service {
         Ok(())
     }
 
-    /// Counts one use, or refuses it.
+    /// Counts one use, or refuses it. Looks at the time again: opening the vault may have taken a while.
     fn take_use(&self, rule: &AllowRule) -> Result<()> {
+        if rule.expired(OffsetDateTime::now_utc()) {
+            return Err(AgentError::RuleExpired);
+        }
         let mut uses = self.uses();
         let used = uses.entry(rule.item.clone()).or_insert(0);
         if *used >= rule.max_uses {
@@ -611,7 +614,6 @@ impl Service {
         let until = OffsetDateTime::now_utc() + EXPORT_TIME;
         let until = rule.expiry().map_or(until, |e| e.min(until));
         let until = until.replace_nanosecond(0).unwrap_or(until);
-        self.usable(rule)?;
         self.take_use(rule)?;
         let files = [
             (share::CERTIFICATE, pair.certificates.as_bytes()),
@@ -633,4 +635,26 @@ fn lists(rule: &AllowRule, session: &Session) -> bool {
     rule.host_keys
         .iter()
         .any(|k| ssh::host_key(k).as_ref() == Some(&session.host))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_rule_costs_no_use() {
+        for (expires, want) in [
+            ("2020-01-01T00:00:00Z", Err(AgentError::RuleExpired)),
+            ("2999-01-01T00:00:00Z", Ok(())),
+        ] {
+            let text = format!(
+                "[vault]\nurl = 'https://vault.example.test'\nemail = 'a@example.test'\nmaster_password_file = '/nowhere'\n\
+                 [browser]\nexecutable = '/bin/false'\ncdp_endpoint = 'http://127.0.0.1:9'\n\
+                 [[allow]]\nitem = 'a'\nactions = ['web_login']\nexpires = {expires:?}\n"
+            );
+            let s = Service::new(Config::parse(&text).unwrap()).unwrap();
+            assert_eq!(s.take_use(&s.cfg.allow[0]), want);
+            assert_eq!(s.uses().len(), usize::from(want.is_ok()));
+        }
+    }
 }

@@ -631,7 +631,8 @@ its certificate once, at its start, is not disturbed. One that reads it again ne
 give the paths.
 
 `directory` has to belong to the user of the program or to root, and group and others must not be able to write to it; otherwise the program
-does not start. Its parent directories are not checked.
+does not start. When no rule needs the directory, it starts, but cleans nothing there and logs `shared_directory_not_safe`. Its parent
+directories are not checked.
 
 At the start, the directories of runs that were killed are cleaned, recognised by their lock file as described in section 6. Certificates, keys and
 the socket are removed one by one, whatever else is there. Files that others put next to them stay, and with them the directory; the log says

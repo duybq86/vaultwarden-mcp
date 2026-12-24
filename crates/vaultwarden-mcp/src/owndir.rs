@@ -145,6 +145,20 @@ impl Kind {
     }
 }
 
+/// Waits until nobody holds the lock of a directory. A test that starts a program at the same moment shares our open files with it
+/// until that program runs.
+#[cfg(test)]
+pub fn wait_released(dir: &Path) {
+    let lock = File::open(dir.join(LOCK)).unwrap();
+    for _ in 0..500 {
+        if flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok() {
+            return flock(&lock, FlockOperation::Unlock).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the lock is still held");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,7 +170,9 @@ mod tests {
         // in use
         let (held, _lock) = DIRS.make(base.path()).unwrap();
         // left behind
-        let (dead, _) = DIRS.make(base.path()).unwrap();
+        let (dead, lock) = DIRS.make(base.path()).unwrap();
+        drop(lock);
+        wait_released(dead.path());
         std::fs::create_dir_all(dead.path().join("profile").join("Default")).unwrap();
         // the same name, but not ours, or not surely ours
         let make = |n: &str, mark: &[u8], extra: Option<&str>, mode: u32| {

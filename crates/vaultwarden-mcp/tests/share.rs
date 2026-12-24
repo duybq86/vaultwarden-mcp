@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::keys::{Client, blob, line, make_key, note, pem, sign_in, ssh_item, string};
 use common::{MASTER, Server, TestVault};
@@ -328,6 +328,27 @@ async fn signatures_at_the_same_time_do_not_exceed_max_uses() {
     );
 }
 
+/// The service in this process. While a file `wait` is in `dir`, the vault does not get its password; `asked` says that it waits.
+fn service(vault: &TestVault, dir: &Path, rules: &str) -> Arc<Service> {
+    std::fs::write(dir.join("master"), MASTER).unwrap();
+    let script = "cd \"$0\"; : >asked; while [ -e wait ]; do sleep 0.05; done; cat master";
+    let text = format!(
+        "[vault]\nurl = {:?}\nemail = {:?}\nmaster_password_command = ['/bin/sh', '-c', '{script}', {dir:?}]\n[browser]\n\
+         executable = '/bin/false'\ncdp_endpoint = {NOWHERE:?}\n{}{rules}",
+        vault.url,
+        vault.email,
+        share(&dir.join("share")),
+    );
+    Arc::new(Service::new(Config::parse(&text).unwrap()).unwrap())
+}
+
+fn serve_agent(s: &Arc<Service>) -> tokio::task::JoinHandle<()> {
+    let listener = s.open_share().unwrap().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+    tokio::spawn(vaultwarden_mcp::ssh::serve(Arc::clone(s), listener))
+}
+
 /// Only what succeeds keeps the vault open: not listing keys, and not requests that are refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_requests_do_not_keep_the_vault_open() {
@@ -339,72 +360,129 @@ async fn refused_requests_do_not_keep_the_vault_open() {
     ])
     .await;
     let dir = private_dir();
-    let master = dir.path().join("master");
-    std::fs::write(&master, MASTER).unwrap();
-    std::fs::set_permissions(&master, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let text = format!(
-        "[vault]\nurl = {:?}\nemail = {:?}\nmaster_password_file = {master:?}\n[browser]\nexecutable = '/bin/false'\n\
-         cdp_endpoint = {NOWHERE:?}\n{}{}{}",
-        vault.url,
-        vault.email,
-        share(&dir.path().join("share")),
-        ssh_rule(&vault.ids[0], &[&host], ""),
-        tls_rule(&vault.ids[1], ""),
-    );
-    let s = Arc::new(Service::new(Config::parse(&text).unwrap()).unwrap());
-    let listener = s.open_share().unwrap().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
-    let agent = tokio::spawn(vaultwarden_mcp::ssh::serve(Arc::clone(&s), listener));
-    let limit = Duration::from_millis(1500);
-    let l = Arc::clone(&s);
-    let locker = tokio::spawn(async move { l.lock_when_idle(limit).await });
+    let rules = ssh_rule(&vault.ids[0], &[&host], "") + &tls_rule(&vault.ids[1], "");
+    let s = service(&vault, dir.path(), &rules);
+    let agent = serve_agent(&s);
+    // looks once whether the vault was idle for this long, and locks it then
+    let check = |limit| tokio::time::timeout(Duration::ZERO, s.lock_when_idle(limit));
     let unlocked = || s.status()["vault_unlocked"] == true;
     let socket = s.ssh_agent_info().unwrap()["socket"]
         .as_str()
         .unwrap()
         .to_owned();
 
+    let since = Instant::now();
     let mut silent = Client::new(&socket).await;
-    let since = std::time::Instant::now();
     let mut c = Client::new(&socket).await;
     assert!(c.bind(&host, &host, ID, 0).await);
     let good = sign_in(ID, &key, "ssh-ed25519", None);
     // the first question opens the vault
     assert_eq!(c.keys().await, [blob(&key)]);
     assert!(unlocked());
-    let mut locked = false;
-    for _ in 0..100 {
+    let opened = Instant::now();
+    for _ in 0..3 {
         assert!(s.tls_export(&vault.ids[1]).await.is_err());
         assert!(c.sign(&host, &good, 0).await.is_none());
         assert!(c.sign(&key, b"text", 0).await.is_none());
         assert_eq!(c.keys().await, [blob(&key)]);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // the refused export opens it again, so stop there
-        if !unlocked() {
-            locked = true;
-            break;
-        }
     }
-    assert!(locked, "refused requests kept it open");
+    assert!(unlocked());
+    // The last use was before `opened`, unless one of the requests above counted.
+    let _ = check(opened.elapsed()).await;
+    assert!(!unlocked(), "refused requests kept it open");
     // while it is locked, none of these opens it
     assert!(c.sign(&host, &good, 0).await.is_none());
     assert!(c.sign(&key, b"text", 0).await.is_none());
     assert_eq!(c.keys().await, [blob(&key)]);
     assert!(!unlocked());
     // a good request does, and keeps it open
-    for _ in 0..5 {
+    let limit = Duration::from_secs(1);
+    let mut judged = false;
+    for _ in 0..20 {
         assert!(c.sign(&key, &good, 0).await.is_some());
         assert!(unlocked());
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(unlocked(), "in use");
+        tokio::time::sleep(limit).await;
+        let used = Instant::now();
+        assert!(c.sign(&key, &good, 0).await.is_some());
+        let _ = check(limit).await;
+        // On a machine so slow that the limit has passed since this use, the vault may be locked: try again.
+        if used.elapsed() < limit {
+            assert!(unlocked(), "in use");
+            judged = true;
+            break;
+        }
     }
+    assert!(judged, "the machine is too slow for this test");
     // a client that says nothing is sent away
     let end = tokio::time::timeout(Duration::from_secs(20), silent.0.read_u8()).await;
     assert!(end.expect("in time").is_err());
     assert!(since.elapsed() >= Duration::from_secs(4));
     agent.abort();
-    locker.abort();
+    s.close();
+}
+
+/// A rule that expires while the vault is being opened is not used any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_can_expire_while_the_vault_opens() {
+    const ID: &[u8] = b"session-1-session-1-session-1-32";
+    let (key, host) = (make_key(Algorithm::Ed25519), make_key(Algorithm::Ed25519));
+    // An account for each: the fake server knows one session at a time.
+    let vault = TestVault::with(&[ssh_item("ed", &pem(&key), &line(&key))]).await;
+    let web_vault = TestVault::with(&[common::login_item("login", "https://a.test")]).await;
+    let ends = time::OffsetDateTime::now_utc() + time::Duration::seconds(10);
+    let expires = ends
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let ssh = ssh_rule(&vault.ids[0], &[&host], &format!("expires = {expires:?}"));
+    let web = common::allow(&web_vault.ids[0]) + &format!("\nexpires = {expires:?}\n");
+    let (one, two) = (private_dir(), private_dir());
+
+    // SSH: the keys are known and the vault is locked again
+    let s = service(&vault, one.path(), &ssh);
+    let agent = serve_agent(&s);
+    let socket = s.ssh_agent_info().unwrap()["socket"].clone();
+    let mut c = Client::new(socket.as_str().unwrap()).await;
+    assert!(c.bind(&host, &host, ID, 0).await);
+    assert_eq!(c.keys().await, [blob(&key)]);
+    s.lock();
+    let w = service(&web_vault, two.path(), &web);
+    for dir in [&one, &two] {
+        let _ = std::fs::remove_file(dir.path().join("asked"));
+        std::fs::write(dir.path().join("wait"), "").unwrap();
+    }
+    let data = sign_in(ID, &key, "ssh-ed25519", None);
+    let expire = async {
+        // The password is asked for, so both have passed the first look at the rule.
+        while [&one, &two]
+            .iter()
+            .any(|d| !d.path().join("asked").exists())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        while time::OffsetDateTime::now_utc() <= ends {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for dir in [&one, &two] {
+            std::fs::remove_file(dir.path().join("wait")).unwrap();
+        }
+    };
+    let all = async {
+        tokio::join!(
+            c.sign(&key, &data, 0),
+            w.web_login(&web_vault.ids[0], None),
+            expire
+        )
+    };
+    let (signed, login, ()) = tokio::time::timeout(Duration::from_secs(60), all)
+        .await
+        .expect("in time");
+    for s in [&s, &w] {
+        assert!(s.status()["vault_unlocked"] == true, "it was opened");
+    }
+    assert!(signed.is_none());
+    // any later step would fail in another way: there is no browser
+    assert_eq!(login.unwrap_err().code(), "rule_expired");
+    agent.abort();
     s.close();
 }
 

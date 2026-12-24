@@ -145,6 +145,12 @@ fn finish(dir: &OwnedFd, path: &Path, files_gone: bool) {
 
 /// Removes what runs that were killed have left behind.
 pub fn sweep(base: &Path) {
+    match is_safe(base) {
+        Ok(true) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        // somebody else could swap the directories in it while they are removed
+        _ => return log("shared_directory_not_safe", base),
+    }
     for (path, _lock) in DIRS.dead(base) {
         match open_own_dir(CWD, &path) {
             Ok(dir) => finish(&dir, &path, unlink_exports(&dir)),
@@ -330,6 +336,7 @@ impl Drop for Share {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owndir::wait_released;
     use std::os::unix::fs::{MetadataExt as _, symlink};
     use time::Duration;
 
@@ -453,6 +460,7 @@ mod tests {
             set(run, 0o755);
             if killed {
                 drop(s.run().take());
+                wait_released(run);
                 assert!(a.join(KEY).exists() && b.join(KEY).exists());
                 sweep(base.path());
             } else {
@@ -480,6 +488,7 @@ mod tests {
         assert!(p.exists());
         std::fs::remove_dir(p.join(KEY)).unwrap();
         std::fs::write(p.join(KEY), "k").unwrap();
+        wait_released(p.parent().unwrap());
         sweep(base.path());
         assert_eq!(names(base.path()), Vec::<String>::new());
     }
@@ -501,6 +510,22 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_removed_where_others_can_write() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = private_dir();
+        let s = Share::open(base.path()).unwrap();
+        let hour = OffsetDateTime::now_utc() + Duration::HOUR;
+        let p = s.write(&[(KEY, b"k")], hour).unwrap();
+        drop(s.run().take());
+        wait_released(p.parent().unwrap());
+        for (mode, stays) in [(0o777, true), (0o770, true), (0o700, false)] {
+            std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            sweep(base.path());
+            assert_eq!(p.join(KEY).exists(), stays, "{mode:o}");
+        }
+    }
+
+    #[test]
     fn a_killed_run_is_removed_by_the_next() {
         let base = private_dir();
         let hour = OffsetDateTime::now_utc() + Duration::HOUR;
@@ -511,6 +536,7 @@ mod tests {
         let _ = dead.socket().unwrap();
         // as after `kill -9`: the lock is gone, the files are not
         drop(dead.run().take());
+        wait_released(dead_path.parent().unwrap());
         assert!(dead_path.join("key.pem").exists());
         let next = Share::open(base.path()).unwrap();
         assert!(!dead_path.parent().unwrap().exists());
