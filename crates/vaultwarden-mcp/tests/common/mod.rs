@@ -212,7 +212,10 @@ impl TestVault {
             memory_mb: 0,
             parallelism: 0,
         };
-        let mut acct = Account::new(&rand_email(), MASTER, kdf);
+        // An account the way current clients make it, or of version 1 of the encryption.
+        let old = std::env::var_os("VWCLIENT_TEST_V1").is_some_and(|v| v == "1");
+        let new = if old { Account::new } else { Account::new_v2 };
+        let mut acct = new(&rand_email(), MASTER, kdf);
         let email = acct.email.clone();
         let mut ids = Vec::new();
         let first = |i: &Item| i.uris.first().cloned().unwrap_or_default();
@@ -246,6 +249,17 @@ impl TestVault {
 }
 
 impl TestVault {
+    /// An account that is there already, with the master password [`MASTER`].
+    pub fn existing(url: &str, email: &str) -> Self {
+        TestVault {
+            url: url.into(),
+            email: email.into(),
+            ids: Vec::new(),
+            uris: Vec::new(),
+            fake: None,
+        }
+    }
+
     /// Whether a test can change it.
     pub fn is_made_up(&self) -> bool {
         self.fake.is_some()
