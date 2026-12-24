@@ -11,11 +11,11 @@ The agent asks to sign in to a vault item. Vaultwarden MCP checks that the page 
 ## What works
 
 - MCP server with three tools, `status`, `find_items`, `web_login`: over stdio, or over HTTP with a token (`vaultwarden-mcp daemon`), which also locks the vault when it is idle
-- Container image, Docker Compose file and Kubernetes example. There, each of the two browsers has a network of its own with a filtering proxy as the only way out: the sign-in gets to the hosts of the item (and before the secret goes in, to those the rule lists), the agent's browser to public addresses other than the vault
+- Container image, Docker Compose file and Kubernetes example. There, a filtering proxy is the only way out for each of the two browsers. The sign-in gets to host and port of the item, and before the secret goes in also to the hosts the rule lists. The agent's browser gets to public addresses and to private ones you list, and never to an address that the name of the vault leads to
 - Web sign-in with a password and one-time code, in a separate browser that opens no port and is not offered to the agent; only session cookies are then handed to the agent's browser, in a private window that closes when Vaultwarden MCP stops
 - Web sign-in with a passkey stored in the item, for items whose rule says `passkey_login`; the private key stays in the separate browser and is removed after its use
 - Everything is denied until you add a rule for an item
-- From the moment a secret is filled in, Vaultwarden MCP stops the requests it sees in the separate browser that go to other origins than those stored in the item. This lowers the risk but is **not a network boundary**: some ways out are known to be open (see Limits). The network filter of the container covers those, except for what goes to the site itself
+- From the moment a secret is filled in, Vaultwarden MCP stops the requests it sees in the separate browser that go to other origins than those stored in the item. This lowers the risk but is **not a network boundary**: some ways out are known to be open (see Limits). The network filter of the container closes the ones we know, but it cannot stop a page from sending data to the site itself
 
 Linux only so far. Tested with Vaultwarden 1.38.0 and Chrome 159.
 
@@ -42,11 +42,15 @@ Linux only so far. Tested with Vaultwarden 1.38.0 and Chrome 159.
 4. Put the agent on the network `agents` and give it the token only. MCP is at `http://vaultwarden-mcp:8787/mcp`, for example: `claude mcp add --transport http vaultwarden-mcp http://vaultwarden-mcp:8787/mcp --header "Authorization: Bearer <token>"`
 5. The agent's browser is at `http://vaultwarden-mcp:8787`, with the same header, for example in Playwright: `chromium.connectOverCDP(url, { headers })`
 
-[deploy/kubernetes/vaultwarden-mcp.yaml](deploy/kubernetes/vaultwarden-mcp.yaml) is the same as one pod. It was checked against the schemas but never run on a cluster.
+[deploy/kubernetes/vaultwarden-mcp.yaml](deploy/kubernetes/vaultwarden-mcp.yaml) is the same as one pod, with TLS in front. It was checked against the schemas, and its TLS part runs in the container test, but the whole was never run on a cluster. [The checklist](docs/cluster-checklist.md) says what to try first, and in which order.
 
-Both need [deploy/seccomp.json](deploy/seccomp.json), which allows three more kernel calls than Docker does. [The design](docs/design.md#network-filter) explains why, and what it costs. HTTP is not encrypted: put a TLS proxy in front if it leaves the machine or a network you trust, and set `url` in `[daemon]` to its `https://` address. Otherwise the answers lead clients back to HTTP, and they send the token there. The proxy has to pass the `Host` header on.
+Both need [deploy/seccomp.json](deploy/seccomp.json), which allows three more kernel calls than Docker does, two of them only in part. [The design](docs/design.md#network-filter) explains why, and what it costs. The Compose file uses HTTP, which is not encrypted, on a network inside one machine. If it leaves the machine, put a TLS proxy in front, as the Kubernetes example does, and set `url` in `[daemon]` to its `https://` address. Otherwise the answers lead clients back to HTTP, and they send the token there. The proxy has to pass the `Host` header on.
 
-Private, loopback and link-local addresses are refused to both browsers. A site on such an address has to be listed: `internal` in the rule, and `--internal` for the agent's browser.
+Both proxies refuse private addresses. A site on one has to be listed with host, port (443 if none is given) and address: `internal` in the rule, and `--internal` for the agent's browser. Loopback, link-local and metadata addresses stay closed, and for the agent's browser every address of the vault. So a site that shares its address with the vault, for example behind the same ingress, cannot be used in the agent's browser.
+
+### If you tried it under its old name
+
+It was called Vaultusher until December 2026, and nothing carries over by itself. Stop the old program, register the MCP server again as `vaultwarden-mcp`, and rename your files and paths. In `[daemon]`, `address = "host:port"` is now `url = "http://host:port"`. After a crash the old program may have left directories `/tmp/vaultusher-*`; the new one does not know their marker and leaves them alone, so delete them once the old one is stopped. In Vaultwarden the program shows up as a new device, and you can remove the old one.
 
 ## Limits
 

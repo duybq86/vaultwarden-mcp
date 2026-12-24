@@ -28,5 +28,5 @@ crates/scrub, from the upstream crate `engine`:
 - Cargo.toml, src/lib.rs: new
 
 deploy/seccomp.json is the default seccomp profile of Docker (https://github.com/moby/profiles, commit
-8c7b0d245fcc96dcb12ded02e1c2a976933cda90), Copyright the Moby authors, licensed under Apache-2.0. Changed: one rule added
-at the end.
+8c7b0d245fcc96dcb12ded02e1c2a976933cda90), Copyright the Moby authors, licensed under Apache-2.0. Changed: three
+rules added at the end, for clone, unshare and chroot.

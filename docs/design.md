@@ -281,6 +281,11 @@ no tool needs them. When the client hangs up, a running sign-in is cancelled.
 - **`url`** is where agents reach it. Every address in an answer starts with it: `browser_endpoint`, and the WebSocket addresses of
   DevTools (`wss` for `https`). Clients follow these and send the token along, so with a TLS proxy it must be the `https` address. A
   test follows them through a TLS proxy.
+- **The example for Kubernetes** encrypts both ways. A small TLS container in the pod takes the requests and passes them on over the
+  loopback of the pod, so this program listens on loopback only. The way to the vault needs `https` in any case: http is accepted for
+  loopback only. An ingress in front would work too, but leaves the way from the ingress to the pod open, unless it encrypts that again.
+- **`--vault-host`** has to be given to the daemon when it shares the agent's browser and `confine_network` is on. When it is not the host of
+  `vault.url`, the daemon does not start. The examples give the daemon and `agent-browser` the same one setting.
 - **Limits.** 64 connections, 16 WebSockets to the agent's browser, 10 s for the head of a request and 10 s for its body. A caller
   without the token is disconnected after the answer. Dead connections end after about two minutes.
 
@@ -307,7 +312,7 @@ included. They share no volume and no processes. Neither of the two browsers see
 
 ```
  agent (other pod or container)
-   |  HTTP with token: /mcp, and DevTools of the agent's browser
+   |  token: /mcp, and DevTools of the agent's browser. TLS in the Kubernetes example, ended by a container of the pod
    v
  +-- pod --------------------------------------------------------------------+
  |  vaultwarden-mcp --127.0.0.1:9222--> agent-browser (launcher, proxy)     |
@@ -334,10 +339,11 @@ shares a loopback with the pod.
 | Master password, vault key, configuration | Other container: no shared volume, no shared processes. Both containers run without root and without capabilities | The agent's browser cannot open these files; privileges are read from `/proc` |
 | The DevTools port without a token | It listens on the loopback of the pod | The port is closed for the agent, and for its browser |
 | From its browser: the loopback and the address of the pod | Network namespace, and the proxy refuses these addresses | By number, by name, by a name of an attacker that leads to loopback, and with a proxy setting that says "direct" |
-| From its browser: the vault | The proxy refuses the host `--vault-host` and every address it has | By name with and without TLS, and by address |
-| From its browser: other private, link-local and special addresses | The proxy refuses them unless `--internal` lists them for that host | A second name of a listed address is refused |
+| From its browser: the vault | The proxy refuses the host `--vault-host` and every address this name leads to, also when `--internal` lists them | By name with and without TLS, by a second name, and by address, each listed with `--internal` |
+| From its browser: private addresses | The proxy refuses them unless `--internal` lists them for this host and port | A second name and a second port of a listed address |
+| From its browser: link-local, metadata and other special addresses | The proxy refuses them, and `--internal` cannot open them | Only in tests of the rules, not over a network |
 
-The test opens the same addresses in a plain browser in a second pod, where all of them answer.
+The test runs with Docker Compose. It opens the same addresses in a plain browser of a second "pod", where all of them answer.
 
 **The agent's browser** needs this because the agent controls it fully, and because a `NetworkPolicy` judges the pod and cannot tell its
 containers apart. `vaultwarden-mcp agent-browser` starts it in the way described below for the private browser. The browser has no
@@ -347,12 +353,18 @@ other choice, but then DevTools, which have no password, would have to be on the
 What stays open:
 
 - The agent can still go where its own pod may go. Keep it from the vault with a network policy of its own.
-- The agent can open every public address with this browser, which includes services of yours on public addresses. If the vault
-  shares its public address with other sites (a content delivery network), these are refused as well, and a second address of the
-  network that `--vault-host` does not resolve to is not recognised.
-- `--internal` counts more than the address of the vault. If the listed site and the vault are behind the same ingress address, the
-  proxy only refuses the name of the vault, and cannot see which name is asked for inside the connection.
-- If the name of the vault cannot be looked up, only hosts listed with `--internal` can be reached.
+- The agent can open every public address with this browser, which includes services of yours on public addresses.
+- The proxy knows the vault by the addresses that the name `--vault-host` leads to at that moment, looked up anew for each connection. A
+  second way to the vault is not recognised: another public name with an address of its own, another edge of a content delivery
+  network, a gateway. On private addresses such a way is closed as long as `--internal` does not list it. A site that shares its address
+  with the vault is refused, since the proxy cannot see which name is asked for inside a connection.
+- If the name of the vault cannot be looked up, nothing can be reached.
+- **An address can lead somewhere else than it says.** The proxy refuses the ranges known to lead to IPv4 addresses (NAT64 with the
+  standard prefixes `64:ff9b::/96` and `64:ff9b:1::/48`, 6to4, Teredo, mapped addresses), shared address space (`100.64.0.0/10`) and the
+  platform services we know of (link-local; Azure `168.63.129.16`; Alibaba Cloud, Oracle, AWS and Google at their fixed addresses). It cannot
+  tell from inside the pod: NAT64 with a prefix of the network's own, addresses that the network plugin or a cloud load
+  balancer translates to something inside, public addresses that are routed privately, and platform services we do not know. The
+  network policy has to cover those, and [the checklist](cluster-checklist.md) has a step for it.
 - Both proxies are ordinary programs in their containers. A bug in Chrome that gives control over its main process, together with one in
   the kernel or the proxy, would get past them.
 
@@ -368,9 +380,11 @@ This does what the gate of section 6 cannot: it is outside of the browser. With 
    origins in the rule (`load_from`). They are open only until the first secret goes in; then their connections are cut before the
    secret is written. Hosts refused before that moment are logged, so that the operator can see what a page lacks.
 4. **Addresses count too.** The proxy looks a name up once, drops every address that is not public (loopback, private, link-local, those
-   of this machine and other special ranges, for IPv4 and IPv6), and connects to exactly what is left. So a name server that gives
+   of this machine, platform services and other special ranges, for IPv4 and IPv6), and connects to exactly what is left. So a name server that gives
    another answer the next time (DNS rebinding) gains nothing. A site on a private address needs `internal = ["host=address"]` in the
-   rule, or a range; it opens these addresses for this host only.
+   rule, or `host:port=address/bits`. It opens these addresses for this host and this port (443 if none is given), and never loopback,
+   link-local, platform services or an address of this machine. An address of the vault is not refused here, unlike in the
+   agent's browser: only origins of the item can be reached, and the operator chose the item.
 5. At most 128 connections are open at once.
 
 If the namespace cannot be made, Vaultwarden MCP does not start. There is no fallback.
@@ -381,7 +395,7 @@ filter judges host and port, not content; the gate still judges addresses. Befor
 
 **What it costs.** Making a namespace without root needs unprivileged user namespaces, exactly what Chrome's own sandbox needs.
 The default seccomp profile of Docker and Kubernetes forbids them. `deploy/seccomp.json` is the profile of Docker plus three
-calls. `clone` and `unshare` may make user, process and network namespaces, and no mount, IPC, host name, cgroup or time namespaces; a test
+rules. `clone` and `unshare` may make user, process and network namespaces, and no mount, IPC, host name, cgroup or time namespaces; a test
 tries each. `chroot` has no condition, because seccomp cannot look at a path. The kernel allows it only to a process
 with `CAP_SYS_CHROOT`, which here exists only inside a user namespace. `clone3` stays off, since seccomp cannot see its flags. The container needs no capability, no root and no privileged mode.
 The price is that a hostile process in the container can reach more kernel code, which has had bugs. The gain is that Chrome keeps
