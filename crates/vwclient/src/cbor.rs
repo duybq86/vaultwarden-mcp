@@ -11,9 +11,16 @@ const DEPTH: u8 = 8;
 /// No map that is read here has more entries. Looking for equal keys takes long in a big one.
 const ENTRIES: u64 = 64;
 
+/// Nor has a list more elements: the fields, addresses and passkeys of an item.
+const ELEMENTS: u64 = 1000;
+
+/// All values of one input together. A value takes many times the memory of the one byte that it may be in the input.
+const VALUES: u32 = 20_000;
+
 const BAD: Error = Error::Decrypt("bad cbor");
 
-#[derive(Debug, PartialEq, Eq)]
+/// It has no `Debug`, and [`Map`] neither: the content can be secret.
+#[derive(PartialEq, Eq)]
 pub(crate) enum Value<'a> {
     Int(i128),
     Bytes(&'a [u8]),
@@ -25,13 +32,13 @@ pub(crate) enum Value<'a> {
 }
 
 /// A map without two equal keys.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct Map<'a>(Vec<(Value<'a>, Value<'a>)>);
 
 impl<'a> Value<'a> {
     pub(crate) fn parse(data: &'a [u8]) -> Result<Self> {
-        let mut rest = data;
-        let v = value(&mut rest, DEPTH)?;
+        let (mut rest, mut left) = (data, VALUES);
+        let v = value(&mut rest, DEPTH, &mut left)?;
         if rest.is_empty() { Ok(v) } else { Err(BAD) }
     }
 
@@ -109,7 +116,9 @@ fn take<'a>(rest: &mut &'a [u8], n: u64) -> Result<&'a [u8]> {
     Ok(out)
 }
 
-fn value<'a>(rest: &mut &'a [u8], depth: u8) -> Result<Value<'a>> {
+/// `left` is how many values the input may still have.
+fn value<'a>(rest: &mut &'a [u8], depth: u8, left: &mut u32) -> Result<Value<'a>> {
+    *left = left.checked_sub(1).ok_or(BAD)?;
     let depth = depth.checked_sub(1).ok_or(BAD)?;
     let first = take(rest, 1)?[0];
     let (major, low) = (first >> 5, first & 0x1f);
@@ -133,21 +142,21 @@ fn value<'a>(rest: &mut &'a [u8], depth: u8) -> Result<Value<'a>> {
         1 => Value::Int(-1 - i128::from(n)),
         2 => Value::Bytes(take(rest, n)?),
         3 => Value::Text(std::str::from_utf8(take(rest, n)?).map_err(|_| BAD)?),
-        4 => {
+        4 if n <= ELEMENTS => {
             let mut out = Vec::new();
             for _ in 0..n {
-                out.push(value(rest, depth)?);
+                out.push(value(rest, depth, left)?);
             }
             Value::List(out)
         }
         5 if n <= ENTRIES => {
             let mut out = Map(Vec::new());
             for _ in 0..n {
-                let k = value(rest, depth)?;
+                let k = value(rest, depth, left)?;
                 if !matches!(k, Value::Int(_) | Value::Text(_)) || out.find(&k).is_some() {
                     return Err(BAD);
                 }
-                let v = value(rest, depth)?;
+                let v = value(rest, depth, left)?;
                 out.0.push((k, v));
             }
             Value::Map(out)
@@ -180,4 +189,36 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
 pub(crate) fn put_text(out: &mut Vec<u8>, s: &str) {
     head(out, 3, s.len() as u64);
     out.extend_from_slice(s.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list with `n` elements of these bytes.
+    fn list(n: u64, element: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        head(&mut out, 4, n);
+        (0..n).for_each(|_| out.extend_from_slice(element));
+        out
+    }
+
+    #[test]
+    fn a_big_input_is_refused() {
+        let ok = |b: &[u8]| Value::parse(b).is_ok();
+        assert!(ok(&list(ELEMENTS, &[0])));
+        assert!(!ok(&list(ELEMENTS + 1, &[0])));
+        // lists in a list: each one is small enough, and all together count
+        let inner = list(ELEMENTS - 1, &[0]);
+        let most = u64::from(VALUES) / ELEMENTS;
+        assert!(ok(&list(most - 1, &inner)));
+        assert!(!ok(&list(most, &inner)));
+        // so do the entries of maps
+        let mut entries = vec![0xa2];
+        entries.extend([0, 0, 1, 0]); // five values
+        assert!(ok(&list(9, &list(400, &entries))));
+        assert!(!ok(&list(10, &list(400, &entries))));
+        // a length that is only claimed
+        assert!(!ok(&[0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]));
+    }
 }
