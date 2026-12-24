@@ -39,6 +39,14 @@ fn id(v: &Value) -> Result<String> {
         .ok_or(AgentError::BrowserUnavailable)
 }
 
+/// The tab of a sign-in, as far as that has come.
+#[derive(Default)]
+pub struct Tab {
+    page: Option<String>,
+    /// The cookie may be in the profile. Before that, the profile may hold the session of an earlier sign-in, which still works.
+    filled: bool,
+}
+
 const FILE: &str = "cookie";
 
 /// The directories for the cookie file.
@@ -111,8 +119,8 @@ impl Orca<'_> {
         id(&self.run(&new).await?["profile"]["id"])
     }
 
-    /// Opens a tab with this session in a profile, within `limit`, and returns its id. While `tab` holds an id, that tab and the session
-    /// in it are there: when this fails or is stopped, [`Orca::take_back`] is still to be done.
+    /// Opens a tab with this session in a profile, within `limit`, and returns its id. When this fails or is stopped,
+    /// [`Orca::take_back`] is still to be done with `tab`.
     ///
     /// # Errors
     /// [`AgentError::SessionNotTransferred`], [`AgentError::BrowserUnavailable`], [`AgentError::BrowserCommand`], [`AgentError::Timeout`].
@@ -121,7 +129,7 @@ impl Orca<'_> {
         profile: &str,
         s: &Session<'_>,
         limit: Duration,
-        tab: &mut Option<String>,
+        tab: &mut Tab,
     ) -> Result<String> {
         let page = tokio::time::timeout(limit, self.try_open(profile, s, tab))
             .await
@@ -132,20 +140,20 @@ impl Orca<'_> {
         Ok(page)
     }
 
-    /// Removes the session from a tab and closes it.
-    pub async fn take_back(&self, page: &str, cookie: &str) {
-        let _ = self
-            .run(&["cookie", "delete", "--page", page, "--name", cookie])
-            .await;
+    /// Removes the session from a tab, if it may be there, and closes the tab.
+    pub async fn take_back(&self, tab: &Tab, cookie: &str) {
+        let Some(page) = &tab.page else {
+            return;
+        };
+        if tab.filled {
+            let _ = self
+                .run(&["cookie", "delete", "--page", page, "--name", cookie])
+                .await;
+        }
         let _ = self.run(&["tab", "close", "--page", page]).await;
     }
 
-    async fn try_open(
-        &self,
-        profile: &str,
-        s: &Session<'_>,
-        tab: &mut Option<String>,
-    ) -> Result<String> {
+    async fn try_open(&self, profile: &str, s: &Session<'_>, tab: &mut Tab) -> Result<String> {
         let mut end = Err(AgentError::BrowserUnavailable);
         // On a server the first way fails when no desktop shows its tabs.
         for headless in [false, true] {
@@ -159,9 +167,11 @@ impl Orca<'_> {
                 Ok(r) => match id(&r["browserPageId"]) {
                     Ok(page) => page,
                     Err(e) => {
-                        // Nothing is in this tab yet. In this form the id cannot be taken for an option.
-                        if let Some(odd) = r["browserPageId"].as_str() {
-                            let page = format!("--page={}", odd.replace('\0', ""));
+                        // Nothing is in this tab yet. In this form the id cannot be taken for an option. Without an id, Orca would
+                        // take the tab that the user looks at.
+                        let odd = r["browserPageId"].as_str().unwrap_or("").replace('\0', "");
+                        if !odd.trim().is_empty() {
+                            let page = format!("--page={odd}");
                             let _ = self.run(&["tab", "close", &page]).await;
                         }
                         return Err(e);
@@ -172,18 +182,18 @@ impl Orca<'_> {
                     continue;
                 }
             };
-            *tab = Some(page.clone());
-            match self.fill(&page, s).await {
+            tab.page = Some(page.clone());
+            match self.fill(&page, s, &mut tab.filled).await {
                 Ok(()) => return Ok(page),
                 Err(e) => end = Err(e),
             }
-            self.take_back(&page, s.cookie.0).await;
-            *tab = None;
+            self.take_back(tab, s.cookie.0).await;
+            *tab = Tab::default();
         }
         end
     }
 
-    async fn fill(&self, page: &str, s: &Session<'_>) -> Result<()> {
+    async fn fill(&self, page: &str, s: &Session<'_>, filled: &mut bool) -> Result<()> {
         self.at(page, s.quiet).await?;
         let (name, value) = s.cookie;
         {
@@ -205,6 +215,7 @@ impl Orca<'_> {
                 .map_err(|_| failed)?;
             write!(f, "{name}={value}").map_err(|_| failed)?;
             let command = format!("cookies set --curl {name_of} --url {}", s.quiet);
+            *filled = true;
             self.run(&["exec", "--page", page, "--command", &command])
                 .await?;
         } // the file is gone

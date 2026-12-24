@@ -143,8 +143,8 @@ fn keep(log: &Log, r: Req) -> Req {
 }
 
 /// Stands in for `orca`: writes down its arguments, the cookie file and its mode, and answers like Orca. `answer` is what the page
-/// says after it has asked for the session again. Two other values: with `hang` the command that sets the cookie never ends, and with `odd id`
-/// the new tab has a strange id.
+/// says after it has asked for the session again. Other values: with `hang` the command that sets the cookie never ends, with `odd id` and
+/// `no id` the new tab has a strange id or none, and with `moved` it is soon at another address.
 fn fake_orca(dir: &std::path::Path, answer: &str) -> (PathBuf, PathBuf) {
     let log = dir.join("orca.log");
     let hang = if answer == "hang" {
@@ -152,7 +152,12 @@ fn fake_orca(dir: &std::path::Path, answer: &str) -> (PathBuf, PathBuf) {
     } else {
         ""
     };
-    let tab = if answer == "odd id" { "--all x" } else { "t-1" };
+    let tab = match answer {
+        "odd id" => "--all x",
+        "no id" => " ",
+        _ => "t-1",
+    };
+    let place = if answer == "moved" { "moved" } else { "url" };
     let script = format!(
         r#"exec 9>>'{log}'; flock 9; echo "$*" >&9
 ok() {{ echo "{{\"id\":\"x\",\"ok\":true,\"result\":$1}}"; }}
@@ -160,7 +165,7 @@ case "$*" in
   "tab profile list"*) ok '{{"profiles":[{{"id":"default","scope":"default","label":"Default"}}]}}';;
   "tab profile create"*) ok '{{"profile":{{"id":"p-1","scope":"isolated"}}}}';;
   *--headless*|"tab create"*) echo "$*" | sed 's/.*--url \([^ ]*\).*/\1/' >'{dir}/url'; ok '{{"browserPageId":"{tab}"}}';;
-  *"--expression location.href "*) ok "{{\"result\":\"$(cat '{dir}/url')\"}}";;
+  *"--expression location.href "*) ok "{{\"result\":\"$(cat '{dir}/{place}')\"}}";;
   *"cookies set --curl"*) f=$(echo "$*" | sed 's/.*--curl \([^ ]*\).*/\1/'); echo "FILE $(stat -c %a "$f") $(cat "$f")" >&9; {hang}
     ok '{{"set":true}}';;
   eval*) ok '{{"result":"{answer}"}}';;
@@ -169,6 +174,7 @@ esac"#,
         log = log.display(),
         dir = dir.display(),
     );
+    std::fs::write(dir.join("moved"), "http://elsewhere.test/").unwrap();
     let program = stand_in(dir, &script);
     (program, log)
 }
@@ -638,6 +644,38 @@ async fn a_tab_with_a_strange_id_is_closed() {
     let told = w.orca();
     assert!(told.contains("tab close --page=--all x"), "{told}");
     assert!(!told.contains("FILE"));
+    assert_eq!(w.count("POST /web/session/destroy"), 1);
+    s.finish().await;
+}
+
+/// Orca would close the tab that the user looks at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_without_an_id_is_left_alone() {
+    let w = world("").await;
+    let rules = rule(&w.vault.ids[0], "web_login", "");
+    let mut s = w.server_with("no id", &rules).await;
+    assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "browser_unavailable");
+    let told = w.orca();
+    assert!(told.contains("tab create"), "{told}");
+    assert!(
+        !told.contains("tab close") && !told.contains("cookie"),
+        "{told}"
+    );
+    assert_eq!(w.count("POST /web/session/destroy"), 1);
+    s.finish().await;
+}
+
+/// The profile may still have the session of the last sign-in. As long as the new one is not in it, there is nothing to remove.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_session_stays_when_the_new_one_never_got_there() {
+    let w = world("").await;
+    let rules = rule(&w.vault.ids[0], "web_login", "");
+    let mut s = w.server_with("moved", &rules).await;
+    let e = w.login(&mut s, 0).await.unwrap_err();
+    assert_eq!(e, "session_not_transferred");
+    let told = w.orca();
+    assert!(told.contains("tab close --page t-1"), "{told}");
+    assert!(!told.contains("cookie") && !told.contains("FILE"), "{told}");
     assert_eq!(w.count("POST /web/session/destroy"), 1);
     s.finish().await;
 }

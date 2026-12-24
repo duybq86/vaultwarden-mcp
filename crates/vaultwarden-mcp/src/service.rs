@@ -21,7 +21,7 @@ use crate::gate::Gate;
 use crate::guard::Guard;
 use crate::login::Login;
 use crate::odoo;
-use crate::orca::Orca;
+use crate::orca::{Orca, Tab};
 use crate::origin::Binding;
 use crate::passkey::{self, Authenticator};
 use crate::share::{self, Share};
@@ -75,8 +75,7 @@ enum Target<'a> {
 #[derive(Default)]
 struct Opened {
     site: Option<Site>,
-    /// The id of a tab in Orca.
-    tab: Option<String>,
+    tab: Tab,
 }
 
 /// Runs slow arithmetic away from the threads that serve connections.
@@ -435,9 +434,9 @@ impl Service {
         };
         let close = async {
             let program = self.browser().ok().and_then(|b| b.orca.as_ref());
-            if let (Some(program), Some(tab)) = (program, &opened.tab) {
+            if let Some(program) = program {
                 let orca = Orca(program);
-                let close = orca.take_back(tab, odoo::COOKIE);
+                let close = orca.take_back(&opened.tab, odoo::COOKIE);
                 let _ = tokio::time::timeout(TAKE_BACK, close).await;
             }
         };
