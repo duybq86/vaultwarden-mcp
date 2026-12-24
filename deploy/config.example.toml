@@ -27,5 +27,5 @@ item = "00000000-0000-4000-8000-000000000001"
 actions = ["web_login"]
 # Other origins the login page needs scripts from. Open until the password goes in. The log names what was refused.
 # load_from = ["https://static.example.com"]
-# Hosts of the site that are not on public addresses. All others are refused.
-# internal = ["intranet.example.com=10.1.2.3"]    # or a range: =10.1.2.0/24
+# Hosts of the site on private addresses, which are refused otherwise.
+# internal = ["intranet.example.com=10.1.2.3"]    # port 443; else intranet.example.com:8443=, and a range: =10.1.2.0/24

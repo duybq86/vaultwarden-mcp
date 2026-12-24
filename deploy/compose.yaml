@@ -27,6 +27,8 @@ x-hardened: &hardened
 services:
   vaultwarden-mcp:
     <<: *hardened
+    # The same host as below. When it is not the host of vault.url in config.toml, the daemon does not start.
+    command: [vaultwarden-mcp, daemon, --config, /etc/vaultwarden-mcp/config.toml, --vault-host, "${VAULT_HOST:?set it to the host name of the vault}"]
     networks: [agents, outside]
     volumes:
       - ${VAULTWARDEN_MCP_DIR:-.}/config.toml:/etc/vaultwarden-mcp/config.toml:ro
@@ -35,9 +37,10 @@ services:
   # The agent's browser. Its DevTools port has no password, so it is open on the loopback interface only, which these two
   # containers share. Agents reach it through Vaultwarden MCP, with the token.
   # The browser itself does not see that interface. It has a network of its own, and a proxy as the only way out, which leads to
-  # public addresses other than those of the vault. For a site on another address add, before the "--":
+  # public addresses other than those of the vault. For a site on a private address add, before the "--":
   #   - --internal
-  #   - intranet.example.com=10.1.2.3     (or a range: =10.1.2.0/24)
+  #   - intranet.example.com=10.1.2.3     (port 443; else intranet.example.com:8443=, and a range: =10.1.2.0/24)
+  # It never opens an address of the vault. A site behind the same address as the vault cannot be used.
   # After Vaultwarden MCP was started anew, start this one anew as well: docker compose up -d --force-recreate
   agent-browser:
     <<: *hardened
@@ -62,7 +65,7 @@ services:
   #   secrets: [token]
 
 networks:
-  # Between agents and Vaultwarden MCP; no way to the internet.
+  # Between agents and Vaultwarden MCP; no way to the internet. HTTP, so only for a network inside one machine.
   agents:
     internal: true
   outside:

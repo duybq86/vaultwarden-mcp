@@ -28,6 +28,12 @@ TEST_DRIVER=$(cargo test -p vaultwarden-mcp --test container --no-run --message-
 export TEST_DRIVER
 test -x "$TEST_DRIVER" || fail "the driver was not built"
 cp deploy/config.example.toml "$TEST_DIR/example.toml"
+manifest=deploy/kubernetes/vaultwarden-mcp.yaml
+TLS_IMAGE=$(sed -n 's/^ *image: \(nginx:.*\)/\1/p' "$manifest")
+export TLS_IMAGE
+awk '/^  nginx.conf: \|/ {on = 1; next} on && !/^    / {exit} on {print substr($0, 5)}' "$manifest" >"$TEST_DIR/nginx.conf"
+grep -q ssl_certificate_key "$TEST_DIR/nginx.conf" || fail "no nginx.conf in the manifest"
+mkdir "$TEST_DIR/tls"
 
 echo "== the image"
 in_image() { docker run --rm --read-only --cap-drop ALL --network none --entrypoint sh "$name" -c "$1"; }
@@ -56,7 +62,7 @@ for _ in $(seq 300); do [ -e "$TEST_DIR/ready" ] && break; sleep 0.2; done
 compose up -d
 status=$(timeout "${VAULTWARDEN_MCP_TEST_TIMEOUT:-150}" docker wait "$(compose ps -aq driver)") || status=timeout
 compose logs --no-log-prefix driver
-[ "$status" = 0 ] || { compose logs vaultwarden-mcp unfiltered; fail "driver: $status"; }
+[ "$status" = 0 ] || { compose logs vaultwarden-mcp unfiltered; compose logs tls; fail "driver: $status"; }
 
 echo "== what is left"
 id=$(compose ps -q vaultwarden-mcp)

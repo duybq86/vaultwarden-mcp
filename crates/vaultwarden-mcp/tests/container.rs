@@ -21,7 +21,11 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
 use vwclient::testkit::{Item, Req, Resp, Server as Web};
 
 const TOKEN: &str = "test-token-0123456789abcdef-0123456789abcdef";
-const NAMES: [&str; 5] = ["vault", "shop", "cdn", "other", "evil"];
+const NAMES: [&str; 6] = ["vault", "alias", "shop", "cdn", "other", "evil"];
+/// The certificate of the TLS container is for this name.
+const POD: &str = "vaultwarden-mcp";
+/// Where the vault is. The same container, on a network of its own.
+const VAULT: &str = "172.29.214.200";
 /// Where this container is, for attacks that need no name.
 const HERE: &str = "172.29.213.200";
 const UDP: u16 = 4433;
@@ -34,8 +38,8 @@ fn note(log: &Log, line: String) {
     log.lock().unwrap().push(line);
 }
 
-/// A certificate authority and a server certificate for the names of this test.
-fn certificates() -> (rcgen::Certificate, TlsAcceptor) {
+/// A certificate authority and a server certificate for the names of this test, with its key as PEM.
+fn certificates() -> (rcgen::Certificate, TlsAcceptor, [String; 2]) {
     let key = KeyPair::generate().unwrap();
     let mut p = CertificateParams::new(Vec::new()).unwrap();
     p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -43,7 +47,7 @@ fn certificates() -> (rcgen::Certificate, TlsAcceptor) {
     let issuer = Issuer::new(p, key);
     let own = KeyPair::generate().unwrap();
     let mut names: Vec<String> = NAMES.iter().map(|n| format!("{n}.example.test")).collect();
-    names.push(HERE.into());
+    names.extend([HERE.into(), POD.into()]);
     let leaf = CertificateParams::new(names)
         .unwrap()
         .signed_by(&own, &issuer)
@@ -58,7 +62,8 @@ fn certificates() -> (rcgen::Certificate, TlsAcceptor) {
             PrivatePkcs8KeyDer::from(own.serialize_der()).into(),
         )
         .unwrap();
-    (ca, TlsAcceptor::from(Arc::new(tls)))
+    let files = [leaf.pem(), own.serialize_pem()];
+    (ca, TlsAcceptor::from(Arc::new(tls)), files)
 }
 
 /// Listens for TLS and passes what is inside on.
@@ -345,6 +350,11 @@ async fn agents_browser_stays_out(a: &Agent, plain: &Agent) {
             "http://vault.example.test/".into(),
             "https://vault.example.test/".into(),
             format!("http://{HERE}/"),
+            // opened with --internal, but these are addresses of the vault
+            "https://alias.example.test/".into(),
+            format!("http://{VAULT}/"),
+            // the shop on another port than the one that was opened
+            "http://shop.example.test/".into(),
             // the same address as the shop, but not opened under this name
             "https://other.example.test/".into(),
         ] {
@@ -375,13 +385,59 @@ async fn agents_browser_stays_out(a: &Agent, plain: &Agent) {
     println!("the agent's browser reaches the site, and neither the vault nor the pod");
 }
 
-async fn wait_for(host: &str) {
+/// The TLS container of the Kubernetes example: a request, and a WebSocket to the agent's browser.
+async fn through_tls(ca: &rcgen::Certificate) {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca.der().clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(client));
+    let connect = async || {
+        let c = TcpStream::connect((POD, 8443)).await.unwrap();
+        tls.connect(POD.try_into().unwrap(), c).await.unwrap()
+    };
+    let get = async |headers: &str| {
+        let mut c = connect().await;
+        let r = format!("GET /json/version HTTP/1.1\r\n{headers}Connection: close\r\n\r\n");
+        c.write_all(r.as_bytes()).await.unwrap();
+        let mut a = String::new();
+        let _ = c.read_to_string(&mut a).await;
+        a
+    };
+    let refused = get(&format!("Host: {POD}:8787\r\n")).await;
+    assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+    let a = get(&Agent(POD).headers()).await;
+    let v: Value = serde_json::from_str(a.split_once("\r\n\r\n").unwrap().1).expect(&a);
+    let mut r = v["webSocketDebuggerUrl"]
+        .as_str()
+        .unwrap()
+        .into_client_request()
+        .unwrap();
+    let auth = format!("Bearer {TOKEN}").parse().unwrap();
+    r.headers_mut().insert("Authorization", auth);
+    let (mut ws, _) = tokio_tungstenite::client_async(r, connect().await)
+        .await
+        .unwrap();
+    let ask = json!({"id": 1, "method": "Browser.getVersion"});
+    ws.send(Message::text(ask.to_string())).await.unwrap();
+    let Some(Ok(Message::Text(t))) = ws.next().await else {
+        panic!("no answer")
+    };
+    assert!(t.contains("product"), "{t}");
+    println!("the TLS container of the Kubernetes example passes requests and DevTools on");
+}
+
+async fn wait_for(host: &str, port: u16) {
     let begin = Instant::now();
     // Each try is short: before the container exists, its name may lead anywhere.
     let one = Duration::from_secs(1);
     let up = async || {
         matches!(
-            tokio::time::timeout(one, TcpStream::connect((host, 8787))).await,
+            tokio::time::timeout(one, TcpStream::connect((host, port))).await,
             Ok(Ok(_))
         )
     };
@@ -399,7 +455,7 @@ async fn wait_for(host: &str) {
 async fn image_and_compose_file() {
     let dir = PathBuf::from(std::env::var("TEST_DIR").unwrap());
     let log = Log::default();
-    let (ca, tls) = certificates();
+    let (ca, tls, [cert, key]) = certificates();
     let l = Arc::clone(&log);
     let web = Web::start(move |r| sites(&r, &l)).await;
     let inside = web.url.trim_start_matches("http://").to_owned();
@@ -460,9 +516,12 @@ async fn image_and_compose_file() {
         &json!({"CACertificates": [STANDARD.encode(ca.der())]}).to_string(),
         0o644,
     );
+    write("tls/tls.crt", &cert, 0o644);
+    write("tls/tls.key", &key, 0o600);
     write("ready", "", 0o600);
-    wait_for("vaultwarden-mcp").await;
-    wait_for("unfiltered").await;
+    wait_for(POD, 8787).await;
+    wait_for(POD, 8443).await;
+    wait_for("unfiltered", 8787).await;
 
     // who may call
     let a = Agent("vaultwarden-mcp");
@@ -540,6 +599,7 @@ async fn image_and_compose_file() {
         "{seen:?}"
     );
 
+    through_tls(&ca).await;
     agents_browser_stays_out(&a, &u).await;
     let r = a.tool("web_login", json!({"item_id": v.ids[1]})).await;
     assert_ne!(

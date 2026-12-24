@@ -10,9 +10,12 @@ x-test: &test
 services:
   vaultwarden-mcp:
     <<: *test
+    networks: [agents, outside, vault]
   agent-browser:
-    # as in compose.yaml, and the made-up shop is on a private address
-    command: [vaultwarden-mcp, agent-browser, --vault-host, vault.example.test, --internal, shop.example.test=172.29.213.200, --,
+    # as in compose.yaml, and the made-up shop is on a private address. The other --internal try to open the vault.
+    command: [vaultwarden-mcp, agent-browser, --vault-host, vault.example.test, --internal, shop.example.test=172.29.213.200,
+      --internal, vault.example.test=172.29.214.200, --internal, "vault.example.test:80=172.29.214.200",
+      --internal, alias.example.test=172.29.214.0/24, --internal, "172.29.214.200:80=172.29.214.200", --,
       /opt/google/chrome/chrome, --headless=new, --user-data-dir=/tmp/profile, --password-store=basic, --no-first-run, "about:blank"]
     volumes:
       - ${TEST_DIR}/policy.json:/etc/opt/chrome/policies/managed/test.json:ro
@@ -23,7 +26,7 @@ services:
     extends: {file: compose.yaml, service: vaultwarden-mcp}
     <<: *test
     command: [vaultwarden-mcp, daemon, --config, /etc/vaultwarden-mcp/unfiltered.toml]
-    networks: [agents, outside]
+    networks: [agents, outside, vault]
     volumes:
       - ${TEST_DIR}/policy.json:/etc/opt/chrome/policies/managed/test.json:ro
       - ${TEST_DIR}/ca.pem:/etc/vaultwarden-mcp/ca.crt:ro
@@ -41,6 +44,20 @@ services:
       - ${TEST_DIR}/policy.json:/etc/opt/chrome/policies/managed/test.json:ro
     command: [/opt/google/chrome/chrome, --headless=new, --remote-debugging-port=9222, --user-data-dir=/tmp/profile, --password-store=basic, --no-first-run, "about:blank"]
 
+  # TLS in front, with the image and the configuration of deploy/kubernetes/vaultwarden-mcp.yaml.
+  tls:
+    image: ${TLS_IMAGE}
+    user: "${VAULTWARDEN_MCP_UID}:${VAULTWARDEN_MCP_GID}"
+    network_mode: service:vaultwarden-mcp
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:mode=1777"]
+    volumes:
+      - ${TEST_DIR}/nginx.conf:/etc/tls/nginx.conf:ro
+      - ${TEST_DIR}/tls:/run/secrets/tls:ro
+    command: [nginx, -e, /dev/stderr, -c, /etc/tls/nginx.conf, -g, daemon off;]
+
   driver:
     image: ${VAULTWARDEN_MCP_IMAGE}
     user: "${VAULTWARDEN_MCP_UID}:${VAULTWARDEN_MCP_GID}"
@@ -55,7 +72,10 @@ services:
       agents:
       outside:
         ipv4_address: 172.29.213.200
-        aliases: [vault.example.test, shop.example.test, cdn.example.test, other.example.test, evil.example.test]
+        aliases: [shop.example.test, cdn.example.test, other.example.test, evil.example.test]
+      vault:
+        ipv4_address: 172.29.214.200
+        aliases: [vault.example.test, alias.example.test]
   vaultwarden:
     image: ${VAULTWARDEN_MCP_TEST_IMAGE:-vaultwarden/server:1.38.0}
     environment: {I_REALLY_WANT_VOLATILE_STORAGE: "true", SIGNUPS_ALLOWED: "true"}
@@ -66,3 +86,6 @@ networks:
   outside:
     ipam:
       config: [{subnet: 172.29.213.0/24}]
+  vault:
+    ipam:
+      config: [{subnet: 172.29.214.0/24}]

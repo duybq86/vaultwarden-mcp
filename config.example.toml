@@ -47,7 +47,7 @@ actions = ["web_login"]
 # origins = ["https://login.example.com"]
 # Optional, only with confine_network: other origins the login page needs scripts from. Open until the first secret goes in.
 # load_from = ["https://static.example.com"]
-# Optional, only with confine_network: hosts on private or loopback addresses, which are refused otherwise.
-# internal = ["intranet.example.com=10.1.2.3"]    # or a range: =10.1.2.0/24
+# Optional, only with confine_network: hosts on private addresses, which are refused otherwise.
+# internal = ["intranet.example.com=10.1.2.3"]    # port 443; else intranet.example.com:8443=, and a range: =10.1.2.0/24
 # expires = "2027-06-30T00:00:00Z"
 # max_uses = 20    # per run of the server
