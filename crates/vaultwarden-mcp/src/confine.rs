@@ -45,10 +45,11 @@ fn places(origins: &[String]) -> HashSet<Place> {
         .collect()
 }
 
-/// Addresses that are not public and that the operator opened for one host, written `host=address` or `host=address/bits`.
+/// Addresses that are not public and that the operator opened for one host and port, written `host=address` or
+/// `host:port=address/bits`. Without a port it is 443.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Internal {
-    host: String,
+    place: Place,
     net: IpAddr,
     bits: u32,
 }
@@ -56,9 +57,15 @@ pub struct Internal {
 impl Internal {
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        let (host, net) = s.split_once('=')?;
-        let fine = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-._:".contains(&c);
-        if host.is_empty() || !host.bytes().all(fine) {
+        let (to, net) = s.split_once('=')?;
+        // an IPv6 address as host stands in brackets
+        let after = to.rfind(']').map_or(0, |i| i + 1);
+        let (host, port) = match to[after..].rfind(':') {
+            Some(i) => (&to[..after + i], to[after + i + 1..].parse().ok()?),
+            None => (to, 443),
+        };
+        let u = url::Url::parse(&format!("https://{host}/")).ok()?;
+        if u.host_str() != Some(host) || port == 0 {
             return None;
         }
         let (net, bits) = match net.split_once('/') {
@@ -67,8 +74,9 @@ impl Internal {
         };
         let (least, all) = if net.is_ipv4() { (8, 32) } else { (16, 128) };
         let bits = bits.unwrap_or(all);
-        (least..=all).contains(&bits).then(|| Internal {
-            host: host.into(),
+        let fine = (least..=all).contains(&bits) && net == net.to_canonical();
+        fine.then(|| Internal {
+            place: (host.trim_matches(['[', ']']).into(), port),
             net,
             bits,
         })
@@ -83,10 +91,12 @@ impl Internal {
     }
 }
 
-/// Whether an address belongs to the public internet. Loopback, private, link-local and all other special ranges do not, nor do
-/// IPv6 ranges that lead to an IPv4 address.
+/// Whether an address belongs to the public internet, as far as the address itself tells. Loopback, private, link-local and all
+/// other special ranges do not, nor do IPv6 ranges that lead to an IPv4 address (NAT64, 6to4, Teredo) and known services of
+/// cloud platforms. A gateway with a prefix of its own cannot be told from here.
 fn is_public(ip: IpAddr) -> bool {
     match ip {
+        _ if is_platform(ip) => false,
         IpAddr::V4(i) => {
             let [a, b, c, _] = i.octets();
             !(a == 0
@@ -102,6 +112,7 @@ fn is_public(ip: IpAddr) -> bool {
         }
         IpAddr::V6(i) => {
             let [a, b, ..] = i.segments();
+            // Only this range is public. NAT64 (64:ff9b::/96 and 64:ff9b:1::/48) and mapped IPv4 addresses are outside of it.
             a & 0xe000 == 0x2000
                 && a != 0x2002
                 && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
@@ -110,9 +121,28 @@ fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-/// Whether this machine, container or pod itself has the address. It may be a public one.
-fn is_own(ip: IpAddr) -> bool {
-    std::net::UdpSocket::bind((ip, 0)).is_ok()
+/// Services that cloud platforms offer to every machine at a fixed address outside of link-local: metadata, keys, agents.
+fn is_platform(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(i) => matches!(
+            i.octets(),
+            [168, 63, 129, 16] | [100, 100, 100, 200] | [192, 0, 0, 192]
+        ), // Azure, Alibaba, Oracle
+        IpAddr::V6(i) => matches!(i.segments(), [0xfd00, 0xec2, ..] | [0xfd20, 0xce, ..]), // AWS, Google
+    }
+}
+
+/// Addresses that no setting opens: those of this machine, container or pod itself (also a public one), loopback, link-local,
+/// services of the platform, and everything that is neither public nor a private network.
+fn is_closed(ip: IpAddr) -> bool {
+    let special = match ip {
+        IpAddr::V4(i) => {
+            let a = i.octets()[0];
+            a == 0 || a >= 224 || i.is_loopback() || i.is_link_local()
+        }
+        IpAddr::V6(i) => !(is_public(ip) || i.is_unique_local()),
+    };
+    special || is_platform(ip) || std::net::UdpSocket::bind((ip, 0)).is_ok()
 }
 
 /// Looks up a name, or reads an address.
@@ -136,6 +166,8 @@ pub struct Reach {
     vault: Option<String>,
     internal: Vec<Internal>,
     lookup: Lookup,
+    /// [`is_closed`]
+    closed: fn(IpAddr) -> bool,
 }
 
 impl Reach {
@@ -146,6 +178,7 @@ impl Reach {
             vault: None,
             internal,
             lookup: Box::new(|h| Box::pin(system_lookup(h))),
+            closed: is_closed,
         }
     }
 
@@ -168,31 +201,33 @@ impl Reach {
         }
     }
 
-    /// The addresses of a host that may be dialed. This looks each name up once, and the caller dials what comes back: a name
+    /// The addresses of a place that may be dialed. This looks each name up once, and the caller dials what comes back: a name
     /// server that gives another answer the next time gains nothing.
-    async fn addresses(&self, host: &str) -> Dial {
-        let found = (self.lookup)(host.into()).await;
+    async fn addresses(&self, place: &Place) -> Dial {
+        let found = (self.lookup)(place.0.clone()).await;
         if found.is_empty() {
             return Dial::Unknown;
         }
-        let nets: Vec<_> = self.internal.iter().filter(|i| i.host == host).collect();
-        let fine: Vec<_> = if nets.is_empty() {
-            let vault = match &self.vault {
-                Some(v) => {
-                    let a = (self.lookup)(v.clone()).await;
-                    if a.is_empty() {
-                        return Dial::Refused; // cannot tell whether this leads to the vault
-                    }
-                    a
+        let vault = match &self.vault {
+            Some(v) => {
+                let a = (self.lookup)(v.clone()).await;
+                if a.is_empty() {
+                    return Dial::Refused; // cannot tell whether this leads to the vault
                 }
-                None => Vec::new(),
-            };
-            let fine = |ip: &IpAddr| is_public(*ip) && !is_own(*ip) && !vault.contains(ip);
-            found.into_iter().filter(fine).collect()
-        } else {
-            let fine = |ip: &IpAddr| nets.iter().any(|n| n.covers(*ip));
-            found.into_iter().filter(fine).collect()
+                a
+            }
+            None => Vec::new(),
         };
+        let listed = |ip| {
+            self.internal
+                .iter()
+                .any(|i| i.place == *place && i.covers(ip))
+        };
+        let fine: Vec<_> = found
+            .into_iter()
+            .filter(|ip| is_public(*ip) || listed(*ip))
+            .filter(|ip| !(self.closed)(*ip) && !vault.contains(ip))
+            .collect();
         if fine.is_empty() {
             Dial::Refused
         } else {
@@ -357,7 +392,7 @@ async fn answer(c: &mut TcpStream, code: u8) -> bool {
 /// Connects to a place that the rules let through by name, if its address is allowed as well.
 async fn tunnel(mut c: TcpStream, place: Place, rules: Arc<Rules>, _room: OwnedSemaphorePermit) {
     let dial = async {
-        let ips = match rules.reach.addresses(&place.0).await {
+        let ips = match rules.reach.addresses(&place).await {
             Dial::To(ips) => ips,
             Dial::Unknown => return Err(4),
             Dial::Refused => {
@@ -595,12 +630,13 @@ mod tests {
         let item = [format!("http://localhost:{port}")];
         let early = [format!("http://127.0.0.1:{port}")];
         let home_only = [
-            "localhost=127.0.0.0/8",
-            "localhost=::1",
-            "127.0.0.1=127.0.0.1",
+            format!("localhost:{port}=127.0.0.0/8"),
+            format!("127.0.0.1:{port}=127.0.0.1"),
         ]
-        .map(|s| Internal::parse(s).unwrap());
-        let f = Filter::serve(listener, Reach::sign_in(&item, &early, home_only.into()));
+        .map(|s| Internal::parse(&s).unwrap());
+        let mut reach = Reach::sign_in(&item, &early, home_only.into());
+        reach.closed = |_| false; // the only addresses a test can listen on
+        let f = Filter::serve(listener, reach);
 
         let (code, mut home) = ask(&proxy, "LocalHost", port).await;
         assert_eq!(code, 0);
@@ -658,11 +694,17 @@ mod tests {
             "224.0.0.1",
             "240.0.0.1",
             "255.255.255.255",
+            "168.63.129.16",
+            "100.100.100.200",
             "::",
             "::1",
             "::7f00:1",
             "::ffff:127.0.0.1",
+            "::ffff:8.8.8.8",
             "64:ff9b::7f00:1",
+            "64:ff9b::808:808",
+            "64:ff9b:1::a00:1",
+            "fd00:ec2::254",
             "100::1",
             "2001::1",
             "2001:db8::1",
@@ -689,6 +731,14 @@ mod tests {
         );
         let six = Internal::parse("a.test=fd00:1::/32").unwrap();
         assert!(six.covers(ip("fd00:1:2::3")) && !six.covers(ip("fd00:2::3")));
+        for (s, host, port) in [
+            ("a.test=10.0.0.1", "a.test", 443),
+            ("a.test:80=10.0.0.1", "a.test", 80),
+            ("[fd00::1]=fd00::1", "fd00::1", 443),
+            ("[fd00::1]:8443=fd00::1", "fd00::1", 8443),
+        ] {
+            assert_eq!(Internal::parse(s).unwrap().place, (host.into(), port));
+        }
         for bad in [
             "a.test",
             "a.test=",
@@ -701,6 +751,14 @@ mod tests {
             "a.test=10.0.0.0/33",
             "a.test=::/0",
             "a.test=10.0.0.0/x",
+            "a.test:=10.0.0.1",
+            "a.test:0=10.0.0.1",
+            "a.test:https=10.0.0.1",
+            "a.test:70000=10.0.0.1",
+            "a.test/x=10.0.0.1",
+            "u@a.test=10.0.0.1",
+            "fd00::1=fd00::1",
+            "a.test=::ffff:10.0.0.1",
         ] {
             assert!(Internal::parse(bad).is_none(), "{bad}");
         }
@@ -734,7 +792,7 @@ mod tests {
         agent.lookup = fixed(names);
         let mut blind = Reach::agent("gone.test", internal());
         blind.lookup = fixed(names);
-        let to = async |r: &Reach, h: &str| match r.addresses(h).await {
+        let to = async |r: &Reach, h: &str| match r.addresses(&(h.into(), 443)).await {
             Dial::To(a) => a
                 .iter()
                 .map(IpAddr::to_string)
@@ -763,6 +821,68 @@ mod tests {
         );
     }
 
+    /// What `--internal` opens is one host, one port and the listed addresses, and never the vault or an address of the pod.
+    #[tokio::test]
+    async fn internal_opens_no_more_than_it_says() {
+        let names: &[(&str, &[&str])] = &[
+            ("app.test", &["10.1.0.5"]),
+            ("other.test", &["10.1.0.5"]),
+            ("moved.test", &["10.2.0.5"]),
+            ("vault.test", &["10.1.0.9", "fd12::9"]),
+            ("alias.test", &["10.1.0.9"]),
+            ("alias6.test", &["fd12::9"]),
+            ("both.test", &["10.1.0.9", "10.1.0.6"]),
+            ("pod.test", &["127.0.0.1"]),
+            ("meta.test", &["169.254.169.254"]),
+            ("azure.test", &["168.63.129.16"]),
+            ("nat64.test", &["64:ff9b::a01:5"]),
+        ];
+        let list = [
+            "app.test=10.1.0.0/16",
+            "app.test:8443=10.1.0.5",
+            "moved.test=10.1.0.0/16",
+            "vault.test=10.1.0.9",
+            "alias.test=10.1.0.0/16",
+            "alias6.test=fd12::/16",
+            "both.test=10.1.0.0/16",
+            "pod.test=127.0.0.1",
+            "meta.test=169.254.169.254",
+            "azure.test=168.63.129.16",
+            "nat64.test=64:ff9b::/96",
+        ];
+        let internal = list.map(|s| Internal::parse(s).unwrap());
+        let mut agent = Reach::agent("vault.test", internal.to_vec());
+        agent.lookup = fixed(names);
+        let mut blind = Reach::agent("gone.test", internal.into());
+        blind.lookup = fixed(names);
+        for (host, port, want) in [
+            ("app.test", 443, Some("10.1.0.5")),
+            ("app.test", 8443, Some("10.1.0.5")),
+            ("app.test", 80, None),
+            ("app.test", 22, None),
+            ("other.test", 443, None),
+            ("moved.test", 443, None),
+            ("vault.test", 443, None),
+            ("alias.test", 443, None),
+            ("alias6.test", 443, None),
+            ("both.test", 443, Some("10.1.0.6")),
+            ("pod.test", 443, None),
+            ("meta.test", 443, None),
+            ("azure.test", 443, None),
+            ("nat64.test", 443, None),
+        ] {
+            let place = (host.to_owned(), port);
+            let got = match agent.addresses(&place).await {
+                Dial::To(a) => Some(a),
+                _ => None,
+            };
+            let want = want.map(|w| vec![w.parse::<IpAddr>().unwrap()]);
+            assert_eq!(got, want, "{place:?}");
+            let blind = blind.addresses(&place).await;
+            assert!(matches!(blind, Dial::Refused), "the vault has no address");
+        }
+    }
+
     /// A name server that changes its mind: allowed at first, the loopback of the pod afterwards.
     #[tokio::test]
     async fn dns_rebinding_gains_nothing() {
@@ -777,8 +897,9 @@ mod tests {
         let mut reach = Reach::sign_in(
             &item,
             &[],
-            vec![Internal::parse("site.test=127.0.0.1").unwrap()],
+            vec![Internal::parse(&format!("site.test:{port}=127.0.0.1")).unwrap()],
         );
+        reach.closed = |_| false;
         reach.lookup = Box::new(move |_| {
             let odd = a.fetch_add(1, Ordering::SeqCst) % 2 == 1;
             let ip = if odd { "127.0.0.2" } else { "127.0.0.1" };

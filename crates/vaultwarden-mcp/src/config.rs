@@ -123,8 +123,8 @@ pub struct AllowRule {
     /// reach with `confine_network`.
     #[serde(default)]
     pub load_from: Vec<String>,
-    /// Addresses that are not public, for hosts of the item or of `load_from`: `host=address` or `host=address/bits`. With
-    /// `confine_network` no other private, loopback or link-local address can be reached.
+    /// Private addresses for hosts of the item or of `load_from`: `host=address` or `host:port=address/bits`, port 443 if none is
+    /// given. With `confine_network` no other private address can be reached, and no loopback or link-local address at all.
     #[serde(default)]
     pub internal: Vec<String>,
     /// RFC 3339 instant after which the rule is void.
@@ -218,7 +218,7 @@ impl Config {
             }
             if r.internal.iter().any(|i| Internal::parse(i).is_none()) {
                 return Err(ConfigError::Invalid(
-                    "internal must look like host=10.1.2.3 or host=10.1.0.0/16, with the host in lower case",
+                    "internal must look like host=10.1.2.3 or host:8443=10.1.0.0/16, with the host in lower case",
                 ));
             }
             if r.origins
