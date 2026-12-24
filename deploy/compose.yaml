@@ -3,6 +3,7 @@
 #   config.toml       from config.example.toml
 #   master-password   the master password of the vault account for agents
 #   token             openssl rand -hex 32 > token
+# and set VAULT_HOST to the host name of the vault, for example in a file .env next to this one.
 # Then:  docker build -t vaultusher .. && docker compose up -d
 #
 # The containers run as VAULTUSHER_UID (default 1000), which must own these files.
@@ -33,14 +34,22 @@ services:
 
   # The agent's browser. Its DevTools port has no password, so it is open on the loopback interface only, which these two
   # containers share. Agents reach it through Vaultusher, with the token.
+  # The browser itself does not see that interface. It has a network of its own, and a proxy as the only way out, which leads to
+  # public addresses other than those of the vault. For a site on another address add, before the "--":
+  #   - --internal
+  #   - intranet.example.com=10.1.2.3     (or a range: =10.1.2.0/24)
   # After Vaultusher was started anew, start this one anew as well: docker compose up -d --force-recreate
   agent-browser:
     <<: *hardened
     network_mode: service:vaultusher
     command:
+      - vaultusher
+      - agent-browser
+      - --vault-host
+      - ${VAULT_HOST:?set it to the host name of the vault}
+      - --
       - /opt/google/chrome/chrome
       - --headless=new
-      - --remote-debugging-port=9222
       - --user-data-dir=/tmp/profile
       - --password-store=basic
       - --no-first-run

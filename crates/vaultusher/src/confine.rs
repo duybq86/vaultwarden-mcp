@@ -3,14 +3,19 @@
 //! The browser is started through this same program ([`COMMAND`]). That process moves into new user and network namespaces,
 //! opens a listening socket there, hands it to Vaultusher through its standard input, and becomes the browser. Vaultusher
 //! accepts connections on that socket and dials from its own namespace. See docs/design.md, section 7.
+//!
+//! [`crate::agent`] puts the browser of the agent behind the same kind of proxy, with other rules.
 
 use std::collections::{BTreeSet, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 /// The first argument that makes this program start another one in a namespace of its own.
@@ -22,6 +27,8 @@ const START: Duration = Duration::from_secs(10);
 const DIAL: Duration = Duration::from_secs(20);
 /// How many refused hosts are kept for the log.
 const REFUSED: usize = 20;
+/// Connections of one browser at the same time. Chrome opens 32 to one proxy, and WebSockets on top. More have to wait.
+const MAX_CONNECTIONS: usize = 128;
 
 /// Host name in lower case, or address as text, and port.
 type Place = (String, u16);
@@ -38,10 +45,172 @@ fn places(origins: &[String]) -> HashSet<Place> {
         .collect()
 }
 
-struct Rules {
+/// Addresses that are not public and that the operator opened for one host, written `host=address` or `host=address/bits`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Internal {
+    host: String,
+    net: IpAddr,
+    bits: u32,
+}
+
+impl Internal {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        let (host, net) = s.split_once('=')?;
+        let fine = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-._:".contains(&c);
+        if host.is_empty() || !host.bytes().all(fine) {
+            return None;
+        }
+        let (net, bits) = match net.split_once('/') {
+            Some((n, b)) => (n.parse::<IpAddr>().ok()?, Some(b.parse().ok()?)),
+            None => (net.parse().ok()?, None),
+        };
+        let (least, all) = if net.is_ipv4() { (8, 32) } else { (16, 128) };
+        let bits = bits.unwrap_or(all);
+        (least..=all).contains(&bits).then(|| Internal {
+            host: host.into(),
+            net,
+            bits,
+        })
+    }
+
+    fn covers(&self, ip: IpAddr) -> bool {
+        match (self.net, ip) {
+            (IpAddr::V4(n), IpAddr::V4(i)) => (n.to_bits() ^ i.to_bits()) >> (32 - self.bits) == 0,
+            (IpAddr::V6(n), IpAddr::V6(i)) => (n.to_bits() ^ i.to_bits()) >> (128 - self.bits) == 0,
+            _ => false,
+        }
+    }
+}
+
+/// Whether an address belongs to the public internet. Loopback, private, link-local and all other special ranges do not, nor do
+/// IPv6 ranges that lead to an IPv4 address.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(i) => {
+            let [a, b, c, _] = i.octets();
+            !(a == 0
+                || a >= 224
+                || i.is_loopback()
+                || i.is_private()
+                || i.is_link_local()
+                || i.is_documentation()
+                || (a == 100 && b & 0xc0 == 64)
+                || (a == 198 && b & 0xfe == 18)
+                || (a, b, c) == (192, 0, 0)
+                || (a, b, c) == (192, 88, 99))
+        }
+        IpAddr::V6(i) => {
+            let [a, b, ..] = i.segments();
+            a & 0xe000 == 0x2000
+                && a != 0x2002
+                && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
+                && !(a == 0x3fff && b < 0x1000)
+        }
+    }
+}
+
+/// Whether this machine, container or pod itself has the address. It may be a public one.
+fn is_own(ip: IpAddr) -> bool {
+    std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
+/// Looks up a name, or reads an address.
+type Lookup = Box<dyn Fn(String) -> BoxFuture<'static, Vec<IpAddr>> + Send + Sync>;
+
+async fn system_lookup(host: String) -> Vec<IpAddr> {
+    let found = tokio::net::lookup_host((host, 0)).await;
+    found.map_or_else(
+        |_| Vec::new(),
+        |a| a.map(|a| a.ip().to_canonical()).collect(),
+    )
+}
+
+/// Where a browser may go.
+pub struct Reach {
+    /// Host and port of the item. Not used with `vault`.
     item: HashSet<Place>,
     /// Open until the first secret goes in.
     early: HashSet<Place>,
+    /// For the agent's browser: every public address but those of this host, the vault.
+    vault: Option<String>,
+    internal: Vec<Internal>,
+    lookup: Lookup,
+}
+
+impl Reach {
+    fn new(internal: Vec<Internal>) -> Self {
+        Reach {
+            item: HashSet::new(),
+            early: HashSet::new(),
+            vault: None,
+            internal,
+            lookup: Box::new(|h| Box::pin(system_lookup(h))),
+        }
+    }
+
+    /// For the private browser: the origins of the item, and until the first secret goes in, those in `early`.
+    #[must_use]
+    pub fn sign_in(item: &[String], early: &[String], internal: Vec<Internal>) -> Self {
+        Reach {
+            item: places(item),
+            early: places(early),
+            ..Self::new(internal)
+        }
+    }
+
+    /// For the agent's browser: everything public but the vault.
+    #[must_use]
+    pub fn agent(vault: &str, internal: Vec<Internal>) -> Self {
+        Reach {
+            vault: Some(vault.to_ascii_lowercase()),
+            ..Self::new(internal)
+        }
+    }
+
+    /// The addresses of a host that may be dialed. This looks each name up once, and the caller dials what comes back: a name
+    /// server that gives another answer the next time gains nothing.
+    async fn addresses(&self, host: &str) -> Dial {
+        let found = (self.lookup)(host.into()).await;
+        if found.is_empty() {
+            return Dial::Unknown;
+        }
+        let nets: Vec<_> = self.internal.iter().filter(|i| i.host == host).collect();
+        let fine: Vec<_> = if nets.is_empty() {
+            let vault = match &self.vault {
+                Some(v) => {
+                    let a = (self.lookup)(v.clone()).await;
+                    if a.is_empty() {
+                        return Dial::Refused; // cannot tell whether this leads to the vault
+                    }
+                    a
+                }
+                None => Vec::new(),
+            };
+            let fine = |ip: &IpAddr| is_public(*ip) && !is_own(*ip) && !vault.contains(ip);
+            found.into_iter().filter(fine).collect()
+        } else {
+            let fine = |ip: &IpAddr| nets.iter().any(|n| n.covers(*ip));
+            found.into_iter().filter(fine).collect()
+        };
+        if fine.is_empty() {
+            Dial::Refused
+        } else {
+            Dial::To(fine)
+        }
+    }
+}
+
+enum Dial {
+    To(Vec<IpAddr>),
+    /// The name has no address.
+    Unknown,
+    /// It has, but none that is allowed.
+    Refused,
+}
+
+struct Rules {
+    reach: Reach,
     state: Mutex<State>,
 }
 
@@ -56,6 +225,21 @@ struct State {
 impl Rules {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps a refused place for the log of the operator.
+    fn refuse(&self, s: &mut State, place: &Place, why: &str) {
+        let line = format!("{}:{}{why}", place.0, place.1);
+        if s.refused.len() >= REFUSED || !s.refused.insert(line.clone()) {
+            return;
+        }
+        // The proxy of the agent's browser never ends, so nobody asks for them later.
+        if self.reach.vault.is_some() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event": "host_refused", "host": line})
+            );
+        }
     }
 }
 
@@ -76,34 +260,34 @@ impl Drop for Filter {
 
 impl Filter {
     /// Takes the listening socket from the other end of `from` and starts to serve it. `None` when none comes.
-    pub async fn start(
-        from: std::os::unix::net::UnixStream,
-        item: &[String],
-        early: &[String],
-    ) -> Option<Self> {
+    pub async fn start(from: std::os::unix::net::UnixStream, reach: Reach) -> Option<Self> {
         from.set_nonblocking(true).ok()?;
         let from = UnixStream::from_std(from).ok()?;
         let fd = tokio::time::timeout(START, receive(&from)).await.ok()??;
         let listener = std::net::TcpListener::from(fd);
         listener.set_nonblocking(true).ok()?;
         let listener = TcpListener::from_std(listener).ok()?;
-        Some(Self::serve(listener, item, early))
+        Some(Self::serve(listener, reach))
     }
 
-    fn serve(listener: TcpListener, item: &[String], early: &[String]) -> Self {
+    fn serve(listener: TcpListener, reach: Reach) -> Self {
         let rules = Arc::new(Rules {
-            item: places(item),
-            early: places(early),
+            reach,
             state: Mutex::default(),
         });
         let r = Arc::clone(&rules);
         let task = tokio::spawn(async move {
             let mut open = JoinSet::new();
+            let room = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+            let next = async || {
+                let place = Arc::clone(&room).acquire_owned().await;
+                (place, listener.accept().await)
+            };
             loop {
                 tokio::select! {
-                    c = listener.accept() => match c {
-                        Ok((c, _)) => { open.spawn(client(c, Arc::clone(&r))); }
-                        Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    c = next() => match c {
+                        (Ok(place), Ok((c, _))) => { open.spawn(client(c, Arc::clone(&r), place)); }
+                        _ => tokio::time::sleep(Duration::from_millis(50)).await,
                     },
                     Some(_) = open.join_next() => {}
                 }
@@ -133,23 +317,28 @@ impl Filter {
 }
 
 /// One connection of the browser: SOCKS 5 (RFC 1928), no authentication, `CONNECT` only.
-async fn client(mut c: TcpStream, rules: Arc<Rules>) {
+async fn client(mut c: TcpStream, rules: Arc<Rules>, room: OwnedSemaphorePermit) {
     let Ok(Some(place)) = tokio::time::timeout(START, request(&mut c)).await else {
         return;
     };
-    if rules.item.contains(&place) {
-        return tunnel(c, place).await;
+    let open = match &rules.reach.vault {
+        Some(v) => place.0.trim_end_matches('.') != v,
+        None => rules.reach.item.contains(&place),
+    };
+    if open {
+        return tunnel(c, place, rules, room).await;
     }
     let refused = {
         let mut s = rules.state();
-        if !s.narrow && rules.early.contains(&place) {
+        if !s.narrow && rules.reach.early.contains(&place) {
             // Under the lock: `narrow` finds every one that was let through.
             s.early.retain(|t| !t.is_finished());
-            s.early.push(tokio::spawn(tunnel(c, place)));
+            let t = tunnel(c, place, Arc::clone(&rules), room);
+            s.early.push(tokio::spawn(t));
             None
         } else {
-            if !s.narrow && s.refused.len() < REFUSED {
-                s.refused.insert(format!("{}:{}", place.0, place.1));
+            if !s.narrow {
+                rules.refuse(&mut s, &place, "");
             }
             Some(c)
         }
@@ -165,14 +354,33 @@ async fn answer(c: &mut TcpStream, code: u8) -> bool {
         .is_ok()
 }
 
-async fn tunnel(mut c: TcpStream, place: Place) {
-    let dial = TcpStream::connect((place.0.as_str(), place.1));
-    if let Ok(Ok(mut to)) = tokio::time::timeout(DIAL, dial).await {
-        if answer(&mut c, 0).await {
-            let _ = tokio::io::copy_bidirectional(&mut c, &mut to).await;
+/// Connects to a place that the rules let through by name, if its address is allowed as well.
+async fn tunnel(mut c: TcpStream, place: Place, rules: Arc<Rules>, _room: OwnedSemaphorePermit) {
+    let dial = async {
+        let ips = match rules.reach.addresses(&place.0).await {
+            Dial::To(ips) => ips,
+            Dial::Unknown => return Err(4),
+            Dial::Refused => {
+                rules.refuse(&mut rules.state(), &place, " (address not allowed)");
+                return Err(2);
+            }
+        };
+        for ip in ips {
+            if let Ok(to) = TcpStream::connect(SocketAddr::new(ip, place.1)).await {
+                return Ok(to);
+            }
         }
-    } else {
-        answer(&mut c, 4).await; // host unreachable
+        Err(4) // host unreachable
+    };
+    match tokio::time::timeout(DIAL, dial).await.unwrap_or(Err(4)) {
+        Ok(mut to) => {
+            if answer(&mut c, 0).await {
+                let _ = tokio::io::copy_bidirectional(&mut c, &mut to).await;
+            }
+        }
+        Err(code) => {
+            answer(&mut c, code).await;
+        }
     }
 }
 
@@ -259,7 +467,7 @@ pub fn enter(args: &[String]) -> std::io::Error {
 }
 
 #[cfg(target_os = "linux")]
-fn isolate() -> std::io::Result<()> {
+pub(crate) fn isolate() -> std::io::Result<()> {
     use nix::sched::{CloneFlags, unshare};
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
     use std::os::fd::AsFd as _;
@@ -386,7 +594,13 @@ mod tests {
         // two names of the same server
         let item = [format!("http://localhost:{port}")];
         let early = [format!("http://127.0.0.1:{port}")];
-        let f = Filter::serve(listener, &item, &early);
+        let home_only = [
+            "localhost=127.0.0.0/8",
+            "localhost=::1",
+            "127.0.0.1=127.0.0.1",
+        ]
+        .map(|s| Internal::parse(s).unwrap());
+        let f = Filter::serve(listener, Reach::sign_in(&item, &early, home_only.into()));
 
         let (code, mut home) = ask(&proxy, "LocalHost", port).await;
         assert_eq!(code, 0);
@@ -409,5 +623,209 @@ mod tests {
         assert_eq!(&b, b"x");
         drop(f);
         assert!(!home.read(&mut b).await.is_ok_and(|n| n > 0));
+    }
+
+    #[test]
+    fn tells_public_addresses_from_others() {
+        for ip in [
+            "1.1.1.1",
+            "100.128.0.1",
+            "198.20.0.1",
+            "2606:4700::1",
+            "2001:4860::1",
+        ] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.1.2.3",
+            "100.64.0.1",
+            "100.127.255.1",
+            "127.0.0.1",
+            "127.9.9.9",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.0.1",
+            "192.0.0.8",
+            "192.0.2.1",
+            "192.88.99.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.19.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::7f00:1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::7f00:1",
+            "100::1",
+            "2001::1",
+            "2001:db8::1",
+            "2002:7f00:1::",
+            "3fff::1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn internal_addresses_are_written_out() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let one = Internal::parse("a.test=10.1.2.3").unwrap();
+        assert!(one.covers(ip("10.1.2.3")) && !one.covers(ip("10.1.2.4")));
+        let net = Internal::parse("a.test=10.1.2.3/16").unwrap();
+        assert!(
+            net.covers(ip("10.1.9.9")) && !net.covers(ip("10.2.0.1")) && !net.covers(ip("::1"))
+        );
+        let six = Internal::parse("a.test=fd00:1::/32").unwrap();
+        assert!(six.covers(ip("fd00:1:2::3")) && !six.covers(ip("fd00:2::3")));
+        for bad in [
+            "a.test",
+            "a.test=",
+            "=10.0.0.1",
+            "A.test=10.0.0.1",
+            "https://a.test=10.0.0.1",
+            "a.test=b.test",
+            "a.test=0.0.0.0/0",
+            "a.test=10.0.0.0/7",
+            "a.test=10.0.0.0/33",
+            "a.test=::/0",
+            "a.test=10.0.0.0/x",
+        ] {
+            assert!(Internal::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    fn fixed(answers: &'static [(&str, &[&str])]) -> Lookup {
+        Box::new(move |h| {
+            let a = answers.iter().find(|(n, _)| *n == h);
+            let a = a.map_or(vec![], |(_, a)| {
+                a.iter().map(|i| i.parse().unwrap()).collect()
+            });
+            Box::pin(async { a })
+        })
+    }
+
+    #[tokio::test]
+    async fn addresses_decide_and_not_names() {
+        let names: &[(&str, &[&str])] = &[
+            ("public.test", &["1.1.1.1"]),
+            ("mixed.test", &["10.0.0.1", "1.1.1.1", "127.0.0.1"]),
+            ("loop.test", &["127.0.0.1", "::1"]),
+            ("cluster.test", &["10.96.0.1", "169.254.169.254"]),
+            ("intranet.test", &["10.1.2.3", "127.0.0.1"]),
+            ("vault.test", &["9.9.9.9"]),
+            ("alias.test", &["9.9.9.9"]),
+        ];
+        let internal = || vec![Internal::parse("intranet.test=10.1.0.0/16").unwrap()];
+        let mut sign_in = Reach::sign_in(&[], &[], internal());
+        sign_in.lookup = fixed(names);
+        let mut agent = Reach::agent("Vault.test", internal());
+        agent.lookup = fixed(names);
+        let mut blind = Reach::agent("gone.test", internal());
+        blind.lookup = fixed(names);
+        let to = async |r: &Reach, h: &str| match r.addresses(h).await {
+            Dial::To(a) => a
+                .iter()
+                .map(IpAddr::to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+            Dial::Unknown => "unknown".into(),
+            Dial::Refused => "refused".into(),
+        };
+        for (host, by_item, by_agent) in [
+            ("public.test", "1.1.1.1", "1.1.1.1"),
+            ("mixed.test", "1.1.1.1", "1.1.1.1"),
+            ("loop.test", "refused", "refused"),
+            ("cluster.test", "refused", "refused"),
+            // only what was written out for this host, not everything that is internal
+            ("intranet.test", "10.1.2.3", "10.1.2.3"),
+            ("alias.test", "9.9.9.9", "refused"),
+            ("none.test", "unknown", "unknown"),
+        ] {
+            assert_eq!(to(&sign_in, host).await, by_item, "{host}");
+            assert_eq!(to(&agent, host).await, by_agent, "{host}");
+        }
+        assert_eq!(
+            to(&blind, "public.test").await,
+            "refused",
+            "the vault has no address"
+        );
+    }
+
+    /// A name server that changes its mind: allowed at first, the loopback of the pod afterwards.
+    #[tokio::test]
+    async fn dns_rebinding_gains_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = good.local_addr().unwrap().port();
+        let bad = TcpListener::bind(("127.0.0.2", port)).await.unwrap();
+        tokio::spawn(async move { while good.accept().await.is_ok() {} });
+        let asked = Arc::new(AtomicUsize::new(0));
+        let a = Arc::clone(&asked);
+        let item = [format!("http://site.test:{port}")];
+        let mut reach = Reach::sign_in(
+            &item,
+            &[],
+            vec![Internal::parse("site.test=127.0.0.1").unwrap()],
+        );
+        reach.lookup = Box::new(move |_| {
+            let odd = a.fetch_add(1, Ordering::SeqCst) % 2 == 1;
+            let ip = if odd { "127.0.0.2" } else { "127.0.0.1" };
+            Box::pin(async move { vec![ip.parse().unwrap()] })
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap().to_string();
+        let f = Filter::serve(listener, reach);
+        for i in 0..6 {
+            let (code, _) = ask(&proxy, "site.test", port).await;
+            assert_eq!(code, if i % 2 == 0 { 0 } else { 2 }, "{i}");
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                i + 1,
+                "one lookup for one connection"
+            );
+        }
+        let reached = tokio::time::timeout(Duration::from_millis(200), bad.accept()).await;
+        assert!(reached.is_err());
+        assert_eq!(
+            f.refused(),
+            [format!("site.test:{port} (address not allowed)")]
+        );
+    }
+
+    #[tokio::test]
+    async fn connections_are_limited() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap().to_string();
+        let _f = Filter::serve(listener, Reach::sign_in(&[], &[], vec![]));
+        let mut open = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let mut c = TcpStream::connect(&proxy).await.unwrap();
+            c.write_all(&[5, 1, 0]).await.unwrap();
+            c.read_exact(&mut [0; 2]).await.unwrap();
+            open.push(c);
+        }
+        let mut more = TcpStream::connect(&proxy).await.unwrap();
+        more.write_all(&[5, 1, 0]).await.unwrap();
+        let mut b = [0; 2];
+        let wait = Duration::from_millis(200);
+        assert!(
+            tokio::time::timeout(wait, more.read_exact(&mut b))
+                .await
+                .is_err()
+        );
+        open.pop();
+        more.read_exact(&mut b).await.unwrap();
     }
 }

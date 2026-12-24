@@ -11,6 +11,8 @@ use time::format_description::well_known::Rfc3339;
 use vwclient::Secret;
 use zeroize::Zeroizing;
 
+use crate::confine::Internal;
+
 /// The whole file.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,7 +69,8 @@ pub struct DaemonConfig {
     pub listen: SocketAddr,
     /// Holds the token every caller has to send.
     pub token_file: PathBuf,
-    /// `host:port` under which agents on other machines or in other containers reach this server. With it, the DevTools of the
+    /// The address at which agents on other machines or in other containers reach this server, like `http://host:port`, or
+    /// `https://host` when a TLS proxy is in front. Every address in an answer starts with it. With it, the DevTools of the
     /// agent's browser are passed on there as well.
     pub url: Option<String>,
     #[serde(default = "default_idle")]
@@ -120,6 +123,10 @@ pub struct AllowRule {
     /// reach with `confine_network`.
     #[serde(default)]
     pub load_from: Vec<String>,
+    /// Addresses that are not public, for hosts of the item or of `load_from`: `host=address` or `host=address/bits`. With
+    /// `confine_network` no other private, loopback or link-local address can be reached.
+    #[serde(default)]
+    pub internal: Vec<String>,
     /// RFC 3339 instant after which the rule is void.
     pub expires: Option<String>,
     /// Uses per run of the server.
@@ -204,9 +211,14 @@ impl Config {
             {
                 return Err(ConfigError::Invalid("expires must be an RFC 3339 instant"));
             }
-            if !r.load_from.is_empty() && !self.browser.confine_network {
+            if !(r.load_from.is_empty() && r.internal.is_empty() || self.browser.confine_network) {
                 return Err(ConfigError::Invalid(
-                    "load_from needs browser.confine_network = true",
+                    "load_from and internal need browser.confine_network = true",
+                ));
+            }
+            if r.internal.iter().any(|i| Internal::parse(i).is_none()) {
+                return Err(ConfigError::Invalid(
+                    "internal must look like host=10.1.2.3 or host=10.1.0.0/16, with the host in lower case",
                 ));
             }
             if r.origins
@@ -382,12 +394,24 @@ mod tests {
             format!("{BASE}[daemon]\ntoken_file='/t'\nurl='https://A.test'\n"),
             format!("{BASE}[daemon]\ntoken_file='/t'\nidle_lock_minutes=0\n"),
             format!("{BASE}{rule}load_from=['https://cdn.test']\n"),
+            format!("{BASE}{rule}internal=['a.test=10.0.0.1']\n"),
+            format!("{BASE}confine_network=true\n{rule}internal=['a.test']\n"),
             format!("{BASE}mode='shared'\n"),
             format!("{BASE}allow_remote_cdp=true\n"),
             format!("{BASE}extra_args=['--no-sandbox']\n"),
             format!("{BASE}{rule}allow_http=true\n"),
         ] {
             assert!(Config::parse(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn accepts_public_urls_and_internal_addresses() {
+        let rule = "[[allow]]\nitem='a'\nactions=['web_login']\ninternal=['a.test=10.0.0.1']\n";
+        for url in ["https://a.test", "https://a.test:8443", "http://a:8787"] {
+            let daemon = format!("[daemon]\ntoken_file='/t'\nlisten='0.0.0.0:8787'\nurl='{url}'\n");
+            let text = format!("{BASE}confine_network=true\n{daemon}{rule}");
+            assert!(Config::parse(&text).is_ok(), "{text}");
         }
     }
 

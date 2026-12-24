@@ -5,7 +5,7 @@
 #    It is Docker's own profile plus three calls that Chrome's sandbox and the network filter need (docs/design.md, section 7).
 #    Without the file the pod does not start.
 # 2. Fill in the Secret, better with the tool you use for secrets than in this file. With an empty token Vaultusher does not start.
-# 3. Fill in the ConfigMap.
+# 3. Fill in the ConfigMap, and the host name of the vault a second time at --vault-host.
 # 4. Check that your cluster enforces NetworkPolicy. Some network plugins ignore it.
 #
 # Run one of these for each agent: all callers of one Vaultusher share its rules and its browser. After a change of the
@@ -105,12 +105,20 @@ spec:
             - {name: shm, mountPath: /dev/shm}
         # The agent's browser. Its DevTools port is open on the loopback interface of the pod only. Agents reach it through
         # Vaultusher, with the token. It gets neither the configuration nor the secrets.
+        # The browser is in a network namespace of its own. A proxy is its only way out, and leads to public addresses other than
+        # those of the vault: not to the loopback of the pod, not to the cluster. For a site on another address add, before the
+        # "--":  - --internal
+        #        - intranet.example.com=10.1.2.3     (or a range: =10.1.2.0/24)
         - name: agent-browser
           image: registry.example.com/vaultusher:0.1.0
           args:
+            - vaultusher
+            - agent-browser
+            - --vault-host
+            - vault.example.com
+            - --
             - /opt/google/chrome/chrome
             - --headless=new
-            - --remote-debugging-port=9222
             - --user-data-dir=/tmp/profile
             - --password-store=basic
             - --no-first-run
@@ -149,8 +157,8 @@ spec:
       port: 8787
       targetPort: http
 ---
-# In: only pods with the label of an agent. Out: name service, and public web addresses for the agent's browser. This judges the pod
-# as a whole; the private browser has a filter of its own.
+# In: only pods with the label of an agent. Out: name service, and public web addresses. This judges the pod as a whole and cannot
+# tell its containers apart. What each of the two browsers may reach is decided by its own proxy.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -189,7 +197,8 @@ spec:
       ports:
         - {protocol: TCP, port: 443}
         - {protocol: TCP, port: 80}
-    # A vault inside the cluster or on a private address needs a rule of its own:
+    # A vault inside the cluster or on a private address needs a rule of its own. It lets the pod there; the agent's browser is
+    # still kept away by its proxy:
     # - to:
     #     - ipBlock: {cidr: 192.0.2.10/32}
     #   ports:

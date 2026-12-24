@@ -13,7 +13,7 @@ use url::{Host, Url};
 
 use crate::cdp::{Cdp, Page};
 use crate::config::BrowserConfig;
-use crate::confine::{self, Filter};
+use crate::confine::{self, Filter, Reach};
 use crate::error::{AgentError, Result};
 use crate::guard::Guard;
 use crate::login::still_signed_out;
@@ -58,7 +58,7 @@ const MARK: &[u8] = b"private browser of vaultusher\n";
 
 /// The environment variables the private browser gets. Others can make it write down TLS keys (`SSLKEYLOGFILE`), load
 /// foreign code or take extra flags.
-const ENVIRONMENT: [&str; 10] = [
+pub(crate) const ENVIRONMENT: [&str; 10] = [
     "PATH",
     "HOME",
     "TMPDIR",
@@ -264,16 +264,12 @@ async fn new_context(cdp: &Cdp) -> Result<String> {
 }
 
 impl Private {
-    /// Starts it with the user agent of the agent's browser, since some sites tie a session to it.
+    /// Starts it with the user agent of the agent's browser, since some sites tie a session to it. `reach` counts only with
+    /// `confine_network`.
     ///
     /// # Errors
     /// [`AgentError::BrowserUnavailable`], or [`AgentError::UnsafeBrowser`] when it may fetch pages ahead of time.
-    pub async fn launch(
-        cfg: &BrowserConfig,
-        user_agent: &str,
-        item: &[String],
-        early: &[String],
-    ) -> Result<Private> {
+    pub async fn launch(cfg: &BrowserConfig, user_agent: &str, reach: Reach) -> Result<Private> {
         use command_fds::{CommandFdExt as _, FdMapping};
         use rustix::pipe::{PipeFlags, pipe_with};
         use tokio::net::unix::pipe;
@@ -363,7 +359,7 @@ impl Private {
         drop(cmd);
         let filter = match door {
             Some(d) => Some(
-                Filter::start(d, item, early)
+                Filter::start(d, reach)
                     .await
                     .ok_or(AgentError::UnsafeBrowser)?,
             ),

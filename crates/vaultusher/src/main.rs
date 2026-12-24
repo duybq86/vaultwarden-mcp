@@ -8,7 +8,7 @@ use vaultusher::confine;
 use vaultusher::guard::{harden_process, quiet_panics};
 use vaultusher::http::Token;
 use vaultusher::service::Service;
-use vaultusher::{http, mcp};
+use vaultusher::{agent, http, mcp};
 
 /// Overwrites every buffer when it is freed: the copies that JSON, TLS and pipes make of a secret end there.
 #[global_allocator]
@@ -18,7 +18,9 @@ static ALLOCATOR: zeroizing_alloc::ZeroAlloc<std::alloc::System> =
 const USAGE: &str =
     "usage: vaultusher serve --config <file>    MCP server on standard input and output
        vaultusher daemon --config <file>   MCP server over HTTP
-       vaultusher check --config <file>    check the configuration without contacting anything";
+       vaultusher check --config <file>    check the configuration without contacting anything
+       vaultusher agent-browser --vault-host <host> [--internal <host>=<address>[/<bits>]]... -- <browser> [<argument>]...
+                                           the agent's browser, kept away from internal addresses and from the vault";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -28,8 +30,34 @@ fn main() -> ExitCode {
         eprintln!("vaultusher: no network namespace: {e}");
         return ExitCode::FAILURE;
     }
+    if args.first().is_some_and(|a| a == agent::INSIDE) {
+        let e = agent::inside(&args[1..]);
+        eprintln!("vaultusher: the agent's browser did not start: {e}");
+        return ExitCode::FAILURE;
+    }
     quiet_panics();
     harden_process();
+    if args.first().is_some_and(|a| a == agent::COMMAND) {
+        let Some(options) = agent::Options::parse(&args[1..]) else {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        };
+        let Ok(rt) = tokio::runtime::Runtime::new() else {
+            return ExitCode::FAILURE;
+        };
+        let end = rt.block_on(async {
+            tokio::select! {
+                e = agent::run(options) => Some(e),
+                () = stop_signal() => None,
+            }
+        });
+        rt.shutdown_timeout(Duration::from_secs(2));
+        let Some(e) = end else {
+            return ExitCode::SUCCESS;
+        };
+        eprintln!("vaultusher: {e}");
+        return ExitCode::FAILURE;
+    }
     let (mode, path) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["serve", "--config", p] => (Mode::Stdio, PathBuf::from(p)),
         ["daemon", "--config", p] => (Mode::Http, PathBuf::from(p)),

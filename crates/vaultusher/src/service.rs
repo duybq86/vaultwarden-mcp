@@ -13,7 +13,7 @@ use vwclient::ItemType;
 use crate::browser;
 use crate::cdp::Page;
 use crate::config::{Action, AllowRule, Config};
-use crate::confine::Filter;
+use crate::confine::{Filter, Internal, Reach};
 use crate::error::{AgentError, Result};
 use crate::gate::Gate;
 use crate::guard::Guard;
@@ -230,8 +230,9 @@ impl Service {
         let agent = browser::agent_browser(&self.cfg.browser).await?;
         let ua = browser::user_agent(&agent).await;
         let origins = binding.origins();
-        let private =
-            browser::Private::launch(&self.cfg.browser, &ua, &origins, &rule.load_from).await?;
+        let internal = rule.internal.iter().filter_map(|i| Internal::parse(i));
+        let reach = Reach::sign_in(&origins, &rule.load_from, internal.collect());
+        let private = browser::Private::launch(&self.cfg.browser, &ua, reach).await?;
         Gate::install(&private.cdp, key.is_some()).await?;
         let page = Page::open(&private.cdp, Some(&private.context)).await?;
         let auth = match &key {

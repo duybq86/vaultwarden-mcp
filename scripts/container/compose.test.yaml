@@ -11,11 +11,14 @@ services:
   vaultusher:
     <<: *test
   agent-browser:
+    # as in compose.yaml, and the made-up shop is on a private address
+    command: [vaultusher, agent-browser, --vault-host, vault.example.test, --internal, shop.example.test=172.29.213.200, --,
+      /opt/google/chrome/chrome, --headless=new, --user-data-dir=/tmp/profile, --password-store=basic, --no-first-run, "about:blank"]
     volumes:
       - ${TEST_DIR}/policy.json:/etc/opt/chrome/policies/managed/test.json:ro
     restart: "no"
 
-  # The same without the network filter, to see that the attacks work when nothing stops them.
+  # The same without the network filter, and with a plain browser for the agent, to see that the attacks work when nothing stops them.
   unfiltered:
     extends: {file: compose.yaml, service: vaultusher}
     <<: *test

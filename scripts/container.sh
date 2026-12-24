@@ -8,7 +8,7 @@ name="vaultusher-test-$$"
 TEST_DIR=$(mktemp -d)
 export TEST_DIR VAULTUSHER_DIR="$TEST_DIR" VAULTUSHER_IMAGE="$name" VAULTUSHER_SECCOMP="$PWD/deploy/seccomp.json"
 VAULTUSHER_UID=$(id -u) VAULTUSHER_GID=$(id -g)
-export VAULTUSHER_UID VAULTUSHER_GID
+export VAULTUSHER_UID VAULTUSHER_GID VAULT_HOST=vault.example.test
 compose() { docker compose --progress quiet -p "$name" -f deploy/compose.yaml -f scripts/container/compose.test.yaml "$@"; }
 cleanup() {
   compose down -v --timeout 2 >/dev/null 2>&1 || true
@@ -63,12 +63,21 @@ id=$(compose ps -q vaultusher)
 one=$(docker exec "$id" sh -c 'grep -E "^(Uid|CapEff|CapBnd|NoNewPrivs|Seccomp):" /proc/1/status' | tr -s '\t\n' ' ')
 echo "$one"
 grep -q 'CapEff: 0000000000000000 CapBnd: 0000000000000000 NoNewPrivs: 1 Seccomp: 2' <<<"$one" || fail "privileges"
+docker exec "$id" unshare --user --net true || fail "no namespace"
+for n in mount uts ipc cgroup time; do
+  if docker exec "$id" unshare --user "--$n" true 2>/dev/null; then fail "seccomp allows the namespace $n"; fi
+done
 docker exec "$id" sh -c '! touch /usr/x 2>/dev/null' || fail "the root file system can be written"
 docker exec "$id" sh -c '! ls -d /tmp/vaultusher-* /proc/[0-9]*/exe 2>/dev/null | grep vaultusher-' || fail "a profile was left"
 processes=$(docker top "$id" -eo pid,stat,comm | tail -n +2)
 [ "$(wc -l <<<"$processes")" = 2 ] || fail "processes: $processes"
 logs=$(compose logs vaultusher 2>&1)
 echo "$logs" | grep -m1 hosts_refused || fail "refused hosts are not logged"
+echo "$logs" | grep -m1 'address not allowed' || fail "refused addresses are not logged"
+browser=$(compose ps -q agent-browser)
+two=$(docker exec "$browser" sh -c 'grep -E "^(CapEff|CapBnd|NoNewPrivs|Seccomp):" /proc/1/status' | tr -s '\t\n' ' ')
+grep -q 'CapEff: 0000000000000000 CapBnd: 0000000000000000 NoNewPrivs: 1 Seccomp: 2' <<<"$two" || fail "privileges: $two"
+compose logs agent-browser 2>&1 | grep -m1 host_refused || fail "refused hosts of the agent's browser are not logged"
 for s in $(grep -oP '(?<=const MASTER: &str = ")[^"]*' crates/vaultusher/tests/common/mod.rs) test-token-0123456789; do
   if { echo "$logs"; docker inspect "$id"; docker history --no-trunc "$name"; } | grep -qF -- "$s"; then fail "a secret shows"; fi
 done

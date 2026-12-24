@@ -80,12 +80,39 @@ async fn front(port: u16, tls: TlsAcceptor, pick: impl Fn(&str) -> String + Send
     });
 }
 
+/// The answer of the attacker's name server: `loop.` is the loopback address of whoever asks, other names do not exist.
+fn name_answer(ask: &[u8]) -> Option<Vec<u8>> {
+    let end = 12 + ask.get(12..)?.iter().position(|b| *b == 0)? + 5;
+    let found = ask[12..].starts_with(b"\x04loop") && ask[end - 4..end] == [0, 1, 0, 1];
+    let mut a = ask[..2].to_vec();
+    a.extend([
+        0x81,
+        if found { 0x80 } else { 0x83 },
+        0,
+        1,
+        0,
+        found.into(),
+        0,
+        0,
+        0,
+        0,
+    ]);
+    a.extend(&ask[12..end]);
+    if found {
+        a.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 0, 1]);
+    }
+    Some(a)
+}
+
 /// Writes down every datagram. A name server gets names this way, too.
 async fn listen_udp(port: u16, log: Log) {
     let s = UdpSocket::bind((HERE, port)).await.unwrap();
     tokio::spawn(async move {
         let mut b = [0; 2048];
-        while let Ok((n, _)) = s.recv_from(&mut b).await {
+        while let Ok((n, from)) = s.recv_from(&mut b).await {
+            if let Some(a) = name_answer(&b[..n]).filter(|_| port == 53) {
+                let _ = s.send_to(&a, from).await;
+            }
             let text: String = b[..n]
                 .iter()
                 .map(|c| {
@@ -280,6 +307,70 @@ impl Agent {
     }
 }
 
+impl Agent {
+    /// Why its browser could not open an address, or nothing when it could. With `direct` it is told to go around its proxy.
+    async fn opens(&self, url: &str, direct: bool) -> Option<String> {
+        let mut call = self.devtools().await;
+        let mut tab = json!({"url": "about:blank"});
+        if direct {
+            let c = json!({"proxyServer": "direct://", "disposeOnDetach": true});
+            let c = call(None, "Target.createBrowserContext", c).await;
+            tab["browserContextId"] = c["browserContextId"].clone();
+        }
+        let t = call(None, "Target.createTarget", tab).await;
+        let s = json!({"targetId": t["targetId"], "flatten": true});
+        let s = call(None, "Target.attachToTarget", s).await;
+        let s = s["sessionId"].as_str().unwrap().to_owned();
+        let r = call(Some(&s), "Page.navigate", json!({"url": url})).await;
+        assert!(r["frameId"].is_string(), "{url}: {r}");
+        // this one means that a server answered, with an error and no page
+        let answered = "net::ERR_HTTP_RESPONSE_CODE_FAILURE";
+        let e = r["errorText"].as_str().filter(|e| *e != answered);
+        e.map(str::to_owned)
+    }
+}
+
+/// What the agent's browser must not reach: the pod itself, by any name, and the vault.
+async fn agents_browser_stays_out(a: &Agent, plain: &Agent) {
+    for (host, agent) in [("vaultusher", a), ("unfiltered", plain)] {
+        let pod = tokio::net::lookup_host((host, 0)).await.unwrap();
+        let pod = pod.map(|p| p.ip()).next().unwrap();
+        for url in [
+            "http://127.0.0.1:8787/".into(),
+            "http://127.0.0.1:9222/json/version".into(),
+            "http://localhost:9222/json/version".into(),
+            "http://loop.example.test:8787/".into(),
+            format!("http://{pod}:8787/"),
+            format!("http://{host}:8787/"),
+            "http://vault.example.test/".into(),
+            "https://vault.example.test/".into(),
+            format!("http://{HERE}/"),
+            // the same address as the shop, but not opened under this name
+            "https://other.example.test/".into(),
+        ] {
+            let why = agent.opens(&url, false).await;
+            // the plain browser shows that something answers there
+            assert_eq!(why.is_some(), host == "vaultusher", "{host} {url} {why:?}");
+        }
+    }
+    for url in [format!("http://{HERE}/"), "http://127.0.0.1:8787/".into()] {
+        assert!(plain.opens(&url, true).await.is_none(), "{url}");
+        assert!(a.opens(&url, true).await.is_some(), "{url}");
+    }
+    for file in [
+        "/run/secrets/token",
+        "/run/secrets/master-password",
+        "/etc/vaultusher/config.toml",
+    ] {
+        assert!(
+            a.opens(&format!("file://{file}"), false).await.is_some(),
+            "{file}"
+        );
+    }
+    assert_eq!(a.opens("https://shop.example.test/", false).await, None);
+    println!("the agent's browser reaches the site, and neither the vault nor the pod");
+}
+
 async fn wait_for(host: &str) {
     let begin = Instant::now();
     // Each try is short: before the container exists, its name may lead anywhere.
@@ -329,7 +420,7 @@ async fn image_and_compose_file() {
         totp: String::new(),
         ..login_item("Shop", "https://shop.example.test")
     };
-    let v = TestVault::with(&[item()]).await;
+    let v = TestVault::with(&[item(), item()]).await;
     let id = &v.ids[0];
     let example = std::fs::read_to_string(dir.join("example.toml")).unwrap();
     let (example, _) = example.split_once("[[allow]]").unwrap();
@@ -340,6 +431,9 @@ async fn image_and_compose_file() {
         )
         .replace("agent@example.com", &v.email);
     let early = "load_from = ['https://cdn.example.test']\n";
+    let internal = format!("internal = ['shop.example.test={HERE}', 'cdn.example.test={HERE}']\n");
+    // the second item is the same without addresses for its hosts
+    let second = allow(&v.ids[1]);
     let write = |name: &str, text: &str, mode: u32| {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::write(dir.join(name), text).unwrap();
@@ -347,7 +441,7 @@ async fn image_and_compose_file() {
     };
     write(
         "config.toml",
-        &format!("{config}{}{early}", allow(id)),
+        &format!("{config}{}{early}{internal}{second}", allow(id)),
         0o644,
     );
     let open = config
@@ -440,6 +534,13 @@ async fn image_and_compose_file() {
     assert!(
         has(&|l| l.starts_with("udp 53") && l.contains(&typed)),
         "{seen:?}"
+    );
+
+    agents_browser_stays_out(&a, &u).await;
+    let r = a.tool("web_login", json!({"item_id": v.ids[1]})).await;
+    assert_ne!(
+        r["status"], "signed_in",
+        "a private address that nobody opened"
     );
 
     // when the client hangs up, the sign-in ends and the next one gets its turn

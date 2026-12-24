@@ -6,6 +6,7 @@ compile_error!(
     "Vaultusher runs on Unix systems only so far: the private browser needs inherited pipes"
 );
 
+pub mod agent;
 pub mod browser;
 pub mod cdp;
 pub mod config;
