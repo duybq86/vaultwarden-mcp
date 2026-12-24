@@ -1,3 +1,5 @@
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): one more group of tests.
+
 //! Tests. `kit` holds the shared test kit (crypto of a Bitwarden client, a fake server, helpers for a real
 //! Vaultwarden); the rest are scenario groups.
 
@@ -8,6 +10,7 @@ use crate::testkit as kit;
 mod lookup;
 mod real;
 mod tls;
+mod v2;
 mod vectors;
 
 use std::sync::Arc;

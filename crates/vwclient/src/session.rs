@@ -1,4 +1,4 @@
-// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules, passkeys and SSH keys in the sync answer.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules, passkeys and SSH keys in the sync answer, items of version 2.
 
 //! In-memory session: keys, tokens and the encrypted vault cache.
 
@@ -38,7 +38,7 @@ pub(crate) struct ApiField {
     pub kind: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub(crate) struct ApiLogin {
     pub username: Option<String>,
     pub password: Option<String>,
@@ -67,7 +67,6 @@ pub(crate) struct ApiFido2 {
     pub discoverable: Option<String>,
 }
 
-/// A cipher as the server sent it: names and values are still encrypted.
 #[derive(Deserialize)]
 pub(crate) struct ApiSshKey {
     #[serde(default, rename = "privateKey")]
@@ -87,6 +86,9 @@ pub(crate) struct ApiCipher {
     pub name: Option<String>,
     pub notes: Option<String>,
     pub key: Option<String>,
+    /// The content of an item of version 2 (see [`crate::blob`]); then the fields below and the name are empty.
+    #[serde(default, deserialize_with = "crate::blob::sealed")]
+    pub data: Option<String>,
     #[serde(rename = "deletedDate")]
     pub deleted_date: Option<String>,
     pub fields: Option<Vec<ApiField>>,

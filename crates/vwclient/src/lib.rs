@@ -21,7 +21,11 @@
 //! # Ok(()) }
 //! ```
 
+mod account;
+mod blob;
+mod cbor;
 mod client;
+mod cose;
 mod encstring;
 mod error;
 mod http;

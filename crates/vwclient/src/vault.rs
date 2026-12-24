@@ -1,4 +1,4 @@
-// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules, passkeys and SSH keys, the period of a code.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules, passkeys and SSH keys, the period of a code, items of version 2.
 
 //! Sync, exact-name lookup and lazy decryption of item fields.
 
@@ -9,6 +9,8 @@ use std::time::SystemTime;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
+use crate::account::is_v2;
+use crate::blob::{self, Opened};
 use crate::client::Client;
 use crate::encstring;
 use crate::error::{Error, Result};
@@ -251,11 +253,14 @@ impl Client {
                 };
                 if rsa.is_none() {
                     let ukb = uk.bytes().ok_or(Error::Locked)?;
-                    let der = encstring::decrypt(&ukb, &enc_priv)?;
+                    let der = encstring::decrypt_private(&ukb, &enc_priv)?;
                     rsa = Some(encstring::parse_rsa_key(&der)?);
                 }
                 if let Some(key) = rsa.as_ref() {
                     let plain = encstring::decrypt_rsa(key, k)?;
+                    if is_v2(&plain) {
+                        encstring::check_key(&plain)?;
+                    }
                     org_keys.insert(o.id.clone(), Arc::new(KeyCell::new(plain.to_vec())));
                 }
             }
@@ -342,17 +347,16 @@ impl Client {
             let Ok(container) = container_key(&d, ci) else {
                 continue;
             };
-            let Ok(item_key) = ItemKey::open(&container, ci) else {
+            let Ok(it) = Body::open(&container, ci) else {
                 continue;
             };
-            let key = item_key.bytes();
-            let Ok(Some(n)) = decrypt_opt(key, ci.name.as_deref()) else {
+            let Ok(Some(n)) = it.read(it.cipher().name.as_deref()) else {
                 continue;
             };
             if n.as_slice() != name.as_bytes() {
                 continue;
             }
-            out.push(item_ref(ci, key, name.to_string()));
+            out.push(item_ref(&it, name.to_string()));
         }
         if out.is_empty() {
             Err(Error::NotFound)
@@ -376,14 +380,9 @@ impl Client {
         }
         let ci = by_id(&d, id).ok_or(Error::NotFound)?;
         let container = container_key(&d, ci)?;
-        let item_key = ItemKey::open(&container, ci)?;
-        let key = item_key.bytes();
-        let name = decrypt_opt(key, ci.name.as_deref())?.unwrap_or_default();
-        Ok(item_ref(
-            ci,
-            key,
-            String::from_utf8_lossy(&name).into_owned(),
-        ))
+        let it = Body::open(&container, ci)?;
+        let name = it.read(it.cipher().name.as_deref())?.unwrap_or_default();
+        Ok(item_ref(&it, String::from_utf8_lossy(&name).into_owned()))
     }
 
     /// The metadata of every item the key opens (names, folders, addresses, field names; no value), for the
@@ -470,8 +469,8 @@ impl Client {
         }
         let ci = by_id(&d, &item.id).ok_or(Error::NotFound)?;
         let container = container_key(&d, ci)?;
-        let item_key = ItemKey::open(&container, ci)?;
-        let seed = login_field(item_key.bytes(), ci, |l| l.totp.as_deref())?;
+        let it = Body::open(&container, ci)?;
+        let seed = login_field(&it, |l| l.totp.as_deref())?;
         if seed.is_empty() {
             return Err(Error::NotFound);
         }
@@ -493,9 +492,11 @@ impl Client {
         }
         let ci = by_id(&d, &item.id).ok_or(Error::NotFound)?;
         let container = container_key(&d, ci)?;
-        let item_key = ItemKey::open(&container, ci)?;
-        let enc = ci.ssh_key.as_ref().and_then(|k| k.private_key.as_deref());
-        let v = decrypt_opt(item_key.bytes(), enc)?.unwrap_or_default();
+        let it = Body::open(&container, ci)?;
+        let key = it.cipher().ssh_key.as_ref();
+        let v = it
+            .read(key.and_then(|k| k.private_key.as_deref()))?
+            .unwrap_or_default();
         if v.is_empty() {
             return Err(Error::NotFound);
         }
@@ -517,22 +518,25 @@ impl Client {
         }
         let ci = by_id(&d, &item.id).ok_or(Error::NotFound)?;
         let container = container_key(&d, ci)?;
-        let item_key = ItemKey::open(&container, ci)?;
-        let key = item_key.bytes();
+        let it = Body::open(&container, ci)?;
         let text = |v: &Option<String>| -> Result<String> {
-            let b = decrypt_opt(key, v.as_deref())?.unwrap_or_default();
+            let b = it.read(v.as_deref())?.unwrap_or_default();
             String::from_utf8(b.to_vec()).map_err(|_| Error::Decrypt("passkey field"))
         };
         let mut out = Vec::new();
-        for f in ci.login.iter().filter_map(|l| l.fido2.as_ref()).flatten() {
+        for f in it
+            .cipher()
+            .login
+            .iter()
+            .filter_map(|l| l.fido2.as_ref())
+            .flatten()
+        {
             out.push(Passkey {
                 rp_id: text(&f.rp_id)?,
                 credential_id: text(&f.credential_id)?,
                 key_algorithm: text(&f.key_algorithm)?,
                 key_curve: text(&f.key_curve)?,
-                key_value: Secret::from(
-                    decrypt_opt(key, f.key_value.as_deref())?.unwrap_or_default(),
-                ),
+                key_value: Secret::from(it.read(f.key_value.as_deref())?.unwrap_or_default()),
                 user_handle: text(&f.user_handle)?,
                 // missing or unreadable: nobody knows whether this key counts its uses
                 counter: text(&f.counter)?
@@ -556,32 +560,27 @@ fn resolve_in(s: &Session, item: &ItemRef, field: &str) -> Result<Secret> {
     if !d.synced {
         return Err(Error::NotSynced);
     }
-    let ci = d
-        .by_id
-        .get(&item.id)
-        .and_then(|i| d.ciphers.get(*i))
-        .ok_or(Error::NotFound)?;
+    let ci = by_id(&d, &item.id).ok_or(Error::NotFound)?;
     let container = container_key(&d, ci)?;
-    let item_key = ItemKey::open(&container, ci)?;
-    let key = item_key.bytes();
+    let it = &Body::open(&container, ci)?;
     let f = field.trim();
     let fl = f.to_lowercase();
     let value: Zeroizing<Vec<u8>> = if fl.starts_with(CUSTOM_PREFIX) {
-        custom_field(key, ci, &f[CUSTOM_PREFIX.len()..])?
+        custom_field(it, &f[CUSTOM_PREFIX.len()..])?
     } else {
         match fl.as_str() {
-            "password" => login_field(key, ci, |l| l.password.as_deref())?,
-            "username" | "login" => login_field(key, ci, |l| l.username.as_deref())?,
-            "notes" => decrypt_opt(key, ci.notes.as_deref())?.unwrap_or_default(),
-            "uri" => first_uri(key, ci)?,
+            "password" => login_field(it, |l| l.password.as_deref())?,
+            "username" | "login" => login_field(it, |l| l.username.as_deref())?,
+            "notes" => it.read(it.cipher().notes.as_deref())?.unwrap_or_default(),
+            "uri" => first_uri(it)?,
             "totp" => {
-                let seed = login_field(key, ci, |l| l.totp.as_deref())?;
+                let seed = login_field(it, |l| l.totp.as_deref())?;
                 if seed.is_empty() {
                     return Err(Error::NotFound);
                 }
                 Zeroizing::new(totp(&seed, SystemTime::now())?.expose().to_vec())
             }
-            _ => custom_field(key, ci, f)?,
+            _ => custom_field(it, f)?,
         }
     };
     if value.is_empty() {
@@ -597,12 +596,13 @@ fn by_id<'a>(d: &'a VaultData, id: &str) -> Option<&'a ApiCipher> {
         .and_then(|i| d.ciphers.get(*i))
 }
 
-fn item_ref(ci: &ApiCipher, key: &[u8], name: String) -> ItemRef {
+fn item_ref(it: &Body<'_>, name: String) -> ItemRef {
+    let ci = it.cipher();
     let mut uris = Vec::new();
     let mut uri_rules = Vec::new();
     if let Some(l) = &ci.login {
         for u in l.uris.iter().flatten() {
-            if let Ok(Some(v)) = decrypt_opt(key, u.uri.as_deref())
+            if let Ok(Some(v)) = it.read(u.uri.as_deref())
                 && !v.is_empty()
                 && let Ok(t) = String::from_utf8(v.to_vec())
             {
@@ -615,7 +615,8 @@ fn item_ref(ci: &ApiCipher, key: &[u8], name: String) -> ItemRef {
         }
     }
     ItemRef {
-        id: ci.id.clone(),
+        // in one spelling, whatever the server uses: ids are compared
+        id: ci.id.to_ascii_lowercase(),
         name,
         kind: ItemType::from_id(ci.kind),
         org_id: ci.organization_id.clone().filter(|o| !o.is_empty()),
@@ -629,11 +630,11 @@ const BUILTIN_FIELDS: [&str; 5] = ["username", "password", "totp", "notes", "uri
 
 fn info_of(d: &VaultData, ci: &ApiCipher) -> Option<ItemInfo> {
     let container = container_key(d, ci).ok()?;
-    let item_key = ItemKey::open(&container, ci).ok()?;
-    let key = item_key.bytes();
-    let name = decrypt_opt(key, ci.name.as_deref()).ok()??;
+    let it = Body::open(&container, ci).ok()?;
+    let ci = it.cipher();
+    let name = it.read(ci.name.as_deref()).ok()??;
     let name = String::from_utf8_lossy(&name).into_owned();
-    let r = item_ref(ci, key, name.clone());
+    let r = item_ref(&it, name.clone());
     let has = |v: Option<&str>| v.is_some_and(|v| !v.is_empty());
     let login = ci.login.as_ref();
     let mut fields: Vec<String> = Vec::new();
@@ -653,7 +654,7 @@ fn info_of(d: &VaultData, ci: &ApiCipher) -> Option<ItemInfo> {
         if f.kind == 3 {
             continue;
         }
-        let Ok(Some(n)) = decrypt_opt(key, f.name.as_deref()) else {
+        let Ok(Some(n)) = it.read(f.name.as_deref()) else {
             continue;
         };
         let n = String::from_utf8_lossy(&n).trim().to_string();
@@ -720,7 +721,7 @@ impl<'a> ItemKey<'a> {
         let ck = container.bytes().ok_or(Error::Locked)?;
         match ci.key.as_deref().filter(|k| !k.is_empty()) {
             None => Ok(ItemKey::Container(ck)),
-            Some(k) => Ok(ItemKey::Own(encstring::decrypt(&ck, k)?)),
+            Some(k) => Ok(ItemKey::Own(encstring::decrypt_key(&ck, k)?)),
         }
     }
 
@@ -732,26 +733,52 @@ impl<'a> ItemKey<'a> {
     }
 }
 
-fn decrypt_opt(key: &[u8], s: Option<&str>) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    match s {
-        None | Some("") => Ok(None),
-        Some(s) => encstring::decrypt(key, s).map(Some),
+/// An item that can be read.
+enum Body<'a> {
+    /// Every field is encrypted for itself with this key.
+    Fields(&'a ApiCipher, ItemKey<'a>),
+    /// The content was one encrypted value (version 2) and is open.
+    Open(Box<Opened>),
+}
+
+impl<'a> Body<'a> {
+    fn open(container: &'a Arc<KeyCell>, ci: &'a ApiCipher) -> Result<Self> {
+        let key = ItemKey::open(container, ci)?;
+        Ok(match &ci.data {
+            Some(data) => Body::Open(Box::new(blob::open(key.bytes(), ci, data)?)),
+            None => Body::Fields(ci, key),
+        })
+    }
+
+    fn cipher(&self) -> &ApiCipher {
+        match self {
+            Body::Fields(ci, _) => ci,
+            Body::Open(o) => o.cipher(),
+        }
+    }
+
+    /// The value of a field of [`Body::cipher`].
+    fn read(&self, field: Option<&str>) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        match (self, field) {
+            (_, None | Some("")) => Ok(None),
+            (Body::Fields(_, key), Some(s)) => encstring::decrypt(key.bytes(), s).map(Some),
+            (Body::Open(_), Some(s)) => Ok(Some(Zeroizing::new(s.as_bytes().to_vec()))),
+        }
     }
 }
 
-fn login_field<'a>(
-    key: &[u8],
-    ci: &'a ApiCipher,
-    get: impl Fn(&'a crate::session::ApiLogin) -> Option<&'a str>,
+fn login_field(
+    it: &Body<'_>,
+    get: impl Fn(&crate::session::ApiLogin) -> Option<&str>,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let l = ci.login.as_ref().ok_or(Error::NotFound)?;
-    Ok(decrypt_opt(key, get(l))?.unwrap_or_default())
+    let l = it.cipher().login.as_ref().ok_or(Error::NotFound)?;
+    Ok(it.read(get(l))?.unwrap_or_default())
 }
 
-fn first_uri(key: &[u8], ci: &ApiCipher) -> Result<Zeroizing<Vec<u8>>> {
-    let l = ci.login.as_ref().ok_or(Error::NotFound)?;
+fn first_uri(it: &Body<'_>) -> Result<Zeroizing<Vec<u8>>> {
+    let l = it.cipher().login.as_ref().ok_or(Error::NotFound)?;
     for u in l.uris.iter().flatten() {
-        if let Some(v) = decrypt_opt(key, u.uri.as_deref())?
+        if let Some(v) = it.read(u.uri.as_deref())?
             && !v.is_empty()
         {
             return Ok(v);
@@ -762,14 +789,15 @@ fn first_uri(key: &[u8], ci: &ApiCipher) -> Result<Zeroizing<Vec<u8>>> {
 
 /// Matches by exact decrypted name; two fields with the same name are ambiguous. Linked fields (type 3) carry
 /// no value.
-fn custom_field(key: &[u8], ci: &ApiCipher, name: &str) -> Result<Zeroizing<Vec<u8>>> {
+fn custom_field(it: &Body<'_>, name: &str) -> Result<Zeroizing<Vec<u8>>> {
     if name.is_empty() {
         return Err(Error::NotFound);
     }
     let mut idx: Option<usize> = None;
-    let fields = ci.fields.as_deref().unwrap_or_default();
+    let fields = it.cipher().fields.as_deref().unwrap_or_default();
     for (i, f) in fields.iter().enumerate() {
-        let eq = matches!(decrypt_opt(key, f.name.as_deref()), Ok(Some(n)) if n.as_slice() == name.as_bytes());
+        let eq =
+            matches!(it.read(f.name.as_deref()), Ok(Some(n)) if n.as_slice() == name.as_bytes());
         if !eq {
             continue;
         }
@@ -782,5 +810,5 @@ fn custom_field(key: &[u8], ci: &ApiCipher, name: &str) -> Result<Zeroizing<Vec<
         .and_then(|i| fields.get(i))
         .filter(|f| f.kind != 3)
         .ok_or(Error::NotFound)?;
-    Ok(decrypt_opt(key, f.value.as_deref())?.unwrap_or_default())
+    Ok(it.read(f.value.as_deref())?.unwrap_or_default())
 }

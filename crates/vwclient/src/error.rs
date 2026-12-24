@@ -1,3 +1,5 @@
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): a client that is too old, keys of version 2.
+
 //! Error types. Texts never contain secret values, item names or server response bodies.
 
 use std::fmt;
@@ -33,6 +35,12 @@ pub enum Error {
     /// The server asks to confirm a new device (code by e-mail). Not handled by the client.
     #[error("vwclient: new device verification required")]
     NewDeviceVerification,
+    /// The server does not let a client of this version sign in to this account.
+    #[error("vwclient: the server wants a newer client")]
+    ClientTooOld,
+    /// The keys of the account, as the server sent them, do not fit together or have a wrong signature.
+    #[error("vwclient: the keys of the account were refused: {0}")]
+    AccountKeys(&'static str),
     /// Wrong master password, wrong API key, wrong second-factor code, or the session expired.
     #[error("vwclient: authentication failed")]
     AuthFailed,

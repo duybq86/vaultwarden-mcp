@@ -1,4 +1,4 @@
-// Changed for Vaultwarden MCP in 2026 (see NOTICE): default device name.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): default device name, accounts of version 2, a client that is too old.
 
 //! Client: configuration, login (KDF, token, two-factor), refresh, lock.
 
@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
+use crate::account::{AccountKeys, is_v2};
 use crate::encstring;
 use crate::error::{Error, PromptError, Result, ServerErrorKind, TwoFactorProvider};
 use crate::http::{Form, Request, Transport, TransportConfig};
@@ -45,7 +46,8 @@ pub struct Config {
     pub device_name: String,
     /// `Bitwarden-Client-Name` header, default `cli`.
     pub client_name: String,
-    /// `Bitwarden-Client-Version` header.
+    /// `Bitwarden-Client-Version` header. Servers let only clients that know version 2 of the encryption sign in to accounts that use
+    /// it, and tell them by this number: from 2026.10.1.
     pub client_version: String,
     /// Largest accepted response body, default 128 MiB.
     pub max_response_bytes: u64,
@@ -71,7 +73,7 @@ impl Config {
             device_id: None,
             device_name: "vaultwarden-mcp".into(),
             client_name: "cli".into(),
-            client_version: "2025.11.0".into(),
+            client_version: "2026.11.0".into(),
             max_response_bytes: 128 << 20,
             now: None,
             allow_weak_kdf: false,
@@ -349,6 +351,8 @@ pub(crate) struct TokenResponse {
     pub key: Option<String>,
     #[serde(rename = "PrivateKey", alias = "privateKey")]
     pub private_key: Option<String>,
+    #[serde(rename = "AccountKeys", alias = "accountKeys", default)]
+    pub account_keys: Option<AccountKeys>,
     #[serde(rename = "UserDecryptionOptions", alias = "userDecryptionOptions")]
     pub user_decryption_options: Option<UserDecryptionOptions>,
 }
@@ -392,6 +396,8 @@ impl TokenResponse {
 #[derive(Deserialize, Default)]
 struct TokenError {
     #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
     error_description: Option<String>,
     #[serde(rename = "TwoFactorProviders", default)]
     providers: Option<Vec<serde_json::Value>>,
@@ -427,6 +433,13 @@ impl TokenError {
         out
     }
 
+    fn too_old(&self) -> bool {
+        matches!(
+            self.error.as_deref(),
+            Some("invalid_client_version" | "version_header_missing")
+        )
+    }
+
     fn new_device(&self) -> bool {
         self.error_description
             .as_deref()
@@ -435,13 +448,27 @@ impl TokenError {
 }
 
 pub(crate) enum TokenOutcome {
-    Granted(TokenResponse),
+    Granted(Box<TokenResponse>),
     Rejected(Box<TokenRejection>),
 }
 
 pub(crate) struct TokenRejection {
     providers: Vec<TwoFactorProvider>,
     new_device: bool,
+    too_old: bool,
+}
+
+impl TokenRejection {
+    /// What a rejection means when no second factor can help.
+    fn error(&self) -> Error {
+        if self.too_old {
+            Error::ClientTooOld
+        } else if self.new_device {
+            Error::NewDeviceVerification
+        } else {
+            Error::AuthFailed
+        }
+    }
 }
 
 /// What a server is, judged by answers it gives without any login.
@@ -751,13 +778,14 @@ impl Client {
                 if tr.access_token.is_empty() {
                     return Err(Error::status("token", st));
                 }
-                Ok(TokenOutcome::Granted(tr))
+                Ok(TokenOutcome::Granted(Box::new(tr)))
             }
             400 | 401 | 403 => {
                 let te: TokenError = serde_json::from_slice(&data).unwrap_or_default();
                 Ok(TokenOutcome::Rejected(Box::new(TokenRejection {
                     providers: te.providers(),
                     new_device: te.new_device(),
+                    too_old: te.too_old(),
                 })))
             }
             _ => Err(Error::status("token", st)),
@@ -799,15 +827,11 @@ impl Client {
             self.device_form(&mut form);
         }
         let rej = match self.token_call(&form, Some(email)).await? {
-            TokenOutcome::Granted(tr) => return Ok(tr),
+            TokenOutcome::Granted(tr) => return Ok(*tr),
             TokenOutcome::Rejected(r) => r,
         };
         if rej.providers.is_empty() {
-            return Err(if rej.new_device {
-                Error::NewDeviceVerification
-            } else {
-                Error::AuthFailed
-            });
+            return Err(rej.error());
         }
         let supported: Vec<TwoFactorProvider> = rej
             .providers
@@ -835,8 +859,10 @@ impl Client {
             form.set("twoFactorToken", ans.code.expose());
             form.set("twoFactorProvider", ans.provider.0.to_string().as_bytes());
             form.set("twoFactorRemember", b"0");
-            if let TokenOutcome::Granted(tr) = self.token_call(&form, Some(email)).await? {
-                return Ok(tr);
+            match self.token_call(&form, Some(email)).await? {
+                TokenOutcome::Granted(tr) => return Ok(*tr),
+                TokenOutcome::Rejected(r) if r.too_old => return Err(r.error()),
+                TokenOutcome::Rejected(_) => {}
             }
         }
         Err(Error::AuthFailed)
@@ -849,7 +875,7 @@ impl Client {
     ///
     /// # Errors
     /// [`Error::AuthFailed`], [`Error::TwoFactorRequired`], [`Error::NewDeviceVerification`], [`Error::Server`],
-    /// [`Error::Unsupported`] (KDF type), [`Error::Prompt`].
+    /// [`Error::ClientTooOld`], [`Error::Unsupported`] (KDF type or encryption), [`Error::AccountKeys`], [`Error::Prompt`].
     pub async fn unlock(&self, cr: Credentials) -> Result<()> {
         let (_gate, epoch) = self.begin().await;
         let email = cr.email.trim().to_owned();
@@ -921,8 +947,15 @@ impl Client {
         }
         // wrong master password for the API-key flow, or a corrupt key
         .map_err(|_| Error::AuthFailed)?;
-        if uk.len() != 64 && uk.len() != 32 {
-            return Err(Error::malformed("token", "user key size"));
+        encstring::check_key(&uk).map_err(|e| match e {
+            Error::Unsupported(_) => e,
+            _ => Error::malformed("token", "user key"),
+        })?;
+        let keys = tr.account_keys.unwrap_or_default();
+        if is_v2(&uk) {
+            enc_priv = keys.verify(&uk)?;
+        } else if keys.claims_v2() {
+            return Err(Error::AccountKeys("user key"));
         }
         let s = Arc::new(Session::new(
             norm,
@@ -985,7 +1018,8 @@ impl Client {
             }
         }
         let tr = match self.token_call(&form, None).await? {
-            TokenOutcome::Granted(tr) => tr,
+            TokenOutcome::Granted(tr) => *tr,
+            TokenOutcome::Rejected(r) if r.too_old => return Err(r.error()),
             TokenOutcome::Rejected(_) => return Err(Error::AuthFailed),
         };
         let mut t = s.tokens();

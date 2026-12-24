@@ -1,4 +1,9 @@
-//! Bitwarden EncString: AES-256-CBC (types 0 and 2) and RSA-OAEP SHA-1 (type 4).
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): version 2 of the encryption (type 7).
+
+//! Bitwarden EncString: AES-256-CBC (types 0 and 2), RSA-OAEP SHA-1 (type 4) and COSE (type 7, see [`crate::cose`]).
+//!
+//! A symmetric key is passed around the way it is stored, and its length says what it is: 32 or 64 bytes are a key of version 1, more is a
+//! padded `COSE_Key` of version 2.
 
 use aes::Aes256;
 use base64::Engine as _;
@@ -12,11 +17,13 @@ use sha1::Sha1;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::cose::{self, Content, Key};
 use crate::error::{Error, Result};
 
 const AES_CBC_256: u8 = 0; // iv|ct, no MAC, 32-byte key
 const AES_CBC_256_HMAC_SHA256: u8 = 2; // iv|ct|mac, 64-byte key (enc||mac)
 const RSA_2048_OAEP_SHA1: u8 = 4; // ct
+const COSE_ENCRYPT0: u8 = 7; // one part
 
 const BLOCK: usize = 16;
 
@@ -28,7 +35,7 @@ pub(crate) struct EncString {
     mac: Vec<u8>,
 }
 
-fn b64(s: &str) -> Result<Vec<u8>> {
+pub(crate) fn b64(s: &str) -> Result<Vec<u8>> {
     STANDARD.decode(s).map_err(|_| Error::Decrypt("bad base64"))
 }
 
@@ -77,6 +84,12 @@ pub(crate) fn parse(s: &str) -> Result<EncString> {
             }
             es.ct = b64(parts[0])?;
         }
+        COSE_ENCRYPT0 => {
+            if parts.len() != 1 {
+                return Err(Error::Decrypt("bad format"));
+            }
+            es.ct = b64(parts[0])?;
+        }
         _ => return Err(Error::Unsupported("enc string type")),
     }
     Ok(es)
@@ -88,9 +101,67 @@ impl EncString {
     }
 }
 
-/// Decrypts an AES EncString (types 0 and 2). The MAC is checked in constant time before decryption.
+/// Decrypts a text.
 pub(crate) fn decrypt(key: &[u8], s: &str) -> Result<Zeroizing<Vec<u8>>> {
+    Ok(open(key, s, &[Content::Text])?.1)
+}
+
+/// Decrypts the private key of an account, in PKCS#8.
+pub(crate) fn decrypt_private(key: &[u8], s: &str) -> Result<Zeroizing<Vec<u8>>> {
+    Ok(open(key, s, &[Content::Pkcs8])?.1)
+}
+
+/// Decrypts the signing key of an account: a `COSE_Key`.
+pub(crate) fn decrypt_signing(key: &[u8], s: &str) -> Result<Zeroizing<Vec<u8>>> {
+    match open(key, s, &[Content::CoseKey])? {
+        (Some(_), k) => Ok(k),
+        _ => Err(Error::Unsupported("signing key")),
+    }
+}
+
+/// Decrypts a symmetric key.
+pub(crate) fn decrypt_key(key: &[u8], s: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let (content, k) = open(key, s, &[Content::LegacyKey, Content::CoseKey])?;
+    let k = if content == Some(Content::CoseKey) {
+        cose::pad_key(&k)
+    } else {
+        k
+    };
+    check_key(&k)?;
+    if content == Some(Content::LegacyKey) && k.len() > 64 {
+        return Err(Error::Decrypt("key size"));
+    }
+    Ok(k)
+}
+
+/// Whether this is a symmetric key that can be used here.
+pub(crate) fn check_key(k: &[u8]) -> Result<()> {
+    match k.len() {
+        32 | 64 => Ok(()),
+        65.. => Key::parse(k).map(|_| ()),
+        _ => Err(Error::Decrypt("key size")),
+    }
+}
+
+/// Decrypts an EncString with a symmetric key. Only one of version 2 says what its content is: that has to be one of `expected`.
+fn open(
+    key: &[u8],
+    s: &str,
+    expected: &[Content],
+) -> Result<(Option<Content>, Zeroizing<Vec<u8>>)> {
     let es = parse(s)?;
+    if es.typ != COSE_ENCRYPT0 {
+        return Ok((None, decrypt_cbc(key, &es)?));
+    }
+    if key.len() <= 64 {
+        return Err(Error::Decrypt("key size"));
+    }
+    let (content, v) = cose::decrypt(&Key::parse(key)?, &es.ct, expected)?;
+    Ok((Some(content), v))
+}
+
+/// AES (types 0 and 2). The MAC is checked in constant time before decryption.
+fn decrypt_cbc(key: &[u8], es: &EncString) -> Result<Zeroizing<Vec<u8>>> {
     let enc_key: &[u8] = match es.typ {
         AES_CBC_256 => {
             if key.len() != 32 {
@@ -113,7 +184,7 @@ pub(crate) fn decrypt(key: &[u8], s: &str) -> Result<Zeroizing<Vec<u8>>> {
         }
         _ => return Err(Error::Unsupported("enc string type")),
     };
-    if es.iv.len() != BLOCK || es.ct.is_empty() || es.ct.len() % BLOCK != 0 {
+    if es.iv.len() != BLOCK || es.ct.is_empty() || !es.ct.len().is_multiple_of(BLOCK) {
         return Err(Error::Decrypt("bad block size"));
     }
     let mut buf = Zeroizing::new(es.ct.clone());

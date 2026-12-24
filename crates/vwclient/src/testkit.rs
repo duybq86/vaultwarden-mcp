@@ -1,4 +1,4 @@
-// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules, passkeys and SSH keys in test items; the query of a request.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules, passkeys and SSH keys in test items; the query of a request; accounts and items of version 2.
 
 //! Test kit: client-side crypto for building accounts and items (what a Bitwarden client does when it registers
 //! and saves items), a small in-process fake of the server endpoints the client uses, and helpers to drive a
@@ -25,6 +25,8 @@ use tokio::task::JoinHandle;
 
 use crate::kdf::{self, KdfParams};
 use crate::{Client, Config, Credentials};
+
+pub mod v2;
 
 pub fn rand(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];
@@ -74,6 +76,12 @@ pub fn shared_rsa() -> &'static RsaPrivateKey {
     K.get_or_init(|| RsaPrivateKey::new(&mut getrandom::SysRng, 2048).expect("rsa keygen"))
 }
 
+/// The public half of [`shared_rsa`], as clients send it.
+pub fn shared_rsa_public() -> Vec<u8> {
+    let public = shared_rsa().to_public_key().to_public_key_der();
+    public.expect("spki").into_vec()
+}
+
 pub struct Account {
     pub email: String,
     pub password: Vec<u8>,
@@ -84,12 +92,29 @@ pub struct Account {
     pub pub_b64: String,
     pub id: String,
     pub enc_priv: String,
+    /// the keys of an account of version 2, as the server sends them
+    pub keys: Option<Value>,
 }
 
 impl Account {
     pub fn new(email: &str, password: &str, kdf: KdfParams) -> Account {
+        Self::with_key(email, password, kdf, rand(64))
+    }
+
+    /// An account of version 2, like the ones that current clients make.
+    pub fn new_v2(email: &str, password: &str, kdf: KdfParams) -> Account {
+        let mut a = Self::with_key(email, password, kdf, v2::Key::new(v2::XAES256GCM).stored());
+        let keys = v2::account_keys(&a.user_key, &v2::Signing::random());
+        a.enc_priv = keys["publicKeyEncryptionKeyPair"]["wrappedPrivateKey"]
+            .as_str()
+            .expect("private key")
+            .to_owned();
+        a.keys = Some(keys);
+        a
+    }
+
+    fn with_key(email: &str, password: &str, kdf: KdfParams, user_key: Vec<u8>) -> Account {
         let pw = password.as_bytes().to_vec();
-        let user_key = rand(64);
         let mk = kdf::derive_master_key(&pw, &kdf::normalize_email(email), &kdf).expect("kdf");
         let hash = kdf::hash_password(&mk, &pw).to_string();
         let enc_key = enc_bytes(&kdf::stretch_master_key(&mk).expect("stretch"), &user_key);
@@ -104,8 +129,9 @@ impl Account {
             enc_key,
             pub_b64: b64(pub_der.as_bytes()),
             id: String::new(),
-            enc_priv: enc_bytes(&user_key, priv_der.as_bytes()),
+            enc_priv: enc_bytes(&user_key[..64], priv_der.as_bytes()),
             user_key,
+            keys: None,
         }
     }
 
@@ -179,6 +205,16 @@ impl Item {
             json!(self.folder_id)
         };
         let mut m = json!({"type": kind, "favorite": false, "folderId": folder});
+        if container.len() > 64 {
+            // clients of version 2 give every item a key, of version 1 still
+            key = rand(64);
+            m["key"] = json!(v2::wrap_key(container, &key));
+            m["data"] = json!(v2::sealed(&key, &v2::content(self)));
+            if !self.org_id.is_empty() {
+                m["organizationId"] = json!(self.org_id);
+            }
+            return m;
+        }
         if self.item_key {
             key = rand(64);
             m["key"] = json!(enc_bytes(container, &key));
@@ -658,6 +694,13 @@ fn handle(acct: &Account, state: &Mutex<FakeState>, r: &Req) -> Resp {
                             &json!({"error": "invalid_grant", "error_description": "invalid_username_or_password"}),
                         );
                     }
+                    let version = r.headers.get("bitwarden-client-version");
+                    if acct.keys.is_some() && version.is_none_or(|v| v.as_str() < "2026.10.1") {
+                        return Resp::json(
+                            400,
+                            &json!({"error": "invalid_client_version", "error_description": "Please update your app to continue using Bitwarden"}),
+                        );
+                    }
                     if let Some(code) = f.totp_code.clone() {
                         match form.get("twoFactorToken").map(String::as_str) {
                             None | Some("") => {
@@ -686,7 +729,7 @@ fn handle(acct: &Account, state: &Mutex<FakeState>, r: &Req) -> Resp {
                     Resp::json(
                         200,
                         &json!({"access_token": f.access, "expires_in": f.expires_in, "refresh_token": f.refresh, "token_type": "Bearer",
-                        "Key": acct.enc_key, "PrivateKey": acct.enc_priv, "Kdf": acct.kdf.kind.id()}),
+                        "Key": acct.enc_key, "PrivateKey": acct.enc_priv, "AccountKeys": acct.keys, "Kdf": acct.kdf.kind.id()}),
                     )
                 }
                 Some("refresh_token") => {
@@ -718,7 +761,7 @@ fn handle(acct: &Account, state: &Mutex<FakeState>, r: &Req) -> Resp {
                     Resp::json(
                         200,
                         &json!({"access_token": f.access, "expires_in": f.expires_in, "token_type": "Bearer",
-                        "Key": acct.enc_key, "PrivateKey": acct.enc_priv}),
+                        "Key": acct.enc_key, "PrivateKey": acct.enc_priv, "AccountKeys": acct.keys}),
                     )
                 }
                 _ => Resp::empty(400),
@@ -752,7 +795,7 @@ fn handle(acct: &Account, state: &Mutex<FakeState>, r: &Req) -> Resp {
             let folders: Vec<Value> = f
                 .folders
                 .iter()
-                .map(|(id, name)| json!({"id": id, "name": enc(&acct.user_key, name)}))
+                .map(|(id, name)| json!({"id": id, "name": v2::enc_text(&acct.user_key, name)}))
                 .collect();
             Resp::json(
                 200,
@@ -910,7 +953,8 @@ impl Real {
         let mut rq = self
             .http
             .request(m, format!("{}{path}", self.base))
-            .header("Content-Type", "application/json");
+            .header("Content-Type", "application/json")
+            .header("Bitwarden-Client-Version", "2026.11.0");
         if !token.is_empty() {
             rq = rq.bearer_auth(token);
         }
@@ -942,7 +986,23 @@ impl Real {
             "userSymmetricKey": a.enc_key, "userAsymmetricKeys": {"publicKey": a.pub_b64, "encryptedPrivateKey": a.enc_priv},
             "kdf": a.kdf.kind.id(), "kdfIterations": a.kdf.iterations,
         });
-        if a.kdf.kind == crate::KdfType::Argon2id {
+        if let Some(keys) = &a.keys {
+            let kdf = json!({"kdfType": a.kdf.kind.id(), "iterations": a.kdf.iterations, "memory": a.kdf.memory_mb, "parallelism": a.kdf.parallelism});
+            let salt = kdf::normalize_email(&a.email);
+            let kid: String = v2::Key::of(&a.user_key)
+                .kid
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let mut keys = keys.clone();
+            keys["userKeyEncryptedAccountPrivateKey"] = json!(a.enc_priv);
+            keys["accountPublicKey"] = json!(a.pub_b64);
+            body = json!({
+                "email": a.email, "emailVerificationToken": tok, "masterPasswordHint": "", "accountKeys": keys,
+                "masterPasswordAuthentication": {"kdf": kdf, "masterPasswordAuthenticationHash": a.hash, "salt": salt},
+                "masterPasswordUnlock": {"kdf": kdf, "masterKeyWrappedUserKey": a.enc_key, "salt": salt, "containedKeyId": kid},
+            });
+        } else if a.kdf.kind == crate::KdfType::Argon2id {
             body["kdfMemory"] = json!(a.kdf.memory_mb);
             body["kdfParallelism"] = json!(a.kdf.parallelism);
         }

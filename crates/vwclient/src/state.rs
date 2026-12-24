@@ -1,3 +1,5 @@
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): keys of version 2.
+
 //! `export_session` / `unlock_from_session`: a versioned unlock state that lets a restart skip the KDF.
 //!
 //! Format (version 1, identical to the Go client): JSON; fields holding bytes are standard base64 with padding.
@@ -220,15 +222,14 @@ impl Client {
         let user_key = st.user_key.map(|k| k.0).unwrap_or_default();
         let refresh = st.refresh_token.map(|k| k.0).filter(|k| !k.is_empty());
         let client_id = st.client_id.unwrap_or_default();
-        if (user_key.len() != 64 && user_key.len() != 32)
-            || (refresh.is_none() && client_id.is_empty())
-        {
+        if encstring::check_key(&user_key).is_err() || (refresh.is_none() && client_id.is_empty()) {
             return Err(Error::BadSession);
         }
         let enc_priv = st.private_key.unwrap_or_default();
         if !enc_priv.is_empty() {
-            // the key must open what the server issued for it: catches a damaged or foreign key
-            encstring::decrypt(&user_key, &enc_priv).map_err(|_| Error::BadSession)?;
+            // The key must open what the server issued for it: catches a damaged or foreign key. The other keys of an account of
+            // version 2 were checked when this state was made.
+            encstring::decrypt_private(&user_key, &enc_priv).map_err(|_| Error::BadSession)?;
         }
         let kdf = st.kdf.map_or(KdfParams::pbkdf2(0), |k| KdfParams {
             kind: KdfType::from_id(k.kind),

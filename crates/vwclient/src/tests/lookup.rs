@@ -1,3 +1,5 @@
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): one more test.
+
 //! The metadata of items for the lookup: names, ids, folders, organizations, field names and addresses; never a
 //! value.
 
@@ -149,4 +151,23 @@ async fn locked_vault_lists_nothing() {
     c.lock();
     assert!(matches!(c.list_items(), Err(Error::Locked)));
     assert!(matches!(c.find_by_id("x"), Err(Error::Locked)));
+}
+
+/// An item has one id, in small letters, however the server or a person writes it; and it can be read by it.
+#[tokio::test]
+async fn an_id_in_capitals_is_the_same_item() {
+    const ID: &str = "abcdef01-0000-4000-8000-00000000000a";
+    let (f, a) = vault().await;
+    f.add_item(&Item::login("capital", "pw-capital"));
+    f.st().ciphers.last_mut().expect("item")["id"] = serde_json::json!(ID.to_uppercase());
+    let c = unlock_sync(&f, &a).await;
+    for id in [ID.to_owned(), ID.to_uppercase()] {
+        let mut r = c.find_by_id(&id).expect("by id");
+        assert_eq!(r.id, ID);
+        assert_eq!(c.item_info(&r).expect("info").id, ID);
+        r.id = id; // a reference that somebody else made
+        let v = c.resolve(&r, "password").expect("password");
+        assert_eq!(v.expose(), b"pw-capital");
+    }
+    assert_eq!(c.find_one("capital").expect("by name").id, ID);
 }
