@@ -191,12 +191,13 @@ fn site(r: &Req, p: &Party, evil: &str) -> Resp {
         ("GET", "/auto") => html("One moment<script>signIn()</script>"),
         // as many signatures as a page can get before it sends the first
         ("GET", "/greedy") => html(
-            "<button id=pk>Sign in with a passkey</button><script>
-             Promise.all(Array.from({length: 9}, challenge)).then(all => pk.onclick = async () => {
+            // the button is there once it works
+            "<button hidden id=pk>Sign in with a passkey</button><script>
+             Promise.all(Array.from({length: 9}, challenge)).then(all => { pk.onclick = async () => {
                const got = [];
                for (const c of all) { const a = await sign(c).catch(() => 0); if (!a) break; got.push(a); }
                for (const body of got) fetch('/assert', {method: 'POST', body});
-             })</script>",
+             }; pk.hidden = false; })</script>",
         ),
         // the second one, and a new passkey, as soon as the first one is on its way
         ("GET", "/patient") => html(&format!(
@@ -550,9 +551,9 @@ async fn passkey_is_gone_after_its_use_and_signs_only_for_the_site() {
         let r = w.login(&mut s, GOOD, "/greedy").await;
         let sent = w.accepted() - before;
         match r.unwrap_err().as_str() {
-            "request_blocked" => assert_eq!(sent, 0),
-            "passkey_rejected" => assert!((1..=2).contains(&sent), "{sent}"), // the page does nothing with them
-            e => panic!("{e}"),
+            "request_blocked" => assert_eq!(sent, 0, "/greedy"),
+            "passkey_rejected" => assert!((1..=2).contains(&sent), "/greedy: {sent}"), // the page does nothing with them
+            e => panic!("/greedy: {e}"),
         }
     }
     s.finish().await;
