@@ -1,4 +1,4 @@
-# Vaultusher
+# Vaultwarden MCP
 
 An MCP server, written in Rust, that lets AI agents sign in with credentials stored in Vaultwarden without putting them into the agent's context.
 
