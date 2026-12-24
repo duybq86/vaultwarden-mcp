@@ -367,8 +367,11 @@ async fn signs_in_and_hands_over_only_the_session() {
     assert_eq!(found["items"][0]["has_totp"], json!(true));
     assert_eq!(found["items"][0]["origins"], json!([w.web.url]));
 
-    let r = s.tool("web_login", json!({"item_id": id})).await.unwrap();
-    assert_eq!(r["status"], "signed_in");
+    let r = s.tool("web_login", w.vault.ask(0)).await.unwrap();
+    assert_eq!(
+        (&r["status"], &r["username"]),
+        (&json!("signed_in"), &json!(USER))
+    );
     assert_eq!(r["url"], json!(format!("{}/", w.web.url)));
     assert_eq!(w.log.posts(), ["POST /login", "POST /otp"]);
     assert!(!r.to_string().contains(&disguised()));
@@ -432,7 +435,9 @@ async fn refuses_before_filling_in() {
     // an item without a rule looks the same as one that does not exist
     let other = w.vault.ids[1].clone();
     for x in [other.as_str(), "00000000-0000-4000-8000-00000000ffff"] {
-        let r = s.tool("web_login", json!({"item_id": x})).await;
+        let r = s
+            .tool("web_login", json!({"item_id": x, "url": w.web.url}))
+            .await;
         assert_eq!(r.unwrap_err(), "not_allowed");
     }
     let all = s.tool("find_items", json!({})).await.unwrap().to_string();
@@ -479,8 +484,8 @@ async fn exact_addresses_hold_at_the_moment_of_filling_in() {
     let ids = &w.vault.ids[2..=4];
     let rules: String = ids.iter().map(|i| allow(i)).collect();
     let mut s = Server::start(&w.vault, &w.agent, &rules).await;
-    for id in ids {
-        let r = s.tool("web_login", json!({"item_id": id})).await;
+    for i in 2..=4 {
+        let r = s.tool("web_login", w.vault.ask(i)).await;
         assert_eq!(r.unwrap_err(), "origin_mismatch");
     }
     // `/focus` and `/callback` report as soon as something is written into their password field
@@ -788,7 +793,7 @@ async fn early_hints_fetch_nothing() {
         40,
     )
     .await;
-    let r = s.tool("web_login", json!({"item_id": vault.ids[0]})).await;
+    let r = s.tool("web_login", vault.ask(0)).await;
     assert_eq!(
         r.unwrap_err(),
         "ambiguous_form",
@@ -808,14 +813,24 @@ async fn errors_and_echoes_hold_no_secret() {
     let mut s = Server::start_with(&vault, nowhere, &allow(&id), common::MASTER).await;
     let tools = s.request("tools/list", json!({})).await;
     assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
-    let r = s.tool("web_login", json!({"item_id": id})).await;
+    let r = s.tool("web_login", vault.ask(0)).await;
     assert_eq!(r.unwrap_err(), "browser_unavailable");
     // a guess must look like any other text
     for guess in [common::MASTER, "not-the-password"] {
         let r = s.tool("find_items", json!({"query": guess})).await.unwrap();
-        assert_eq!(r, json!({"items": [], "more": false}));
+        assert_eq!(r, json!({"items": [], "total": 0, "next_offset": null}));
         for (tool, args, want) in [
-            ("web_login", json!({"item_id": guess}), "not_allowed"),
+            ("web_login", json!({"item_id": guess}), "url_required"),
+            (
+                "web_login",
+                json!({"item_id": guess, "url": vault.uris[0]}),
+                "not_allowed",
+            ),
+            (
+                "web_login",
+                json!({"username": guess, "url": vault.uris[0]}),
+                "account_unknown",
+            ),
             (
                 "web_login",
                 json!({"item_id": id, "url": guess}),
@@ -853,8 +868,8 @@ async fn no_rules_means_the_vault_stays_closed() {
     let vault = TestVault::with(&[login_item("Test shop", "https://shop.example.test")]).await;
     let mut s = Server::start_with(&vault, "http://127.0.0.1:9", "", "Wrong-Master-5512").await;
     let r = s.tool("find_items", json!({})).await.unwrap();
-    assert_eq!(r, json!({"items": [], "more": false}));
-    let r = s.tool("web_login", json!({"item_id": vault.ids[0]})).await;
+    assert_eq!(r, json!({"items": [], "total": 0, "next_offset": null}));
+    let r = s.tool("web_login", vault.ask(0)).await;
     assert_eq!(r.unwrap_err(), "not_allowed");
     assert_eq!(
         s.tool("status", json!({})).await.unwrap()["vault_unlocked"],

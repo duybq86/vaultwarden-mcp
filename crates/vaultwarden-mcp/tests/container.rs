@@ -596,7 +596,7 @@ async fn image_and_compose_file() {
     assert_eq!(a.tool("status", json!({})).await["network_filter"], true);
 
     // a sign-in, and the session in the agent's browser
-    let r = a.tool("web_login", json!({"item_id": id})).await;
+    let r = a.tool("web_login", v.ask(0)).await;
     assert_eq!(r["status"], "signed_in", "{r}\n{:?}", log.lock().unwrap());
     assert_eq!(r["browser_endpoint"], "http://vaultwarden-mcp:8787");
     assert_eq!(a.text(r["target_id"].as_str(), None).await, "Welcome");
@@ -649,7 +649,7 @@ async fn image_and_compose_file() {
     through_tls(&ca).await;
     agents_browser_stays_out(&a, &u).await;
     shared_directory(&a, &v.ids[3], &user, &server, &key).await;
-    let r = a.tool("web_login", json!({"item_id": v.ids[1]})).await;
+    let r = a.tool("web_login", v.ask(1)).await;
     assert_ne!(
         r["status"], "signed_in",
         "a private address that nobody opened"
@@ -663,10 +663,7 @@ async fn image_and_compose_file() {
     let gone = tokio::time::timeout(Duration::from_secs(4), a.post(&headers, &body)).await;
     assert!(gone.is_err());
     let begin = Instant::now();
-    assert_eq!(
-        a.tool("web_login", json!({"item_id": id})).await["status"],
-        "signed_in"
-    );
+    assert_eq!(a.tool("web_login", v.ask(0)).await["status"], "signed_in");
     assert!(
         begin.elapsed() < Duration::from_secs(25),
         "{:?}",

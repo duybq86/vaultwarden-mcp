@@ -42,11 +42,18 @@ data:
     url = "https://vault.example.com"    # <-- the address agents use, without /mcp
     token_file = "/run/secrets/vaultwarden-mcp/token"
     # Signs in for `vaultwarden-mcp connect`, which opens the sessions in the browser on your own machine. Whoever has the token can then get the
-    # session of every item with `site` below. Without this line, nobody can sign in through this server.
+    # session of every item with `site` below, and with [all_items] of every Odoo item the account sees. Without this line, nobody can sign in through this server.
     # connect = true
     idle_lock_minutes = 15
 
-    # Everything is denied unless a rule allows it.
+    # Instead of a rule for each item: every item that the account can see, for signing in to Odoo. Then the web vault says what agents may
+    # use: share it with this account, or take it away, and it counts within a minute. Whoever has the token can use all of them, so give
+    # the account one collection made for this, read only, and leave its personal vault empty.
+    # [all_items]
+    # site = "odoo"
+    # internal = ["odoo.example.com=10.43.0.10"]    # as below
+
+    # Everything else is denied unless a rule allows it. A rule for an item comes before [all_items].
     [[allow]]
     item = "00000000-0000-4000-8000-000000000001"    # <--
     actions = ["web_login"]

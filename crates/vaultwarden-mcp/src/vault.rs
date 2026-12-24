@@ -12,6 +12,7 @@ use crate::config::{VaultConfig, read_checked, read_secret};
 use crate::error::{AgentError, Result};
 use crate::guard::Guard;
 
+/// How old the copy of the vault may be when it is used. So long an item that was shared or taken away can go unnoticed.
 const FRESH: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -149,6 +150,22 @@ impl Vault {
             .collect())
     }
 
+    /// Metadata of all items the account can see, except those in the trash.
+    ///
+    /// # Errors
+    /// See [`Vault::ready`].
+    pub async fn all_items(&self) -> Result<Vec<ItemInfo>> {
+        self.ready().await?;
+        self.client.list_items().map_err(map)
+    }
+
+    /// Makes the copy of the vault look this much older.
+    #[cfg(test)]
+    pub async fn age(&self, by: Duration) {
+        let mut st = self.state.lock().await;
+        st.synced = st.synced.and_then(|t| t.checked_sub(by));
+    }
+
     /// One item by id; `None` when it does not exist.
     ///
     /// # Errors
@@ -209,6 +226,14 @@ impl Vault {
             Error::NotFound => AgentError::UnsupportedSshKey,
             e => map(e),
         })
+    }
+
+    /// The user name of an item, if it has one that can be read.
+    #[must_use]
+    pub fn username_of(&self, id: &str) -> Option<String> {
+        let item = self.client.find_by_id(id).ok()?;
+        let name = self.username(&item).ok()?;
+        Some(String::from_utf8_lossy(name.expose()).into_owned())
     }
 
     /// The user name: filled into the form, but not treated as a secret.

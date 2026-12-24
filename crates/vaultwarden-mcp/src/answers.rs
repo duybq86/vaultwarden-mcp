@@ -24,20 +24,35 @@ pub fn status(v: &Value) -> Option<Value> {
             "gives_sessions_to_connect": v["gives_sessions_to_connect"].as_bool(),
             "network_filter": v["network_filter"].as_bool(),
             "allowed_items": v["allowed_items"].as_u64(),
+            "all_items": v["all_items"].as_bool(),
         })
     })
 }
 
 /// The answer of `find_items`. An item without a usable id is left out. Of its origins, only those are named that can be opened here.
 pub fn items(v: &Value, sites: &[String]) -> Option<Value> {
-    let all = v["items"].as_array()?;
-    let known: Vec<Value> = all
-        .iter()
-        .take(MAX_ITEMS)
-        .filter_map(|v| item(v, sites))
-        .collect();
-    let more = v["more"] == json!(true) || all.len() > MAX_ITEMS;
-    Some(json!({"items": known, "more": more}))
+    Some(json!({
+        "items": list(&v["items"], sites)?,
+        "total": v["total"].as_u64(),
+        "next_offset": v["next_offset"].as_u64(),
+    }))
+}
+
+fn list(v: &Value, sites: &[String]) -> Option<Vec<Value>> {
+    let all = v.as_array()?.iter().take(MAX_ITEMS);
+    Some(all.filter_map(|v| item(v, sites)).collect())
+}
+
+/// The accounts that come with an error. All are for the one site that was asked for.
+pub fn accounts(v: &Value, site: &str) -> Option<Vec<Value>> {
+    let mut all = list(&v["accounts"], &[site.to_owned()])?;
+    all.retain(|a| a["origins"] != json!([]));
+    Some(all)
+}
+
+/// The user name in the answer to a sign-in.
+pub fn username(v: &Value) -> Option<String> {
+    v["username"].as_str().map(name)
 }
 
 fn item(v: &Value, sites: &[String]) -> Option<Value> {
@@ -51,6 +66,7 @@ fn item(v: &Value, sites: &[String]) -> Option<Value> {
     Some(json!({
         "id": id,
         "name": v["name"].as_str().map(name),
+        "username": username(v),
         "type": one_of(&v["type"], TYPES),
         "action": one_of(&v["action"], ACTIONS),
         "origins": sites.iter().filter(has).collect::<Vec<_>>(),
@@ -92,16 +108,16 @@ mod tests {
     #[test]
     fn only_known_parts_are_passed_on() {
         let good = json!({"version": "0.1.0", "vault_unlocked": true, "browser": "none", "gives_sessions_to_connect": true,
-            "network_filter": false, "allowed_items": 3});
+            "network_filter": false, "allowed_items": 3, "all_items": true});
         assert_eq!(status(&good), Some(good.clone()));
-        let item = json!({"id": ID, "name": "Odoo – thử", "type": "login", "action": "web_login",
+        let item = json!({"id": ID, "name": "Odoo – thử", "username": "a@b.test", "type": "login", "action": "web_login",
             "origins": ["https://a.test:8443"], "has_password": true, "has_totp": false, "has_passkey": false, "usable": true});
         let sites = [
             "https://a.test:8443".to_owned(),
             "https://b.test".to_owned(),
         ];
         let items = |v: &Value| items(v, &sites);
-        let good_items = json!({"items": [item], "more": false});
+        let good_items = json!({"items": [item], "total": 51, "next_offset": 50});
         assert_eq!(items(&good_items), Some(good_items.clone()));
 
         // text in the place of each part, and in new ones
@@ -124,15 +140,25 @@ mod tests {
         ]);
         assert_eq!(items(&json!({"items": [bad]})).unwrap()["items"], json!([]));
         bad["id"] = json!(ID);
-        let r = items(&json!({"items": [bad, TEXT], "more": TEXT, "note": TEXT})).unwrap();
+        let r =
+            items(&json!({"items": [bad, TEXT], "total": TEXT, "next_offset": TEXT, "note": TEXT}))
+                .unwrap();
         assert_eq!(r["items"][0]["origins"], json!(["https://b.test"]));
-        // the one place that is left
+        // the two places that are left
         assert_eq!(r["items"][0]["name"], TEXT);
+        assert_eq!(r["items"][0]["username"], TEXT);
         assert_eq!(
             r.to_string().to_lowercase().matches("ignore").count(),
-            1,
+            2,
             "{r}"
         );
+
+        // with an error, only the accounts for the site that was asked for
+        let v = json!({"accounts": [item, bad], "message": TEXT});
+        let ids = |s| accounts(&v, s).map(|a| a.len());
+        assert_eq!(ids("https://a.test:8443"), Some(1));
+        assert_eq!(ids("https://c.test"), Some(0));
+        assert_eq!(accounts(&json!({}), "https://a.test:8443"), None);
 
         for no in [json!(TEXT), json!(null), json!({"items": TEXT})] {
             assert_eq!(items(&no), None);
@@ -146,12 +172,12 @@ mod tests {
         let hidden = format!("a\nb\u{202e}c\u{e0041}\u{fe0f}\u{180e}\u{3164}{long}");
         let origins = vec!["https://a.test"; 500];
         let sites = ["https://a.test".to_owned()];
-        let item = json!({"id": ID, "name": hidden, "origins": origins});
-        let r = items(&json!({"items": vec![item; 500], "more": false}), &sites).unwrap();
-        assert_eq!(r["more"], true);
+        let item = json!({"id": ID, "name": hidden, "username": hidden, "origins": origins});
+        let r = items(&json!({"items": vec![item; 500]}), &sites).unwrap();
         assert_eq!(r["items"].as_array().unwrap().len(), MAX_ITEMS);
         let one = &r["items"][0];
         assert_eq!(one["name"], format!("abc{}", "x".repeat(MAX_NAME - 3)));
+        assert_eq!(one["username"], one["name"]);
         assert_eq!(one["origins"], json!(sites));
         assert_eq!(version(&json!("1".repeat(21))), None);
     }

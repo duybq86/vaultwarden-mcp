@@ -85,6 +85,15 @@ impl Internal {
         })
     }
 
+    /// Whether it opens this machine itself for the host and port of this address.
+    #[must_use]
+    pub fn opens_loopback(&self, u: &url::Url) -> bool {
+        let host = u.host_str().unwrap_or("").trim_matches(['[', ']']);
+        self.net.is_loopback()
+            && self.place.0 == host
+            && Some(self.place.1) == u.port_or_known_default()
+    }
+
     fn covers(&self, ip: IpAddr) -> bool {
         match (self.net, ip) {
             (IpAddr::V4(n), IpAddr::V4(i)) => (n.to_bits() ^ i.to_bits()) >> (32 - self.bits) == 0,

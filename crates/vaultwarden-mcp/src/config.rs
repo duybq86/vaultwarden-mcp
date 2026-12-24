@@ -25,9 +25,11 @@ pub struct Config {
     pub daemon: Option<DaemonConfig>,
     /// For `ssh_sign` and `tls_export`.
     pub share: Option<ShareConfig>,
-    /// Items an agent may use. Empty: everything is denied.
+    /// Items an agent may use. Without any, and without `all_items`, everything is denied.
     #[serde(default)]
     pub allow: Vec<AllowRule>,
+    /// Opens every other item that the account can see, for web sign-ins. Off without this table.
+    pub all_items: Option<AllItems>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,7 +83,7 @@ pub struct DaemonConfig {
     /// agent's browser are passed on there as well.
     pub url: Option<String>,
     /// Gives sessions to `vaultwarden-mcp connect`, which opens them in a browser next to it. Then whoever has the token can get the
-    /// session of every item with `site` in its rule.
+    /// session of every item with `site` in its rule, and with `all_items` of every item for such a site that the account can see.
     #[serde(default)]
     pub connect: bool,
     #[serde(default = "default_idle")]
@@ -201,6 +203,45 @@ pub struct AllowRule {
     pub max_uses: u32,
 }
 
+/// What may be done with the items that have no rule of their own: signing in to web sites, with the passkey of the item, or else with
+/// its password. Which items these are is then decided in the vault, by what is shared with the account.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllItems {
+    /// The kind of all these sites. No secret is sent to a site that is something else.
+    pub site: SiteKind,
+    /// Like `ca_file` of a rule.
+    pub ca_file: Option<PathBuf>,
+    /// Like `internal` of a rule. Here an item for `localhost` has to be listed too: whoever can edit an item could else lead the server
+    /// to its own machine.
+    #[serde(default)]
+    pub internal: Vec<String>,
+    /// RFC 3339 instant after which this table is void.
+    pub expires: Option<String>,
+    /// Uses of each item per run of the server.
+    #[serde(default = "default_uses")]
+    pub max_uses: u32,
+}
+
+impl AllItems {
+    /// The rule for one item without a rule of its own.
+    #[must_use]
+    pub fn rule(&self, item: &str, action: Action) -> AllowRule {
+        AllowRule {
+            item: item.to_owned(),
+            actions: vec![action],
+            site: Some(self.site),
+            ca_file: self.ca_file.clone(),
+            origins: Vec::new(),
+            load_from: Vec::new(),
+            internal: self.internal.clone(),
+            host_keys: Vec::new(),
+            expires: self.expires.clone(),
+            max_uses: self.max_uses,
+        }
+    }
+}
+
 fn default_uses() -> u32 {
     20
 }
@@ -295,11 +336,6 @@ impl Config {
                     "ssh_sign and tls_export need [share] with a directory",
                 ));
             }
-            if let Some(e) = &r.expires
-                && OffsetDateTime::parse(e, &Rfc3339).is_err()
-            {
-                return Err(ConfigError::Invalid("expires must be an RFC 3339 instant"));
-            }
             if r.site.is_some() && !(web && r.load_from.is_empty()) {
                 return Err(ConfigError::Invalid(
                     "site is only for web_login and passkey_login, and has no use for load_from",
@@ -323,11 +359,6 @@ impl Config {
                     ));
                 }
             }
-            if r.internal.iter().any(|i| Internal::parse(i).is_none()) {
-                return Err(ConfigError::Invalid(
-                    "internal must look like host=10.1.2.3 or host:8443=10.1.0.0/16, with the host in lower case",
-                ));
-            }
             if r.origins
                 .iter()
                 .chain(&r.load_from)
@@ -335,6 +366,22 @@ impl Config {
             {
                 return Err(ConfigError::Invalid(
                     "origins and load_from must look like https://host or https://host:port",
+                ));
+            }
+        }
+        let all = self.all_items.iter();
+        for (expires, internal) in (self.allow.iter())
+            .map(|r| (&r.expires, &r.internal))
+            .chain(all.map(|a| (&a.expires, &a.internal)))
+        {
+            if let Some(e) = expires
+                && OffsetDateTime::parse(e, &Rfc3339).is_err()
+            {
+                return Err(ConfigError::Invalid("expires must be an RFC 3339 instant"));
+            }
+            if internal.iter().any(|i| Internal::parse(i).is_none()) {
+                return Err(ConfigError::Invalid(
+                    "internal must look like host=10.1.2.3 or host:8443=10.1.0.0/16, with the host in lower case",
                 ));
             }
         }
@@ -393,7 +440,7 @@ impl Config {
         self.browser.as_ref().is_some_and(|b| b.confine_network)
     }
 
-    /// The rule of an item, if there is one.
+    /// The rule that names an item, if there is one.
     #[must_use]
     pub fn rule(&self, item: &str) -> Option<&AllowRule> {
         self.allow
@@ -407,6 +454,12 @@ impl AllowRule {
     #[must_use]
     pub fn allows(&self, action: Action) -> bool {
         self.actions == [action]
+    }
+
+    /// Whether it is for `web_login`.
+    #[must_use]
+    pub fn signs_in(&self) -> bool {
+        self.allows(Action::WebLogin) || self.allows(Action::PasskeyLogin)
     }
 
     #[must_use]
@@ -579,6 +632,29 @@ mod tests {
             format!("[share]\ndirectory='/{}'\n{tls}", "x".repeat(87)),
         ] {
             assert!(!ok(&bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn all_items_is_a_table_of_its_own() {
+        let parse = |t: &str| Config::parse(&format!("{BASE}{t}"));
+        assert!(parse("").unwrap().all_items.is_none());
+        let c = parse("[all_items]\nsite='odoo'\ninternal=['a.test=10.0.0.1']").unwrap();
+        let r = c.all_items.unwrap().rule("x", Action::PasskeyLogin);
+        assert!(r.signs_in() && r.site == Some(SiteKind::Odoo));
+        assert_eq!((r.max_uses, r.internal.len()), (20, 1));
+        for bad in [
+            "[all_items]",
+            "[[all_items]]\nsite='odoo'",
+            "all_items = true",
+            "[all_items]\nsite='odoo'\ninternal=['10.0.0.1']",
+            "[all_items]\nsite='odoo'\nexpires='soon'",
+            // only for web sign-ins, at the addresses of the items
+            "[all_items]\nsite='odoo'\nactions=['ssh_sign']",
+            "[all_items]\nsite='odoo'\norigins=['https://a.test']",
+            "[[allow]]\nitem='*'\nsite='odoo'",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 

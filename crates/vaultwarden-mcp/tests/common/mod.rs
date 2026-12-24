@@ -197,6 +197,8 @@ pub struct TestVault {
     pub url: String,
     pub email: String,
     pub ids: Vec<String>,
+    /// The first address of each item, or nothing.
+    pub uris: Vec<String>,
     _fake: Option<Fake>,
 }
 
@@ -211,6 +213,8 @@ impl TestVault {
         let mut acct = Account::new(&rand_email(), MASTER, kdf);
         let email = acct.email.clone();
         let mut ids = Vec::new();
+        let first = |i: &Item| i.uris.first().cloned().unwrap_or_default();
+        let uris = items.iter().map(first).collect();
         if let Some(real) = real_server() {
             real.register(&acct).await;
             let token = real.token(&mut acct).await;
@@ -221,6 +225,7 @@ impl TestVault {
                 url: real.base,
                 email,
                 ids,
+                uris,
                 _fake: None,
             };
         }
@@ -232,8 +237,16 @@ impl TestVault {
             url: fake.srv.url.clone(),
             email,
             ids,
+            uris,
             _fake: Some(fake),
         }
+    }
+}
+
+impl TestVault {
+    /// The arguments of `web_login` for an item, at its own address.
+    pub fn ask(&self, item: usize) -> Value {
+        json!({"item_id": self.ids[item], "url": self.uris[item]})
     }
 }
 

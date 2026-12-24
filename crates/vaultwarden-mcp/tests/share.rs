@@ -17,6 +17,7 @@ use ssh_key::{Algorithm, EcdsaCurve, HashAlg, PrivateKey};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
 use vaultwarden_mcp::config::Config;
+use vaultwarden_mcp::mcp::Wanted;
 use vaultwarden_mcp::service::Service;
 use vwclient::testkit::field;
 
@@ -132,9 +133,13 @@ async fn signs_only_sign_ins_at_listed_servers() {
     assert_eq!(mode(Path::new(&socket)), 0o600);
     assert_eq!(mode(Path::new(&socket).parent().unwrap()), 0o700);
     // a rule for SSH allows nothing else
-    for tool in ["web_login", "tls_export"] {
-        let r = s.tool(tool, json!({"item_id": ids[0]})).await;
-        assert_eq!(r.unwrap_err(), "not_allowed");
+    let site = json!({"item_id": vault.ids[0], "url": "https://site.example.test"});
+    for (tool, args) in [
+        ("web_login", site),
+        ("tls_export", json!({"item_id": vault.ids[0]})),
+    ] {
+        let r = s.tool(tool, args).await;
+        assert_eq!(r.unwrap_err(), "not_allowed", "{tool}");
     }
 
     let mut refused = Vec::new();
@@ -466,13 +471,12 @@ async fn a_rule_can_expire_while_the_vault_opens() {
             std::fs::remove_file(dir.path().join("wait")).unwrap();
         }
     };
-    let all = async {
-        tokio::join!(
-            c.sign(&key, &data, 0),
-            w.web_login(&web_vault.ids[0], None),
-            expire
-        )
+    let wanted = Wanted {
+        url: Some(web_vault.uris[0].parse().unwrap()),
+        item_id: Some(web_vault.ids[0].clone()),
+        username: None,
     };
+    let all = async { tokio::join!(c.sign(&key, &data, 0), w.web_login(wanted), expire) };
     let (signed, login, ()) = tokio::time::timeout(Duration::from_secs(60), all)
         .await
         .expect("in time");
@@ -481,7 +485,7 @@ async fn a_rule_can_expire_while_the_vault_opens() {
     }
     assert!(signed.is_none());
     // any later step would fail in another way: there is no browser
-    assert_eq!(login.unwrap_err().code(), "rule_expired");
+    assert_eq!(login.unwrap_err()["error"], "rule_expired");
     agent.abort();
     s.close();
 }

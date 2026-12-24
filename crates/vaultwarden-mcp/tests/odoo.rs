@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::remote::Remote;
 use common::{AgentBrowser, SEED, Server, TestVault, assert_clean, login_item};
-use serde_json::{Value, json};
+use serde_json::Value;
 use vwclient::testkit::Item;
 
 struct World {
@@ -93,9 +93,7 @@ impl World {
     }
     async fn login(&self, s: &mut Server, i: usize) -> Result<Value, String> {
         let begin = Instant::now();
-        let r = s
-            .tool("web_login", json!({"item_id": self.vault.ids[i]}))
-            .await;
+        let r = s.tool("web_login", self.vault.ask(i)).await;
         let end = r.as_ref().map_or_else(Clone::clone, |_| "signed in".into());
         println!(
             "Odoo {} {}: {end}, {} ms",
@@ -145,13 +143,16 @@ async fn odoo_sessions_go_to_the_agents_browser() {
     .await;
 }
 
-/// The way of a server without a browser: it signs in, and `connect` opens the session.
+/// The way of a server without a browser: it signs in, and `connect` opens the session. No item has a rule of its own here.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Odoo and a browser: scripts/odoo.sh"]
 async fn odoo_sessions_go_through_connect() {
     each("coded3@example.test", |w| async move {
         let b = AgentBrowser::start().await;
-        let d = Remote::start(&w.vault, &w.rules(), true).await;
+        let port = w.url.rsplit(':').next().unwrap();
+        let all =
+            format!("[all_items]\nsite = \"odoo\"\ninternal = [\"localhost:{port}=127.0.0.1\"]\n");
+        let d = Remote::start(&w.vault, &all, true).await;
         let to = ["--devtools".as_ref(), b.endpoint.as_ref()];
         let mut s = d.connect(&w.url, to, &[]).await;
         s.secrets.push(w.key.clone());

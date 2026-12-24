@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
 use vaultwarden_mcp::config::Config;
+use vaultwarden_mcp::mcp::Search;
 use vaultwarden_mcp::service::Service;
 use vwclient::testkit::{Resp, Server as Web};
 
@@ -275,13 +276,13 @@ async fn locks_when_idle_and_not_during_a_call() {
     for _ in 0..2 {
         // takes longer than nothing, and unlocks again after the lock
         assert_eq!(
-            s.find_items("").await.unwrap()["items"][0]["name"],
+            s.find_items(&Search::default()).await.unwrap()["items"][0]["name"],
             "Fake site"
         );
         assert!(unlocked());
         for _ in 0..4 {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            s.find_items("").await.unwrap();
+            s.find_items(&Search::default()).await.unwrap();
             assert!(unlocked(), "in use");
         }
         tokio::time::sleep(limit * 2).await;
@@ -492,7 +493,7 @@ async fn works_without_a_browser() {
         assert_eq!(code, 200);
         serde_json::from_str::<Value>(&body).unwrap()["result"]["structuredContent"].clone()
     };
-    let login = tool("web_login", json!({"item_id": v.ids[0]})).await;
+    let login = tool("web_login", v.ask(0)).await;
     assert_eq!(login["error"], "no_browser");
     let status = tool("status", json!({})).await;
     assert_eq!(

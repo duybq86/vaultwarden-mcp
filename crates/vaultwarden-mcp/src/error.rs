@@ -11,15 +11,37 @@ pub type Result<T> = std::result::Result<T, AgentError>;
 pub enum AgentError {
     #[error("the arguments of the call are not valid")]
     BadArguments,
-    #[error("the configuration has no rule that allows this action on this item")]
+    #[error(
+        "the configuration has no rule that allows this action on this item, or the account of the server cannot see the item"
+    )]
     NotAllowed,
+    #[error(
+        "web_login needs the address of the site in `url`, and the account; nothing was sent to the site"
+    )]
+    UrlRequired,
+    #[error(
+        "web_login needs the account too, as `item_id` or `username`: take one of `accounts`; when the user did not say which, ask the user; nothing was sent to the site"
+    )]
+    AccountRequired,
+    #[error(
+        "more than one account of this site has this user name; name one of `accounts` by its id in `item_id`; when the user did not say which, ask the user; nothing was sent to the site"
+    )]
+    AccountAmbiguous,
+    #[error(
+        "this account does not have this user name, or no account of this site has it; nothing was sent to the site"
+    )]
+    AccountUnknown,
+    #[error(
+        "the vault has no account for exactly this site (scheme, host and port) that may be used here"
+    )]
+    NoAccount,
     #[error("the rule for this item has expired")]
     RuleExpired,
     #[error("the rule for this item has no uses left in this session")]
     NoUsesLeft,
     #[error("the item has no address that a browser sign-in can be bound to")]
     NoUsableUri,
-    #[error("the page is not at an address of this item; nothing was filled in")]
+    #[error("the page is not at an address of this item; nothing was filled in there")]
     OriginMismatch,
     #[error(
         "the login form would send its data somewhere else or put it in the address; the secret was not filled in"
@@ -113,6 +135,10 @@ pub enum AgentError {
         "the site is not one that the operator named with --site for `vaultwarden-mcp connect` on this machine; nothing was opened in the browser"
     )]
     SiteNotListed,
+    #[error(
+        "`vaultwarden-mcp connect` on this machine and the Vaultwarden MCP server do not fit together; the operator has to bring both to the same version"
+    )]
+    VersionMismatch,
     #[error("the browser could not be reached or started")]
     BrowserUnavailable,
     #[error(
@@ -156,6 +182,11 @@ macro_rules! codes {
 codes! {
     BadArguments "bad_arguments"
     NotAllowed "not_allowed"
+    UrlRequired "url_required"
+    AccountRequired "account_required"
+    AccountAmbiguous "account_ambiguous"
+    AccountUnknown "account_unknown"
+    NoAccount "no_account"
     RuleExpired "rule_expired"
     NoUsesLeft "no_uses_left"
     NoUsableUri "no_usable_uri"
@@ -191,6 +222,7 @@ codes! {
     ServerRefused "server_refused"
     ConnectOff "connect_off"
     SiteNotListed "site_not_listed"
+    VersionMismatch "version_mismatch"
     BrowserUnavailable "browser_unavailable"
     UnsafeBrowser "unsafe_browser"
     BrowserCommand "browser_command"

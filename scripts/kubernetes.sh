@@ -163,12 +163,13 @@ head -c 70000 /dev/zero | tr '\0' x >"$TEST_DIR/big"
 harmless "a large call" 413 -H @"$TEST_DIR/auth" -d @"$TEST_DIR/big"
 want "status after strangers" "$(call status | grep -o '"vault_unlocked":[a-z]*' | head -n1)" '"vault_unlocked":false'
 call find_items | grep -q '"name":"Fake site"' || fail "find_items: $(call find_items)"
-want "web_login" "$(call web_login "{\"item_id\":\"$(cat "$TEST_DIR/item")\"}" | grep -o '"error":"[a-z_]*"' | head -n1)" '"error":"no_browser"'
+login="{\"item_id\":\"$(cat "$TEST_DIR/item")\",\"url\":\"https://site.example.test/\"}"
+want "web_login" "$(call web_login "$login" | grep -o '"error":"[a-z_]*"' | head -n1)" '"error":"no_browser"'
 
 echo "== connect, through Traefik"
 on=$(grep -c '^connect = true' "$TEST_DIR/files/config.toml" || true)
 method() { mcp -H @"$TEST_DIR/auth" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}"; }
-a=$(method vaultwarden-mcp/login "{\"item_id\":\"$(cat "$TEST_DIR/item")\"}")
+a=$(method vaultwarden-mcp/login "${login%\}},\"protocol\":2}")
 if [ "$on" = 1 ]; then grep -q '"error":"address_refused"' <<<"$a" || fail "login: $a"; else grep -q '"code":-32601' <<<"$a" || fail "login without connect: $a"; fi
 (umask 077; cp "$TEST_DIR/token" "$TEST_DIR/own-token")
 beside() { # connect as on the machine of a user; there is no browser at that address

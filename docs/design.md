@@ -105,9 +105,9 @@ check. HTTP needed only one more file (`http.rs`), so the official Rust MCP SDK 
 
 | Tool | Phase | Returns |
 |---|---|---|
-| `status` | 1 | Version, locked or not, which browser gets the sessions and its endpoint, number of rules |
-| `find_items(query?)` | 1 | Id, name, origins, which sign-in methods exist. Only items with a rule |
-| `web_login(item_id, url?)`, with password or passkey | 1, 2 | `signed_in`; `session_in`: `devtools` or `orca`, so where the session was put; the id of the tab there; its address; browser endpoint, or the profile in Orca. Never the cookie |
+| `status` | 1 | Version, locked or not, which browser gets the sessions and its endpoint, number of rules, whether `all_items` is on |
+| `find_items(url?, query?, offset?)` | 1 | Id, name, user name, type, origins, which sign-in methods exist, what the item may be used for. With `url` only the accounts for that site. 50 at a time, with the total and the next offset. Only items with a rule, or with `all_items` all the account sees |
+| `web_login(url, item_id or username)`, with password or passkey | 1, 2 | `signed_in` and the user name of the account; `session_in`: `devtools` or `orca`, so where the session was put; the id of the tab there; its address; browser endpoint, or the profile in Orca. Never the cookie |
 | `ssh_identities` | 3 | Item id, public key and fingerprint of each key with a rule, or a code why it cannot be used |
 | `ssh_agent_info` | 3 | The path of the socket |
 | `tls_export(item_id)` | 3 | Paths of the written files and when they are removed, never their content |
@@ -116,10 +116,18 @@ Rules for every tool:
 
 - Errors are a fixed code and a fixed sentence. No server text, page text or argument is repeated.
 - **Arguments are never echoed.** Scrubbing an echoed argument would tell the caller whether a guess equals a secret.
-- An item without a rule gives the same answer as an item that does not exist.
-- User names are not returned, but they are not treated as secret: the agent can see them on the page.
+- An item that may not be used gives the same answer as an item that does not exist.
+- User names are returned, since an agent has to choose between accounts and can see them on the page anyway. Notes and custom fields are not, nor are their names. So nothing secret belongs into the name or the user name of an item.
+- Names and user names are text of whoever can edit the item. They can try to talk to the agent; the instructions say that they are data.
 - An item with a rule for one action gives `not_allowed` for every other.
-- Only items with a rule are decrypted, and without any rule the vault is not opened at all.
+- Without `all_items`, only items with a rule are decrypted, and without any rule the vault is not opened at all.
+
+**Site and account.** `web_login` needs both, and chooses neither. Without `url` it gives `url_required` and does not open the vault. Without an account it gives `account_required` and lists the accounts of that site,
+also when there is only one: which account to use is for the agent to say, and for the user when the agent cannot know. A user name will do when exactly one account of the site has it, letter for letter; else `account_ambiguous` or `account_unknown`
+come with the list. `no_account` says that there is none, and names no other site. Item and `url` have to belong together, else `origin_mismatch`. All this is decided before a password, a code or a key is read, and before anything is sent to the site.
+
+A site is scheme, host and port, compared whole with the addresses of the item as in section 5, so a site with a similar name never turns up. `url` may be any page of it. With `site` only its origin counts, since the pages of the sign-in are known.
+In the private browser the sign-in starts at `url` when it names a page where the item may be used, else at the address in the item.
 
 ## 5. Policy
 
@@ -128,6 +136,23 @@ change it. The file is opened once and the open file is checked, so it cannot be
 silent gap. A rule names one item id, exactly one action, and optionally `expires` and `max_uses` (default 20 per run). The actions are `web_login` and
 `passkey_login` (section 8), `ssh_sign` (section 9) and `tls_export` (section 10). Settings that belong to another action are refused. For web sites, `site` says what kind of site it is; without it the private browser is used.
 A restart resets the count, so `max_uses` limits runaway loops and is not a hard quota.
+
+### All items of the account
+
+With the table `[all_items]` an agent may use every item that the account of the server can see. Then the vault says what is allowed: whoever shares an item with that account, or takes it away, does what a rule in the file did before. It is off when the table is missing.
+
+- It is for web sign-ins only, and only for the kind of site that `site` names, for now Odoo. An item with a passkey is used with that, else with its password. Any other site gives `site_unsupported`, and no password is sent. SSH keys and TLS certificates still need a rule.
+- **A rule that names an item comes first, whatever it says.** When it has expired, is used up or is for something else, the table does not help. The table lends it nothing either, neither `internal` nor `ca_file`.
+- `expires` and `max_uses` have the same meaning as in a rule. Uses are counted for each item, by its id in the vault, and the log names that id.
+- `internal` opens private addresses as in a rule. An item for `localhost` has to be listed too, unlike in a rule: else an item could lead the server to its own machine.
+- The copy of the vault is at most 60 seconds old when it is used. So an item that was shared, changed or taken away can go unnoticed for a minute, and no restart is needed. When the vault cannot be asked, the call fails; an older copy is not used. **A session that was made before stays**: to end it, sign it out at the site or change the password there.
+
+**What it costs.** Two groups get more than with rules:
+
+- Whoever has the token can use every such item the account sees. With `connect` they get the sessions of all of them. A new item in the collection is open to them without another step.
+- Whoever can edit an item in the collection can change its address, and the password goes there at the next sign-in, if that place looks like the login page of Odoo. A passkey does not have this problem: its signature is for one site only. With a rule, `origins` can hold the address; here nothing does.
+
+So the account of the server should be one of its own, a member of one collection that is made for it, read only, and few should be able to edit that collection. Its personal vault counts too and should be empty. `find_items` without arguments lists all it sees, so it is the way to check.
 
 Page binding (`origin.rs`):
 
@@ -418,10 +443,12 @@ the call goes to the vault, token included; the example says which setting preve
 `vaultwarden-mcp connect` is an MCP server over stdio next to the agent's browser. It has no vault, and offers `status`, `find_items` and `web_login`. The other tools make files and
 sockets on the machine of the server, where they are of no use to this agent.
 
-1. `connect` checks that its browser is there. Without one it asks for nothing, nor when the agent names an address of a site that is not listed (`--site`).
-2. It sends `vaultwarden-mcp/login` with the item. The server signs in over HTTP as always, with the same rules, counts and log, and answers with the session cookie, three addresses of the site and a ticket.
-3. `connect` compares the site with its list. When it is not there, the browser gets nothing, `connect` sends `drop` at once, and the agent hears `site_not_listed`. Else it opens the session as the server would in a browser of its own: DevTools with a context of its own, or a profile in Orca. The site is asked there whether the session works.
+1. `connect` compares the site in `url` with its list (`--site`). When it is not there, the agent hears `site_not_listed`, and nothing is asked. Then it checks that its browser is there. Without one it asks for no session.
+2. It sends `vaultwarden-mcp/login` with the address, the account and the number of this protocol. Without an account the server answers with those of the site. The server signs in over HTTP as always, with the same rules, counts and log, and answers with the session cookie, three addresses of the site and a ticket.
+3. `connect` checks that the session is for the site and the item it asked for. When it is not, the browser gets nothing and `connect` sends `drop` at once. Else it opens the session as the server would in a browser of its own: DevTools with a context of its own, or a profile in Orca. The site is asked there whether the session works.
 4. It sends `vaultwarden-mcp/keep` with the ticket. Only after the answer does the tab go on to the site, and the agent hears that it is signed in.
+
+Both sides have to know the same protocol. When one of them is from before accounts were chosen by address, `connect` or the server gives `version_mismatch`; an older `connect` does not know that code and says `server_unavailable`.
 
 **Until step 4 the server holds on to the session too.** It signs the session out when `connect` sends `vaultwarden-mcp/drop`, when nothing comes within 60 seconds, and when the server itself ends. So a
 crash or a cut on either side leaves no session behind. `connect` takes at most 45 seconds for steps 3 and 4. When it hears no answer to `keep`, it asks up to three times, then takes the session out of the browser and
@@ -429,16 +456,16 @@ sends `drop`, which counts within the 60 seconds also after `keep`. The server h
 
 **Who gets a session.** The three requests are no tools: they are not in `tools/list`, and `tools/call` does not know them. The client of an agent sends only tool calls for its model, so an agent
 that is connected to the server directly gets `no_browser`. **This is no lock.** Whoever has the token can send the same requests with a program of his own and gets the session of every item with
-`site` in its rule. The server cannot tell such a program from `connect`. Therefore `connect = true` has to be set under `[daemon]`, and is refused together with `[browser]`. Password, code and passkey do not leave the server either way.
+`site` in its rule, and with `all_items` of every item for such a site that the account sees. The server cannot tell such a program from `connect`. Therefore `connect = true` has to be set under `[daemon]`, and is refused together with `[browser]`. Password, code and passkey do not leave the server either way.
 
 **A server in wrong hands** has the accounts, but must not get the machine of the agent. Without a limit, it could have `connect` open any address that the browser reaches, also in the internal network, set a cookie there and send a POST. Therefore:
 
 - `connect` opens only the origins named with `--site`; at least one is required, and there are no patterns. `http` and internal addresses are not special: they work only when they are named like any other. What a name leads to is not checked: it was chosen by the
   operator, and the server has no say in it. The addresses go to the browser whole, as they were checked: a path alone, like `//10.0.0.1/x`, would be read as another host. On a listed site the server still chooses the paths and the cookie, and where a listed site itself leads the browser is not limited.
-- Of the answers to `status` and `find_items` only known parts are passed on, each in its own form: numbers, yes or no, words of a fixed list, ids, and those origins of an item that are listed. After a sign-in the agent hears the origin, without the path that the server chose. Of an error only a known code, with the text of `connect`. The one free text is the name of an item: at most 100 characters, without
-  invisible ones. Such a name can still try to talk to the agent, as with a server on the same machine.
+- Of the answers to `status` and `find_items` only known parts are passed on, each in its own form: numbers, yes or no, words of a fixed list, ids, and those origins of an item that are listed. After a sign-in the agent hears the origin, without the path that the server chose. Of an error only a known code, with the text of `connect`, and the accounts of the site that was asked for. The only free texts are the name and the user name of an item: at most 100 characters each, without
+  invisible ones. Such a text can still try to talk to the agent, as with a server on the same machine.
 
-**What the agent can reach** is more than what it is told. With DevTools it can read the cookies of its browser. With a shell of the same user it can read the token file, and then get the session of every item with `site`, past `--site`. Against that only accounts with few rights help.
+**What the agent can reach** is more than what it is told. With DevTools it can read the cookies of its browser. With a shell of the same user it can read the token file, and then get the session of every item that the server may use, past `--site`. Against that only accounts with few rights help.
 
 **The token** is in a file, not on the command line or in a variable. On Linux the file has to have mode 600 or less and belong to this user or root. On Windows its access list is read from the
 open file: only this user, SYSTEM and the administrators may be on it, and one of them has to be the owner. Whatever is not known there counts as access for others. The file has to be on a drive of the machine: with a network path, another machine would decide who may read it. The path is checked before the file is opened, and the open file once more, for links and the letters of network drives. The token goes to the one `https` address that is given, without

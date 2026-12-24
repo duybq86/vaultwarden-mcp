@@ -17,6 +17,8 @@ mod stop;
 
 // The server.
 #[cfg(unix)]
+mod accounts;
+#[cfg(unix)]
 pub mod agent;
 #[cfg(unix)]
 pub mod browser;

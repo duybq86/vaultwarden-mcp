@@ -8,7 +8,9 @@ use tokio::io::{
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+use url::Url;
 
+use crate::address::origin_of;
 use crate::error::AgentError;
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -59,12 +61,18 @@ pub(crate) fn shared_tools() -> [Value; 3] {
         json!({
             "name": "find_items",
             "title": "Find vault items",
-            "description": "Lists the vault items you are allowed to use: id, name, allowed origins, and which sign-in \
-        methods exist. Never returns a value.",
+            "description": "Lists the vault items you may use: id, name, user name, addresses, and which sign-in methods exist. Never \
+        returns a password, code or key. To sign in to a web site, give its address in `url`: then only the accounts for exactly that site are listed.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"query": {"type": "string", "maxLength": 200,
-                    "description": "Part of the name or address. Leave out to list all."}},
+                "properties": {
+                    "url": {"type": "string", "maxLength": 2000,
+                        "description": "Any page of a web site. Lists only the accounts for its scheme, host and port."},
+                    "query": {"type": "string", "maxLength": 200,
+                        "description": "Part of the name, address or user name."},
+                    "offset": {"type": "integer", "minimum": 0,
+                        "description": "For the next page: next_offset of the answer before."},
+                },
                 "additionalProperties": false,
             },
             "annotations": {"readOnlyHint": true, "openWorldHint": false},
@@ -72,17 +80,20 @@ pub(crate) fn shared_tools() -> [Value; 3] {
         json!({
             "name": "web_login",
             "title": "Sign in to a web site",
-            "description": "Signs in to the web site of a vault item with its password and one-time code, or with its passkey (the \
-        operator's rule for the item decides which), and leaves the \
-        signed-in tab open in the browser. Works only on the addresses stored in the item.",
+            "description": "Signs in to a web site with an account from the vault, with its password and one-time code or with its passkey, \
+        and leaves the signed-in tab open in the browser. Needs both the site (`url`) and the account (`item_id`, or `username` when only one \
+        account of the site has it); without the account it only lists the accounts of the site. When there is more than one and the user did not say which, \
+        ask the user. Works only on the addresses stored in the item.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "item_id": {"type": "string", "maxLength": 64, "description": "Id from find_items."},
                     "url": {"type": "string", "maxLength": 2000,
-                        "description": "Login page, when it is not the first address of the item. It must be on an origin of the item."},
+                        "description": "Any page of the site to sign in to. It must be on the scheme, host and port of an address of the item."},
+                    "item_id": {"type": "string", "maxLength": 64, "description": "The account: id from find_items."},
+                    "username": {"type": "string", "maxLength": 500,
+                        "description": "The account by its exact user name, instead of item_id."},
                 },
-                "required": ["item_id"],
+                "required": ["url"],
                 "additionalProperties": false,
             },
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true},
@@ -112,11 +123,62 @@ pub(crate) fn only(args: &Value, known: &[&str]) -> bool {
     }
 }
 
-/// The arguments of `web_login`.
-pub(crate) fn login_args(args: &Value) -> Result<(&str, Option<&str>), AgentError> {
-    let url = text(args, "url", 2000)?;
-    let id = text(args, "item_id", 64)?;
-    Ok((id.ok_or(AgentError::BadArguments)?, url))
+/// What an agent wants to sign in to. Text that is empty counts as missing.
+#[derive(Debug, Clone, Default)]
+pub struct Wanted {
+    /// A page of the site.
+    pub url: Option<Url>,
+    pub item_id: Option<String>,
+    pub username: Option<String>,
+}
+
+impl Wanted {
+    pub(crate) const ARGUMENTS: [&'static str; 3] = ["url", "item_id", "username"];
+
+    /// Reads the arguments of `web_login`.
+    pub(crate) fn read(args: &Value) -> Result<Self, AgentError> {
+        let get = |key, max| Ok(text(args, key, max)?.filter(|s| !s.is_empty()));
+        Ok(Wanted {
+            url: site_page(args)?,
+            item_id: get("item_id", 64)?.map(str::to_owned),
+            username: get("username", 500)?.map(str::to_owned),
+        })
+    }
+}
+
+/// The argument `url`: a page of a web site.
+fn site_page(args: &Value) -> Result<Option<Url>, AgentError> {
+    let Some(s) = text(args, "url", 2000)?.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let u = Url::parse(s).ok().filter(|u| origin_of(u).is_some());
+    u.map(Some).ok_or(AgentError::BadArguments)
+}
+
+/// The arguments of `find_items`.
+#[derive(Debug, Clone, Default)]
+pub struct Search {
+    pub query: String,
+    /// Only the accounts for the site of this page.
+    pub url: Option<Url>,
+    pub offset: usize,
+}
+
+impl Search {
+    pub(crate) const ARGUMENTS: [&'static str; 3] = ["query", "url", "offset"];
+
+    pub(crate) fn read(args: &Value) -> Result<Self, AgentError> {
+        let bad = AgentError::BadArguments;
+        let offset = match args.get("offset") {
+            None | Some(Value::Null) => 0,
+            Some(n) => (n.as_u64().and_then(|n| n.try_into().ok())).ok_or(bad)?,
+        };
+        Ok(Search {
+            query: text(args, "query", 200)?.unwrap_or("").to_owned(),
+            url: site_page(args)?,
+            offset,
+        })
+    }
 }
 
 fn rpc_error(id: &Value, code: i64, message: &'static str) -> Value {

@@ -148,10 +148,22 @@ impl Binding {
         out
     }
 
-    /// Where a sign-in starts when the agent names no address.
+    /// Where a sign-in in a browser starts for an agent that named `page`: there, when that is more than the bare site and the item may be
+    /// used there, else at the first address of the item on that site. `None` when the page is on none of the origins.
     #[must_use]
-    pub fn start(&self) -> Option<&Url> {
-        self.0.first().map(|r| &r.url)
+    pub fn start(&self, page: &Url) -> Option<Url> {
+        let site = origin_of(page)?;
+        let own = self.0.iter().map(|r| &r.url);
+        let first = own
+            .into_iter()
+            .find(|u| origin_of(u).as_ref() == Some(&site))?;
+        let bare = page.path() == "/" && page.query().is_none();
+        let start = if !bare && self.allows(page) {
+            page
+        } else {
+            first
+        };
+        Some(start.clone())
     }
 
     /// Whether a passkey of this relying party belongs to one of the addresses.
@@ -233,6 +245,26 @@ mod tests {
         assert!(ok(&b, "https://a.test/login") && !ok(&b, "https://a.test/login2"));
         for m in [UriMatch::Regex, UriMatch::Never, UriMatch::Unknown] {
             assert!(bind("https://a.test", m).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_sign_in_starts_where_the_agent_is_or_at_the_item() {
+        let all = [
+            uri("https://a.test/login", UriMatch::Default),
+            uri("https://b.test/in", UriMatch::Exact),
+        ];
+        let b = Binding::new(&all, &[]);
+        for (page, start) in [
+            ("https://a.test", Some("https://a.test/login")),
+            ("https://a.test/", Some("https://a.test/login")),
+            ("https://a.test/shop?x", Some("https://a.test/shop?x")),
+            ("https://b.test/shop", Some("https://b.test/in")),
+            ("https://a.test.evil.test/login", None),
+            ("http://a.test/login", None),
+        ] {
+            let s = b.start(&page.parse().unwrap());
+            assert_eq!(s.as_ref().map(Url::as_str), start, "{page}");
         }
     }
 

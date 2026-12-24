@@ -99,7 +99,9 @@ fn odoo(kind: &str, r: &Req, evil: &str) -> Resp {
             if kind == "303 away" {
                 return to(303, &format!("{evil}/odoo"));
             }
-            let password = has("login", USER) && has("password", PASSWORD) && has("type", "password");
+            let known = [USER, "a@example.test", "b@example.test"];
+            let known = known.iter().any(|u| has("login", u));
+            let password = known && has("password", PASSWORD) && has("type", "password");
             let passkey = has("type", "webauthn") && has("password", "") && has("login", "");
             if !has("csrf_token", CSRF) || !(password || passkey) || kind == "refuse" {
                 return login_page("<p class='alert alert-danger'>Wrong login/password</p>");
@@ -294,8 +296,7 @@ impl World {
         self.server_with("ok", &rules).await
     }
     async fn login(&self, s: &mut Server, item: usize) -> Result<Value, String> {
-        s.tool("web_login", json!({"item_id": self.vault.ids[item]}))
-            .await
+        s.tool("web_login", self.vault.ask(item)).await
     }
     fn lines(&self) -> Vec<String> {
         self.log
@@ -321,7 +322,7 @@ impl World {
     async fn stuck(&self) -> Server {
         let rules = rule(&self.vault.ids[0], "web_login", "");
         let mut s = self.server_with("hang", &rules).await;
-        let call = json!({"name": "web_login", "arguments": {"item_id": self.vault.ids[0]}});
+        let call = json!({"name": "web_login", "arguments": self.vault.ask(0)});
         s.send("tools/call", call).await;
         for _ in 0..200 {
             if self.orca().contains("FILE") {
@@ -756,6 +757,17 @@ async fn the_certificate_has_to_be_vouched_for() {
         w.log.lock().unwrap().clear();
         s.finish().await;
     }
+    // that of `all_items` counts for the items without a rule only
+    w.trusted = None;
+    let all = all_items(&w, &format!("ca_file = {:?}", w.dir.path().join("right")));
+    let named = rule(&w.vault.ids[0], "web_login", "");
+    let mut s = w.server_with("ok", &format!("{named}{all}")).await;
+    let r = w.login(&mut s, 0).await;
+    assert_eq!(r.unwrap_err(), "certificate_refused");
+    s.finish().await;
+    let mut s = w.server_with("ok", &all).await;
+    w.login(&mut s, 0).await.unwrap();
+    s.finish().await;
 }
 
 /// `connect`, next to the stand-in for Orca with this answer of the page.
@@ -820,9 +832,7 @@ async fn connect_opens_a_session_that_the_server_made() {
         .await;
     assert_eq!(no["error"]["code"], -32601);
     // errors of the server come through
-    let e = s
-        .tool("web_login", json!({"item_id": w.vault.ids[1]}))
-        .await;
+    let e = s.tool("web_login", w.vault.ask(1)).await;
     assert_eq!(e.unwrap_err(), "not_allowed");
     let log = s.finish().await;
     assert!(log.contains("\"result\":\"signed_in\""), "{log}");
@@ -855,7 +865,9 @@ async fn an_ordinary_client_gets_no_session() {
         };
         String::from_utf8(pass_on(&d.at, &r).body).unwrap()
     };
-    let id = json!({"item_id": w.vault.ids[0]});
+    let id = w.vault.ask(0);
+    let mut whole = id.clone();
+    whole["protocol"] = json!(2);
     let r = ask(
         &d,
         "tools/call",
@@ -868,15 +880,18 @@ async fn an_ordinary_client_gets_no_session() {
     }
     assert!(!ask(&d, "tools/list", json!({})).contains("vaultwarden-mcp/"));
     assert!(w.lines().is_empty());
+    // a program from before there were accounts to choose from
+    let r = ask(&d, "vaultwarden-mcp/login", id);
+    assert!(r.contains("version_mismatch"), "{r}");
     // the limit that the documents name: with the token, and with a program that asks as `connect` does, one gets it
-    let r = ask(&d, "vaultwarden-mcp/login", id.clone());
+    let r = ask(&d, "vaultwarden-mcp/login", whole.clone());
     assert!(r.contains(SID));
     d.stop().await;
     assert_eq!(w.count("POST /web/session/destroy"), 1, "nobody kept it");
 
     // and without `connect` not even so
     let d = Remote::start(&w.vault, &rules, false).await;
-    let r = ask(&d, "vaultwarden-mcp/login", id);
+    let r = ask(&d, "vaultwarden-mcp/login", whole);
     assert!(r.contains("-32601"), "{r}");
     let mut s = orca_connect(&d, &w, "ok").await;
     assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "connect_off");
@@ -908,31 +923,25 @@ async fn a_session_that_connect_cannot_place_is_ended() {
     assert!(d.stop().await.contains("\"result\":\"ended\""));
 }
 
-/// The server makes a session for a site that was not named beside the browser: Orca hears nothing of it, and the session ends at once.
+/// A site that was not named beside the browser: neither Orca nor the server hears of it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_of_a_site_that_was_not_named_is_ended() {
+async fn a_site_that_was_not_named_is_not_asked_for() {
     let w = world("").await;
     let d = Remote::start(&w.vault, &rule(&w.vault.ids[0], "web_login", ""), true).await;
     // the same host at another port, and with another scheme
     let port = w._webs[1].url.rsplit(':').next().unwrap();
-    for (n, site) in [
+    for site in [
         format!("http://localhost:{port}"),
         w.url.replace("http:", "https:"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let mut s = orca_connect_for(site, &d, &w, "ok").await;
+    ] {
+        let mut s = orca_connect_for(&site, &d, &w, "ok").await;
         assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "site_not_listed");
-        assert_eq!((d.asked(KEEP), d.asked(DROP)), (0, n + 1));
-        assert_eq!(w.count("POST /web/session/destroy"), n + 1);
+        let find = s.tool("find_items", json!({"url": w.url})).await;
+        assert_eq!(find.unwrap_err(), "site_not_listed");
         s.finish().await;
     }
-    let told = w.orca();
-    assert!(
-        told.lines().all(|l| l.starts_with("tab profile list")),
-        "{told}"
-    );
+    assert_eq!(d.asked("vaultwarden-mcp/login") + d.asked("tools/call"), 0);
+    assert_eq!(w.orca(), "");
     d.stop().await;
 }
 
@@ -985,7 +994,7 @@ async fn a_message_that_is_lost_never_leaves_a_session_behind() {
 /// Waits until `connect` has the session and Orca hangs with it.
 async fn stuck_connect(w: &World, d: &Remote) -> Server {
     let mut s = orca_connect(d, w, "hang").await;
-    let call = json!({"name": "web_login", "arguments": {"item_id": w.vault.ids[0]}});
+    let call = json!({"name": "web_login", "arguments": w.vault.ask(0)});
     s.send("tools/call", call).await;
     for _ in 0..200 {
         if w.orca().contains("FILE") {
@@ -1024,4 +1033,338 @@ async fn a_connect_that_ends_midway_leaves_no_session() {
     assert_eq!(w.count("POST /web/session/destroy"), 0);
     d.stop().await;
     w.wait_for("POST /web/session/destroy").await;
+}
+
+/// The table for all items, which opens the site on this machine.
+fn all_items(w: &World, more: &str) -> String {
+    let port = w.url.rsplit(':').next().unwrap();
+    format!("[all_items]\nsite = \"odoo\"\ninternal = [\"localhost:{port}=127.0.0.1\"]\n{more}\n")
+}
+
+/// The whole answer of a tool.
+async fn answer(s: &mut Server, tool: &str, args: Value) -> Value {
+    let ask = json!({"name": tool, "arguments": args});
+    s.request("tools/call", ask).await["result"]["structuredContent"].clone()
+}
+
+fn names(v: &Value) -> Vec<&str> {
+    let all = v.as_array().unwrap().iter();
+    all.map(|i| i["name"].as_str().unwrap()).collect()
+}
+
+const FAR: &str = "https://odoo.example.test";
+
+/// A vault with more than one account for the site, and with much that is not for it.
+async fn crowded(kind: &'static str) -> World {
+    let w = world(kind).await;
+    let named = |name: &str, user: &str, uri: &str| Item {
+        user: user.into(),
+        totp: String::new(),
+        ..login_item(name, uri)
+    };
+    let vault = TestVault::with(&[
+        named("A", "a@example.test", &format!("{}/web/login", w.url)),
+        named("B", "b@example.test", &w.url),
+        named("B again", "b@example.test", &w.url),
+        passkey_item(&w.url, "localhost"),
+        named("Far", "far@example.test", FAR),
+        named("Similar 1", "x@example.test", &format!("{FAR}.evil.test")),
+        named(
+            "Similar 2",
+            "x@example.test",
+            "https://my-odoo.example.test",
+        ),
+        named("Similar 3", "x@example.test", "https://example.test"),
+        named("Similar 4", "x@example.test", &w._webs[1].url),
+        Item {
+            kind: 2,
+            name: "Note".into(),
+            notes: "hidden-note-text".into(),
+            ..Item::default()
+        },
+        Item {
+            kind: 5,
+            name: "Key".into(),
+            ssh_key: ["hidden-key-text", "x", "y"].map(Into::into),
+            ..Item::default()
+        },
+        Item {
+            pass: String::new(),
+            notes: "hidden-note-text".into(),
+            fields: vec![vwclient::testkit::field("hidden-field", "hidden-value", 0)],
+            ..named("No password", "n@example.test", &w.url)
+        },
+    ])
+    .await;
+    World { vault, ..w }
+}
+
+/// Asks for accounts in every way, where nothing may be sent to the site.
+async fn ask_for_accounts(w: &World, s: &mut Server) {
+    let page = format!("{}/odoo/sales?debug=1#x", w.url);
+    let found = answer(s, "find_items", json!({"url": page})).await;
+    let mut here = names(&found["items"]);
+    here.sort_unstable();
+    assert_eq!(here[..3], ["A", "B", "B again"]);
+    assert_eq!((here.len(), &found["total"]), (4, &json!(4)));
+    let a = &found["items"][0];
+    assert_eq!(
+        (&a["id"], &a["username"], &a["action"], &a["usable"]),
+        (
+            &json!(w.vault.ids[0]),
+            &json!("a@example.test"),
+            &json!("web_login"),
+            &json!(true)
+        )
+    );
+    for (query, want) in [
+        ("B@EXAMPLE", &["B", "B again"][..]),
+        ("similar 2", &["Similar 2"]),
+        ("evil.test", &["Similar 1"]),
+        ("hidden", &[]),
+    ] {
+        // `connect` names no address of a site that it does not open, but the item
+        let found = answer(s, "find_items", json!({"query": query})).await;
+        assert_eq!(names(&found["items"]), want, "{query}");
+    }
+    let all = answer(s, "find_items", json!({})).await;
+    assert_eq!(all["total"], 12);
+    assert!(!all.to_string().contains("hidden"), "{all}");
+    for i in all["items"].as_array().unwrap() {
+        let name = i["name"].as_str().unwrap();
+        let none = ["Note", "Key", "No password"].contains(&name);
+        assert_eq!((i["action"].is_null(), &i["usable"]), (none, &json!(!none)));
+    }
+
+    let id = |i: usize| w.vault.ids[i].as_str();
+    for (args, want, accounts) in [
+        (json!({"url": page}), "account_required", Some(4)),
+        (
+            json!({"url": page, "username": "b@example.test"}),
+            "account_ambiguous",
+            Some(2),
+        ),
+        (
+            json!({"url": page, "username": "x@example.test"}),
+            "account_unknown",
+            Some(4),
+        ),
+        (
+            json!({"url": page, "username": "A@example.test"}),
+            "account_unknown",
+            Some(4),
+        ),
+        (
+            json!({"url": page, "username": "b@example.test", "item_id": id(0)}),
+            "account_unknown",
+            None,
+        ),
+        (json!({"item_id": id(0)}), "url_required", None),
+        (json!({"username": "a@example.test"}), "url_required", None),
+        (json!({}), "url_required", None),
+        // the account of another site
+        (
+            json!({"url": page, "item_id": id(4)}),
+            "origin_mismatch",
+            None,
+        ),
+        (
+            json!({"url": page, "item_id": id(8)}),
+            "origin_mismatch",
+            None,
+        ),
+        (json!({"url": page, "item_id": id(9)}), "not_allowed", None),
+        (json!({"url": page, "item_id": id(10)}), "not_allowed", None),
+        (json!({"url": page, "item_id": id(11)}), "not_allowed", None),
+        (
+            json!({"url": page, "item_id": "00000000-0000-4000-8000-00000000ffff"}),
+            "not_allowed",
+            None,
+        ),
+    ] {
+        let r = answer(s, "web_login", args.clone()).await;
+        assert_eq!(r["error"], want, "{args}");
+        let n = r["accounts"].as_array().map(Vec::len);
+        assert_eq!(n, accounts, "{args}: {r}");
+    }
+    assert_eq!(w.lines(), Vec::<String>::new());
+    w.assert_nothing_opened();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_item_the_account_sees_can_be_used() {
+    let w = crowded("").await;
+    let mut s = w.server_with("ok", &all_items(&w, "")).await;
+    assert_eq!(answer(&mut s, "status", json!({})).await["all_items"], true);
+    ask_for_accounts(&w, &mut s).await;
+    // exactly the site, and never the only account without being asked for it
+    let far = answer(&mut s, "find_items", json!({"url": FAR})).await;
+    assert_eq!(names(&far["items"]), ["Far"]);
+    let far = answer(&mut s, "web_login", json!({"url": FAR})).await;
+    assert_eq!(far["error"], "account_required");
+    assert_eq!(names(&far["accounts"]), ["Far"]);
+    for url in [
+        "http://odoo.example.test",
+        "https://odoo.example.test:8443",
+        "https://odoo.example",
+        "https://a.odoo.example.test",
+        "https://evil.test",
+    ] {
+        for tool in ["find_items", "web_login"] {
+            let r = answer(&mut s, tool, json!({"url": url})).await;
+            assert_eq!(r["error"], "no_account", "{url}");
+            assert!(!r.to_string().contains("example.test"), "{r}");
+        }
+    }
+    // keys and certificates still have to be named
+    let r = s.tool("tls_export", json!({"item_id": w.vault.ids[9]}));
+    assert_eq!(r.await.unwrap_err(), "not_allowed");
+    let r = s.tool("ssh_agent_info", json!({})).await;
+    assert_eq!(r.unwrap_err(), "no_ssh_agent");
+
+    // a user name that is there once is enough, and any page of the site
+    let ask = json!({"url": format!("{}/odoo?x=1", w.url), "username": "a@example.test"});
+    let r = s.tool("web_login", ask).await.unwrap();
+    assert_eq!(r["username"], "a@example.test");
+    assert_eq!(w.count("POST /web/login"), 1);
+    // the passkey is taken when there is one, though the item has a password too
+    w.login(&mut s, 3).await.unwrap();
+    assert_eq!(w.count("POST /web/login"), 2);
+    let log = s.finish().await;
+    let line = format!("\"item\":\"{}\"", w.vault.ids[0]);
+    assert!(log.contains(&line), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accounts_are_chosen_through_connect_too() {
+    let w = crowded("").await;
+    let d = Remote::start(&w.vault, &all_items(&w, ""), true).await;
+    let mut s = orca_connect(&d, &w, "ok").await;
+    ask_for_accounts(&w, &mut s).await;
+    let r = answer(&mut s, "web_login", json!({"url": FAR})).await;
+    assert_eq!(r["error"], "site_not_listed");
+    let ask = json!({"url": format!("{}/odoo", w.url), "username": "a@example.test"});
+    let r = s.tool("web_login", ask).await.unwrap();
+    assert_eq!(r["username"], "a@example.test");
+    s.finish().await;
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_of_its_own_counts_before_the_one_for_all() {
+    let w = crowded("").await;
+    let over = rule(
+        &w.vault.ids[0],
+        "web_login",
+        "expires = \"2020-01-01T00:00:00Z\"",
+    );
+    let once = rule(&w.vault.ids[1], "web_login", "max_uses = 1");
+    let key = rule(&w.vault.ids[3], "web_login", "");
+    let rules = format!("{over}{once}{key}{}", all_items(&w, "max_uses = 1"));
+    let mut s = w.server_with("ok", &rules).await;
+    assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "rule_expired");
+    w.login(&mut s, 1).await.unwrap();
+    assert_eq!(w.login(&mut s, 1).await.unwrap_err(), "no_uses_left");
+    // another item has uses of its own, and another spelling of the id has none
+    w.login(&mut s, 2).await.unwrap();
+    assert_eq!(w.login(&mut s, 2).await.unwrap_err(), "no_uses_left");
+    let mut ask = w.vault.ask(2);
+    ask["item_id"] = json!(w.vault.ids[2].to_uppercase());
+    let r = s.tool("web_login", ask).await;
+    assert_eq!(r.unwrap_err(), "no_uses_left");
+    let found = answer(&mut s, "find_items", json!({"url": w.url})).await;
+    let action = |i: &Value| {
+        (
+            i["usable"] == true,
+            i["action"].as_str().unwrap().to_owned(),
+        )
+    };
+    let all: Vec<_> = found["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(action)
+        .collect();
+    let password = || "web_login".to_owned();
+    assert_eq!(
+        all,
+        [
+            (false, password()),
+            (false, password()),
+            (false, password()),
+            (true, password())
+        ]
+    );
+    s.finish().await;
+
+    let expired = all_items(&w, "expires = \"2020-01-01T00:00:00Z\"");
+    let mut s = w.server_with("ok", &expired).await;
+    assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "rule_expired");
+    s.finish().await;
+}
+
+/// Whoever can edit an item can write any address into it.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_all_items_this_machine_is_a_private_address_too() {
+    let w = crowded("").await;
+    let port: u16 = w.url.rsplit(':').next().unwrap().parse().unwrap();
+    for internal in [
+        String::new(),
+        format!("internal = [\"localhost:{}=127.0.0.1\"]", port ^ 1),
+        format!("internal = [\"localhost:{port}=10.0.0.1\"]"),
+    ] {
+        let rules = format!("[all_items]\nsite = \"odoo\"\n{internal}\n");
+        let mut s = w.server_with("ok", &rules).await;
+        let r = w.login(&mut s, 0).await;
+        assert_eq!(r.unwrap_err(), "address_refused", "{internal}");
+        s.finish().await;
+    }
+    assert!(w.lines().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_all_items_no_other_kind_of_site_gets_a_password() {
+    let w = crowded("shop").await;
+    let mut s = w.server_with("ok", &all_items(&w, "")).await;
+    for i in [0, 3] {
+        assert_eq!(w.login(&mut s, i).await.unwrap_err(), "site_unsupported");
+    }
+    assert!(w.lines().iter().all(|l| l.starts_with("GET ")));
+    s.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_items_come_in_pages() {
+    let item = |n: usize| {
+        login_item(
+            &format!("Item {:03}", n * 7 % 120),
+            "https://a.example.test",
+        )
+    };
+    let items: Vec<_> = (0..120).map(item).collect();
+    let w = world("").await;
+    let vault = TestVault::with(&items).await;
+    let w = World { vault, ..w };
+    let mut s = w.server_with("ok", &all_items(&w, "")).await;
+    let mut seen = Vec::new();
+    let mut offset = json!(0);
+    for size in [50, 50, 20] {
+        let r = answer(&mut s, "find_items", json!({"offset": offset})).await;
+        assert_eq!(
+            (r["items"].as_array().unwrap().len(), &r["total"]),
+            (size, &json!(120))
+        );
+        seen.extend(names(&r["items"]).into_iter().map(str::to_owned));
+        offset = r["next_offset"].clone();
+    }
+    assert!(offset.is_null());
+    let want: Vec<_> = (0..120).map(|n| format!("Item {n:03}")).collect();
+    assert_eq!(seen, want);
+    let r = answer(&mut s, "find_items", json!({"offset": u64::MAX})).await;
+    assert_eq!((&r["items"], &r["next_offset"]), (&json!([]), &Value::Null));
+    for bad in [json!(-1), json!("1"), json!(1.5)] {
+        let r = answer(&mut s, "find_items", json!({"offset": bad})).await;
+        assert_eq!(r["error"], "bad_arguments");
+    }
+    s.finish().await;
 }

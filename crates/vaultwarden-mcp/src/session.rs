@@ -15,6 +15,8 @@ pub const FIRST_PAGE: Duration = Duration::from_secs(15);
 ///
 /// Signs in and gives the session with a ticket for it.
 pub const LOGIN: &str = "vaultwarden-mcp/login";
+/// Goes with [`LOGIN`] as `protocol`. It changes when one side would misunderstand an older other one.
+pub const PROTOCOL: u32 = 2;
 /// The session of a ticket is in the browser.
 pub const KEEP: &str = "vaultwarden-mcp/keep";
 /// The session of a ticket is not wanted: the server ends it.

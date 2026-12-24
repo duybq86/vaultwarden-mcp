@@ -1,6 +1,7 @@
 //! What the tools do, independent of the transport.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, oneshot, watch};
 use url::Url;
 use vwclient::{ItemType, Secret};
 
+use crate::accounts::Unsettled;
 use crate::browser;
 use crate::cdp::{Cdp, Page};
 use crate::config::{
@@ -24,9 +26,10 @@ use crate::gate::Gate;
 use crate::guard::Guard;
 use crate::handover::Handovers;
 use crate::login::Login;
+use crate::mcp::Wanted;
 use crate::odoo;
 use crate::orca::{Orca, Tab};
-use crate::origin::Binding;
+use crate::origin::{Binding, is_loopback};
 use crate::passkey::{self, Authenticator};
 use crate::session::{self, Session as WebSession};
 use crate::share::{self, Share};
@@ -35,15 +38,16 @@ use crate::ssh::{self, Key, Public, Refusal, Request, Session};
 use crate::tls::Pair;
 use crate::vault::Vault;
 
-const MAX_FOUND: usize = crate::answers::MAX_ITEMS;
 /// For taking back what a sign-in has opened, when it fails or is stopped.
 const TAKE_BACK: Duration = Duration::from_secs(10);
 /// How long exported files stay.
 const EXPORT_TIME: time::Duration = time::Duration::HOUR;
 
+type Outcome = std::result::Result<Value, Value>;
+
 pub struct Service {
-    cfg: Config,
-    vault: Vault,
+    pub(crate) cfg: Config,
+    pub(crate) vault: Vault,
     /// Address of the agent's browser as agents see it: scheme, host and port. None without a browser that has DevTools.
     endpoint: Option<String>,
     /// Uses per item in this run.
@@ -51,6 +55,8 @@ pub struct Service {
     codes: odoo::Codes,
     /// By item: the certificates of `ca_file` in the rule.
     cas: HashMap<String, Vec<reqwest::Certificate>>,
+    /// Those of `ca_file` in `all_items`.
+    ca_of_all: Option<Vec<reqwest::Certificate>>,
     /// Held during a sign-in: one at a time.
     sign_in: Mutex<()>,
     /// Set at the end of the program.
@@ -110,10 +116,10 @@ struct Activity {
 
 /// One running call. The vault stays open for the idle time after a call that had success, and after one that opened it. Refused
 /// calls do not extend that, so nobody can keep the vault open with them.
-struct Busy<'a> {
+pub(crate) struct Busy<'a> {
     service: &'a Service,
     was_open: bool,
-    success: bool,
+    pub(crate) success: bool,
 }
 
 impl Drop for Busy<'_> {
@@ -140,14 +146,20 @@ impl Service {
             endpoint = Some(shared.unwrap_or_else(|| own.origin().ascii_serialization()));
         }
         let vault = Vault::new(cfg.vault.clone())?;
+        let read = |f: &PathBuf| {
+            let pem = read_checked(f, 0o022).map_err(
+                |_| "ca_file of a rule or of all_items is missing, or others can change it",
+            )?;
+            site::read_ca(&pem)
+        };
         let mut cas = HashMap::new();
         for r in &cfg.allow {
             if let Some(f) = &r.ca_file {
-                let pem = read_checked(f, 0o022)
-                    .map_err(|_| "ca_file of a rule is missing, or others can change it")?;
-                cas.insert(r.item.clone(), site::read_ca(&pem)?);
+                cas.insert(r.item.clone(), read(f)?);
             }
         }
+        let of_all = cfg.all_items.as_ref().and_then(|a| a.ca_file.as_ref());
+        let ca_of_all = of_all.map(read).transpose()?;
         let stopping = watch::Sender::new(false);
         Ok(Service {
             cfg,
@@ -156,6 +168,7 @@ impl Service {
             uses: std::sync::Mutex::default(),
             codes: odoo::Codes::default(),
             cas,
+            ca_of_all,
             sign_in: Mutex::default(),
             handovers: Handovers::new(stopping.subscribe(), session::HOLD),
             stopping,
@@ -199,7 +212,7 @@ impl Service {
         self.activity.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn busy(&self) -> Busy<'_> {
+    pub(crate) fn busy(&self) -> Busy<'_> {
         self.activity().running += 1;
         Busy {
             service: self,
@@ -299,7 +312,7 @@ impl Service {
     }
 
     /// Whether the rule can still be used now.
-    fn usable(&self, rule: &AllowRule) -> Result<()> {
+    pub(crate) fn usable(&self, rule: &AllowRule) -> Result<()> {
         if rule.expired(OffsetDateTime::now_utc()) {
             return Err(AgentError::RuleExpired);
         }
@@ -338,55 +351,8 @@ impl Service {
             "gives_sessions_to_connect": self.gives_sessions(),
             "network_filter": self.cfg.confined(),
             "allowed_items": self.cfg.allow.len(),
+            "all_items": self.cfg.all_items.is_some(),
         })
-    }
-
-    fn binding(rule: &AllowRule, uris: &[vwclient::ItemUri]) -> Binding {
-        Binding::new(uris, &rule.origins)
-    }
-
-    /// Metadata of the items that have a rule. Items without one are not mentioned, not even their number.
-    ///
-    /// # Errors
-    /// Errors of the vault.
-    pub async fn find_items(&self, query: &str) -> Result<Value> {
-        let mut busy = self.busy();
-        let q = query.trim().to_lowercase();
-        let mut found = Vec::new();
-        if self.cfg.allow.is_empty() {
-            return Ok(json!({"items": [], "more": false})); // no reason to open the vault
-        }
-        let ids = self.cfg.allow.iter().map(|r| r.item.as_str());
-        for i in self.vault.items(ids).await? {
-            let Some(rule) = self.cfg.rule(&i.id) else {
-                continue;
-            };
-            let origins = Self::binding(rule, &i.uri_rules).origins();
-            if !i.name.to_lowercase().contains(&q) && !origins.iter().any(|o| o.contains(&q)) {
-                continue;
-            }
-            let has = |f: &str| i.fields.iter().any(|x| x == f);
-            found.push(json!({
-                "id": i.id,
-                "name": i.name,
-                "type": match i.kind {
-                    ItemType::Login => "login",
-                    ItemType::Note => "note",
-                    ItemType::SshKey => "ssh_key",
-                    _ => "other",
-                },
-                "action": rule.actions.first().map(|a| a.name()),
-                "origins": origins,
-                "has_password": has("password"),
-                "has_totp": has("totp"),
-                "has_passkey": i.passkeys > 0,
-                "usable": !rule.expired(OffsetDateTime::now_utc()),
-            }));
-        }
-        let more = found.len() > MAX_FOUND;
-        found.truncate(MAX_FOUND);
-        busy.success = true;
-        Ok(json!({"items": found, "more": more}))
     }
 
     /// Signs in to a web site with an item. The work is done in a task of its own: when the caller goes away, that task stops and
@@ -394,8 +360,8 @@ impl Service {
     ///
     /// # Errors
     /// See [`AgentError`].
-    pub async fn web_login(self: &Arc<Self>, id: &str, url: Option<&str>) -> Result<Value> {
-        self.login(id, url, For::Agent).await
+    pub async fn web_login(self: &Arc<Self>, wanted: Wanted) -> Outcome {
+        self.login(wanted, For::Agent).await
     }
 
     /// The same for `vaultwarden-mcp connect`, which gets the session with a ticket, and has to say with [`Service::settle`] that it is in
@@ -403,8 +369,8 @@ impl Service {
     ///
     /// # Errors
     /// See [`AgentError`].
-    pub async fn login_for_connect(self: &Arc<Self>, id: &str, url: Option<&str>) -> Result<Value> {
-        self.login(id, url, For::Connect).await
+    pub async fn login_for_connect(self: &Arc<Self>, wanted: Wanted) -> Outcome {
+        self.login(wanted, For::Connect).await
     }
 
     /// Keeps the session of a ticket, or ends it.
@@ -415,21 +381,21 @@ impl Service {
         self.handovers.settle(ticket, keep).await
     }
 
-    async fn login(self: &Arc<Self>, id: &str, url: Option<&str>, who: For) -> Result<Value> {
+    async fn login(self: &Arc<Self>, wanted: Wanted, who: For) -> Outcome {
         let (_here, gone) = oneshot::channel::<()>(); // the first half goes away with the caller
-        let (s, id, url) = (Arc::clone(self), id.to_owned(), url.map(str::to_owned));
-        tokio::spawn(async move { s.login_until(gone, &id, url.as_deref(), who).await })
+        let s = Arc::clone(self);
+        tokio::spawn(async move { s.login_until(gone, &wanted, who).await })
             .await
-            .unwrap_or(Err(AgentError::Stopped))
+            .unwrap_or(Err(AgentError::Stopped.into()))
+            .map_err(Unsettled::body)
     }
 
     async fn login_until(
         &self,
         gone: oneshot::Receiver<()>,
-        id: &str,
-        url: Option<&str>,
+        wanted: &Wanted,
         who: For,
-    ) -> Result<Value> {
+    ) -> std::result::Result<Value, Unsettled> {
         let mut busy = self.busy();
         let mut stopping = self.stopping.subscribe();
         let stop = async {
@@ -440,54 +406,56 @@ impl Service {
         };
         // Lives as long as this call, and the secrets in it too.
         let guard = Guard::new();
-        let r = self
-            .try_login(id, url, who, &guard, stop)
-            .await
-            .map(|v| match who {
-                For::Agent => guard.clean(v),
-                // holds the session, and else only what was known before
-                For::Connect => v,
-            });
+        // Only an id of the configuration or of the vault is logged: anything else is text chosen by the caller.
+        let named = wanted.item_id.as_deref().and_then(|i| self.cfg.rule(i));
+        let mut item = named.map(|r| r.item.clone());
+        let r = self.try_login(wanted, who, &guard, stop, &mut item).await;
         busy.success = r.is_ok();
-        // Only an id that is in the configuration is logged: anything else is text chosen by the caller.
-        let known = self.cfg.rule(id).map(|r| r.item.as_str());
-        guard.log(
-            "web_login",
-            json!({"item": known, "result": r.as_ref().map_or_else(|e| e.code(), |_| "signed_in")}),
-        );
-        r
+        let result = r.as_ref().map_or_else(|e| e.error.code(), |_| "signed_in");
+        guard.log("web_login", json!({"item": item, "result": result}));
+        let (mut v, username) = r?;
+        if who == For::Agent {
+            v = guard.clean(v);
+        } // else it holds the session, and else only what was known before
+        v["username"] = json!(username);
+        Ok(v)
     }
 
+    /// Gives the answer and the user name that was used. `item` becomes the id of the item, once it is known.
     async fn try_login(
         &self,
-        id: &str,
-        url: Option<&str>,
+        wanted: &Wanted,
         who: For,
         guard: &Guard,
         stop: impl Future<Output = ()>,
-    ) -> Result<Value> {
-        let rule = self.cfg.rule(id).ok_or(AgentError::NotAllowed)?;
-        if !rule.allows(Action::PasskeyLogin) && !rule.allows(Action::WebLogin) {
-            return Err(AgentError::NotAllowed);
+        item: &mut Option<String>,
+    ) -> std::result::Result<(Value, Option<String>), Unsettled> {
+        if who == For::Agent {
+            self.browser()?; // no reason to open the vault
         }
-        // no reason to open the vault
-        match who {
-            For::Agent => _ = self.browser()?,
-            For::Connect if rule.site.is_none() => return Err(AgentError::NoBrowser),
-            For::Connect => {}
+        let page = wanted.url.as_ref().ok_or(AgentError::UrlRequired)?;
+        tokio::pin!(stop);
+        let rule = tokio::select! {
+            biased;
+            () = &mut stop => Err(AgentError::Stopped.into()),
+            r = self.choose(wanted) => r,
+        }?;
+        *item = Some(rule.item.clone());
+        if who == For::Connect && rule.site.is_none() {
+            return Err(AgentError::NoBrowser.into());
         }
-        self.usable(rule)?;
+        self.usable(&rule)?;
         let _one = self.sign_in.lock().await;
         let mut opened = Opened::default();
         let end = tokio::select! {
             biased;
             () = stop => Err(AgentError::Stopped),
-            r = self.sign_in_with(rule, url, who, guard, &mut opened) => r,
+            r = self.sign_in_with(&rule, page, wanted, who, guard, &mut opened) => r,
         };
         if end.is_err() {
             self.take_back(opened).await;
         }
-        end
+        Ok(end?)
     }
 
     /// Ends the session at the site and removes it from the browser, side by side: either of them may hang.
@@ -511,25 +479,22 @@ impl Service {
     async fn sign_in_with(
         &self,
         rule: &AllowRule,
-        url: Option<&str>,
+        page: &Url,
+        wanted: &Wanted,
         who: For,
         guard: &Guard,
         opened: &mut Opened,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Option<String>)> {
         let id = &rule.item;
         let by_passkey = rule.allows(Action::PasskeyLogin);
         self.usable(rule)?;
         let item = self.vault.item(id).await?.ok_or(AgentError::NotAllowed)?;
-        let binding = Self::binding(rule, &item.uri_rules);
-        let start = match url {
-            Some(u) => Url::parse(u).map_err(|_| AgentError::BadArguments)?,
-            None => binding.start().ok_or(AgentError::NoUsableUri)?.clone(),
-        };
-        if binding.is_empty() {
-            return Err(AgentError::NoUsableUri);
-        }
-        if !binding.allows(&start) {
-            return Err(AgentError::OriginMismatch);
+        // Looked at again: the item may have changed since it was chosen.
+        let binding = Binding::new(&item.uri_rules, &rule.origins);
+        let start = binding.start(page).ok_or(AgentError::OriginMismatch)?;
+        let username = self.vault.username_of(&item.id);
+        if wanted.username.is_some() && wanted.username != username {
+            return Err(AgentError::AccountUnknown);
         }
         // Judged before a browser starts: a key that does not belong here never leaves this process.
         let key = if by_passkey {
@@ -541,7 +506,7 @@ impl Service {
             None
         };
         if let Some(SiteKind::Odoo) = rule.site {
-            return self
+            let v = self
                 .sign_in_to_odoo(
                     rule,
                     &start,
@@ -556,7 +521,8 @@ impl Service {
                     },
                     opened,
                 )
-                .await;
+                .await?;
+            return Ok((v, username));
         }
         self.take_use(rule)?;
         let cfg = self.browser()?;
@@ -609,7 +575,7 @@ impl Service {
         // nobody can recognise.
         let at = start.join("/").map_err(|_| AgentError::BadArguments)?;
         let tab = browser::hand_over(&private, agent, &at, &start, &binding, guard).await?;
-        Ok(self.in_devtools(&tab, &at))
+        Ok((self.in_devtools(&tab, &at), username))
     }
 
     /// What the agent hears about a tab in the browser it reaches through `DevTools`.
@@ -643,8 +609,19 @@ impl Service {
         let Opened { site: made, tab } = opened;
         let at = |p| start.join(p).map_err(|_| AgentError::BadArguments);
         let (home, quiet, renew) = (at(odoo::HOME)?, at(odoo::QUIET)?, at(odoo::SESSION)?);
-        let internal = rule.internal.iter().filter_map(|i| Internal::parse(i));
-        let ca = self.cas.get(&rule.item).cloned();
+        let internal: Vec<_> = (rule.internal.iter())
+            .filter_map(|i| Internal::parse(i))
+            .collect();
+        let named = self.cfg.rule(&rule.item).is_some();
+        if !named && is_loopback(start) && !internal.iter().any(|i| i.opens_loopback(start)) {
+            return Err(AgentError::AddressRefused);
+        }
+        let ca = if named {
+            self.cas.get(&rule.item)
+        } else {
+            self.ca_of_all.as_ref()
+        };
+        let ca = ca.cloned();
         let sign_in = async {
             // The browser first: without it, there is no reason to use a secret.
             let to = match browser.map(|b| (b, &b.orca)) {
@@ -657,7 +634,7 @@ impl Service {
                 }
                 Some((b, None)) => Target::DevTools(browser::agent_browser(b).await?),
             };
-            let site = made.insert(Site::new(start, internal.collect(), ca).await?);
+            let site = made.insert(Site::new(start, internal, ca).await?);
             self.take_use(rule)?;
             let mut login = odoo::Login { site, with };
             Ok((to, login.run().await?))

@@ -6,7 +6,7 @@ An MCP server, written in Rust, that lets AI agents sign in with credentials sto
 > **This is an experimental version. Do not use it with real accounts that matter to you.** It was tested with made-up data only
 > and had no security audit.
 
-The agent asks to sign in to a vault item. Vaultwarden MCP checks that the page belongs to that item, fills in the credentials itself, and hands back a signed-in browser.
+The agent names a site and one of the accounts that the vault has for it. Vaultwarden MCP checks that both belong together, fills in the credentials itself, and hands back a signed-in browser.
 
 ## What works
 
@@ -18,7 +18,8 @@ The agent asks to sign in to a vault item. Vaultwarden MCP checks that the page 
 - **Odoo 19 and 20 without a second browser:** with `site = "odoo"` in the rule, Vaultwarden MCP signs in over HTTP by itself (password, one-time code or passkey) and puts only the session cookie into the agent's browser. No script of the page runs near the password. The agent's browser is one with a DevTools port, or the one built into Orca
 - SSH keys: `ssh` and `git` sign in through an SSH agent that never gives a key away. It signs only sign-ins at servers whose keys the rule lists, and logs each one
 - TLS certificates: written to files that only the same user can read, for programs that need files. They are removed after an hour or when the program stops
-- Everything is denied until you add a rule for an item
+- The agent finds accounts by the address of a site, and has to name both the site and the account to sign in. Nothing is chosen for it, and a site with a similar name does not count
+- Everything is denied until you add a rule for an item, or open all items of the account for Odoo (`[all_items]`)
 - From the moment a secret is filled in, Vaultwarden MCP stops the requests it sees in the separate browser that go to other origins than those stored in the item. This lowers the risk but is **not a network boundary**: some ways out are known to be open (see Limits). The network filter of the container closes the ones we know, but it cannot stop a page from sending data to the site itself
 
 Linux only so far. Tested with Vaultwarden 1.38.0 and Chrome 159.
@@ -53,6 +54,24 @@ site = "odoo"
 
 [The design](docs/design.md#sign-in-over-http) says how it works and what is left open.
 
+### All items of the account
+
+Instead of a rule for each item, the agent can use every Odoo item that the account of Vaultwarden MCP sees. You then share and take away items in the web vault, and a change counts within a minute, without a restart.
+
+```toml
+[all_items]
+site = "odoo"
+# internal = ["odoo.example.com=10.1.2.3"]    # as in a rule
+```
+
+- **Whoever has the token gets into every one of these accounts.** Whoever can edit an item there can change its address, and so where the password goes
+- So give Vaultwarden MCP an account of its own that is in one collection only, made for it and read only for it. Its personal vault counts too: leave it empty. `find_items` shows all it can see
+- A rule for an item comes first, also when it has expired. SSH keys and TLS certificates always need one
+- An item with a passkey is signed in with that, else with the password. Prefer passkeys: they cannot be sent to a wrong site
+- Taking an item away does not end sessions that exist. Sign them out in Odoo
+
+[The design](docs/design.md#all-items-of-the-account) has the details.
+
 ## SSH keys and TLS certificates
 
 Both are off until you name a directory, `[share] directory`, for the socket and the files. It should be in memory, like `/run/user/1000/vaultwarden-mcp`, and is made if it is missing.
@@ -79,9 +98,9 @@ In Docker, the agent needs the same directory and the same numeric user: [deploy
 
 ## A server elsewhere, the browser here
 
-`vaultwarden-mcp connect` runs next to the agent's browser and asks a server without a browser to sign in. The server uses the password, the code or the passkey; **only the session comes here**, and `connect` puts it into the browser. Neither the token nor the session is in what `connect` tells the agent. An agent can still get at both by other ways: whoever controls the browser through DevTools can read its cookies, and a shell of the same user can read the token file. It works for rules with `site`, on Linux and on Windows (x86_64).
+`vaultwarden-mcp connect` runs next to the agent's browser and asks a server without a browser to sign in. The server uses the password, the code or the passkey; **only the session comes here**, and `connect` puts it into the browser. Neither the token nor the session is in what `connect` tells the agent. An agent can still get at both by other ways: whoever controls the browser through DevTools can read its cookies, and a shell of the same user can read the token file. It works for rules with `site` and for `[all_items]`, on Linux and on Windows (x86_64).
 
-On the server: `connect = true` under `[daemon]`, and no `[browser]` section. **Whoever has the token can then get the session of every item with `site`**, with a program of their own if they want: the token is as good as those accounts.
+On the server: `connect = true` under `[daemon]`, and no `[browser]` section. **Whoever has the token can then get the session of every item with `site` in its rule, and with `[all_items]` of every Odoo item the account sees**, with a program of their own if they want: the token is as good as those accounts.
 
 The agent gets `connect` as an MCP server over stdio, and not the address of the server:
 
@@ -91,7 +110,7 @@ The agent gets `connect` as an MCP server over stdio, and not the address of the
   "--site", "https://odoo.example.com", "--devtools", "http://127.0.0.1:9222"]}}}
 ```
 
-`--site` names a site that `connect` may open, by scheme, host and port; give it once for each site. Sessions of other sites are refused before anything is opened, and the server signs them out. So a server in wrong hands cannot lead your browser elsewhere, for example into your network. An `http` or internal address works only when it is named here as it is.
+`--site` names a site that `connect` may open, by scheme, host and port; give it once for each site. Other sites are not asked for, and a session for one is not opened and signed out again. So a server in wrong hands cannot lead your browser elsewhere, for example into your network. An `http` or internal address works only when it is named here as it is.
 
 **Linux.** Build the program as above, or take it out of the image: `docker cp $(docker create <image>):/usr/local/bin/vaultwarden-mcp .` The token file needs `chmod 600`. With Orca, use `"--orca", "/absolute/path/to/orca"` instead of `--devtools`.
 
@@ -109,6 +128,8 @@ $t = Read-Host 'Token' -AsSecureString
 ```
 
 `connect` refuses a token file that others can read, and says how to mend it. The file has to be on a disk of the machine, not on a network share. **Use this only on a machine that nobody else uses**: every user of it can connect to port 9222 and take the sessions, or take the port before the browser does and be given them. Orca on Windows is not supported: that was never tried.
+
+The server and `connect` have to be of the same version. After an update of one, update the other; else calls give `version_mismatch` or `server_unavailable`.
 
 [The design](docs/design.md#sessions-for-a-browser-elsewhere) has the steps of the hand-over and what is left open.
 
