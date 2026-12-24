@@ -63,7 +63,7 @@ pub enum AgentError {
     #[error("the browser could not be reached or started")]
     BrowserUnavailable,
     #[error(
-        "a setting or policy of this machine lets the browser fetch pages ahead of time, or this could not be checked; the sign-in was not started"
+        "the browser for the sign-in could not be started with all of its protections; the sign-in was not started"
     )]
     UnsafeBrowser,
     #[error("the browser refused a command")]

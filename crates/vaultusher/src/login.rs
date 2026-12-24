@@ -134,8 +134,8 @@ impl Login<'_> {
     }
 
     /// Decrypts a secret for the page. From here on the browser may talk to the item's origins only.
-    fn secret(&self, field: &str) -> Result<vwclient::Secret> {
-        self.gate.arm();
+    async fn secret(&self, field: &str) -> Result<vwclient::Secret> {
+        self.gate.arm().await;
         self.vault.secret(self.item, field, self.guard)
     }
 
@@ -260,7 +260,7 @@ impl Login<'_> {
                 continue;
             }
             if may {
-                self.gate.arm();
+                self.gate.arm().await;
                 if !auth.load(moment).await? {
                     // the tab is on its way to another page
                     if waited > LOOK {
@@ -319,7 +319,7 @@ impl Login<'_> {
                     return Err(AgentError::AmbiguousForm); // one box per digit is not supported yet
                 }
                 code_margin().await;
-                let code = self.secret("totp")?;
+                let code = self.secret("totp").await?;
                 self.fill("otp", &code).await?;
                 self.submit("otp").await?;
                 sent_otp = true;
@@ -331,7 +331,7 @@ impl Login<'_> {
                 if s.passwords > 1 {
                     return Err(AgentError::AmbiguousForm);
                 }
-                let password = self.secret("password")?;
+                let password = self.secret("password").await?;
                 if s.user && !sent_user {
                     self.fill("username", &self.vault.username(self.item)?)
                         .await?;
@@ -339,7 +339,7 @@ impl Login<'_> {
                 self.fill("password", &password).await?;
                 if s.otps == 1 {
                     code_margin().await;
-                    let code = self.secret("totp")?;
+                    let code = self.secret("totp").await?;
                     self.fill("otp", &code).await?;
                     sent_otp = true;
                 }

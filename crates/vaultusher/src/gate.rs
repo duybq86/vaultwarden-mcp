@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::cdp::Cdp;
+use crate::confine::Filter;
 use crate::error::Result;
 use crate::guard::Guard;
 use crate::origin::{Binding, origin_of};
@@ -21,6 +22,8 @@ pub struct Gate<'a> {
     guard: &'a Guard,
     /// For a sign-in with a passkey.
     key: Option<&'a Authenticator<'a>>,
+    /// The network filter around the browser, if there is one.
+    filter: Option<&'a Filter>,
     /// The top frame of the tab of the sign-in.
     top: &'a str,
     armed: AtomicBool,
@@ -42,21 +45,26 @@ impl<'a> Gate<'a> {
         binding: &Binding,
         guard: &'a Guard,
         key: Option<&'a Authenticator<'a>>,
+        filter: Option<&'a Filter>,
         top: &'a str,
     ) -> Self {
         Gate {
             origins: binding.origins(),
             guard,
             key,
+            filter,
             top,
             armed: AtomicBool::new(false),
             tripped: AtomicBool::new(false),
         }
     }
 
-    /// Call before a secret is written into a page.
-    pub fn arm(&self) {
+    /// Call before a secret is written into a page. After it only the item's origins can be reached.
+    pub async fn arm(&self) {
         self.armed.store(true, Ordering::SeqCst);
+        if let Some(f) = self.filter {
+            f.narrow().await;
+        }
     }
 
     /// Whether a page tried to leave with, or right after, a secret.
@@ -158,17 +166,17 @@ mod tests {
     use super::*;
     use vwclient::{ItemUri, UriMatch};
 
-    #[test]
-    fn judges_only_after_arming() {
+    #[tokio::test]
+    async fn judges_only_after_arming() {
         let uri = ItemUri {
             uri: "https://a.test/login".into(),
             match_type: UriMatch::Exact,
         };
         let g = Guard::new();
         g.protect(b"p&ss word/1", "x");
-        let gate = Gate::new(&Binding::new(&[uri], &[]), &g, None, "");
+        let gate = Gate::new(&Binding::new(&[uri], &[]), &g, None, None, "");
         assert_eq!(gate.judge("https://cdn.test/x.js", false), Verdict::Pass);
-        gate.arm();
+        gate.arm().await;
         for (url, document, want) in [
             ("https://a.test/api", false, Verdict::Pass),
             ("https://a.test/home", true, Verdict::Pass),

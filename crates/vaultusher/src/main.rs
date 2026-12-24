@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use vaultusher::config::{Config, DaemonConfig};
+use vaultusher::confine;
 use vaultusher::guard::{harden_process, quiet_panics};
 use vaultusher::http::Token;
 use vaultusher::service::Service;
@@ -21,6 +22,12 @@ const USAGE: &str =
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == confine::COMMAND) {
+        // Nothing before this: the process must have one thread, and be allowed to write its own id maps.
+        let e = confine::enter(&args[1..]);
+        eprintln!("vaultusher: no network namespace: {e}");
+        return ExitCode::FAILURE;
+    }
     quiet_panics();
     harden_process();
     let (mode, path) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -101,6 +108,11 @@ fn prepare(path: &Path, mode: Mode) -> Result<Prepared, String> {
         }
         _ => None,
     };
+    if cfg.browser.confine_network && !confine::possible() {
+        return Err("browser.confine_network is set, but this system does not let a program without root make a network \
+                    namespace; in a container, use the seccomp profile from deploy/"
+            .into());
+    }
     Ok((Arc::new(Service::new(cfg)?), http))
 }
 

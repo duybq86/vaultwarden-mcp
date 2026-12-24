@@ -13,6 +13,7 @@ use url::{Host, Url};
 
 use crate::cdp::{Cdp, Page};
 use crate::config::BrowserConfig;
+use crate::confine::{self, Filter};
 use crate::error::{AgentError, Result};
 use crate::guard::Guard;
 use crate::login::still_signed_out;
@@ -241,6 +242,8 @@ pub struct Private {
     pub cdp: Cdp,
     /// The browser context of the sign-in.
     pub context: String,
+    /// With `confine_network`: the only way of this browser to the network.
+    pub filter: Option<Filter>,
     _process: Reaper,
 }
 
@@ -265,7 +268,12 @@ impl Private {
     ///
     /// # Errors
     /// [`AgentError::BrowserUnavailable`], or [`AgentError::UnsafeBrowser`] when it may fetch pages ahead of time.
-    pub async fn launch(cfg: &BrowserConfig, user_agent: &str) -> Result<Private> {
+    pub async fn launch(
+        cfg: &BrowserConfig,
+        user_agent: &str,
+        item: &[String],
+        early: &[String],
+    ) -> Result<Private> {
         use command_fds::{CommandFdExt as _, FdMapping};
         use rustix::pipe::{PipeFlags, pipe_with};
         use tokio::net::unix::pipe;
@@ -277,7 +285,25 @@ impl Private {
         let profile = make_profile(dir.path()).map_err(|_| gone)?;
         let (child_in, our_out) = pipe_with(PipeFlags::CLOEXEC).map_err(|_| gone)?;
         let (our_in, child_out) = pipe_with(PipeFlags::CLOEXEC).map_err(|_| gone)?;
-        let mut cmd = Command::new(&cfg.executable);
+        let mut cmd;
+        let mut door = None;
+        if cfg.confine_network {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(|_| gone)?;
+            cmd = Command::new(std::env::current_exe().map_err(|_| gone)?);
+            cmd.arg(confine::COMMAND).arg(&cfg.executable);
+            cmd.stdin(std::os::fd::OwnedFd::from(theirs));
+            door = Some(ours);
+        } else {
+            cmd = Command::new(&cfg.executable);
+            cmd.stdin(Stdio::null());
+        }
+        // http and https go out directly or through the filter. Everything else, which is WebSockets, goes to a port where
+        // nothing listens: the network gate does not see them.
+        let way = if door.is_some() {
+            format!("socks5://{}", confine::PROXY)
+        } else {
+            "direct://".into()
+        };
         cmd.env_clear()
             .envs(
                 ENVIRONMENT
@@ -305,13 +331,13 @@ impl Private {
                 "--enable-features=NoStatePrefetchHoldback",
                 "--password-store=basic",
                 "--use-mock-keychain",
-                // http and https connect directly. Everything else, which is WebSockets, goes to a port where nothing
-                // listens: the network gate does not see them.
-                "--proxy-server=http=direct://;https=direct://;socks=127.0.0.1:9",
                 "--proxy-bypass-list=<-loopback>",
                 // no UDP for WebRTC; TURN over TCP is still possible
                 "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-            ]);
+            ])
+            .arg(format!(
+                "--proxy-server=http={way};https={way};socks=127.0.0.1:9"
+            ));
         if cfg.headless {
             cmd.arg("--headless=new");
         }
@@ -319,7 +345,6 @@ impl Private {
             cmd.arg(format!("--user-agent={user_agent}"));
         }
         cmd.arg("about:blank")
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .fd_mappings(vec![
@@ -336,6 +361,14 @@ impl Private {
         let process = Reaper::spawn(&mut cmd, dir, Some(lock)).map_err(|_| gone)?;
         // closes our copies of the ends that belong to the child
         drop(cmd);
+        let filter = match door {
+            Some(d) => Some(
+                Filter::start(d, item, early)
+                    .await
+                    .ok_or(AgentError::UnsafeBrowser)?,
+            ),
+            None => None,
+        };
         let cdp = Cdp::over_pipe(
             pipe::Sender::from_owned_fd(our_out).map_err(|_| gone)?,
             pipe::Receiver::from_owned_fd(our_in).map_err(|_| gone)?,
@@ -347,6 +380,7 @@ impl Private {
         Ok(Private {
             cdp,
             context,
+            filter,
             _process: process,
         })
     }
@@ -519,6 +553,7 @@ mod tests {
                 executable: "/b".into(),
                 headless: true,
                 login_timeout_seconds: 60,
+                confine_network: false,
             })
             .is_some()
         };

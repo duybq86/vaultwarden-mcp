@@ -13,6 +13,7 @@ use vwclient::ItemType;
 use crate::browser;
 use crate::cdp::Page;
 use crate::config::{Action, AllowRule, Config};
+use crate::confine::Filter;
 use crate::error::{AgentError, Result};
 use crate::gate::Gate;
 use crate::guard::Guard;
@@ -123,6 +124,7 @@ impl Service {
             "version": env!("CARGO_PKG_VERSION"),
             "vault_unlocked": self.vault.is_unlocked(),
             "browser_endpoint": self.endpoint,
+            "network_filter": self.cfg.browser.confine_network,
             "allowed_items": self.cfg.allow.len(),
         })
     }
@@ -227,14 +229,22 @@ impl Service {
         *used += 1;
         let agent = browser::agent_browser(&self.cfg.browser).await?;
         let ua = browser::user_agent(&agent).await;
-        let private = browser::Private::launch(&self.cfg.browser, &ua).await?;
+        let origins = binding.origins();
+        let private =
+            browser::Private::launch(&self.cfg.browser, &ua, &origins, &rule.load_from).await?;
         Gate::install(&private.cdp, key.is_some()).await?;
         let page = Page::open(&private.cdp, Some(&private.context)).await?;
         let auth = match &key {
             Some(k) => Some(Authenticator::add(&private.cdp, &page, &binding, k).await?),
             None => None,
         };
-        let gate = Gate::new(&binding, guard, auth.as_ref(), &page.target);
+        let gate = Gate::new(
+            &binding,
+            guard,
+            auth.as_ref(),
+            private.filter.as_ref(),
+            &page.target,
+        );
         let login = Login {
             page: &page,
             vault: &self.vault,
@@ -256,6 +266,10 @@ impl Service {
                 r.unwrap_or(Err(AgentError::Timeout)),
             () = gate.run(&private.cdp) => Err(AgentError::BrowserUnavailable),
         };
+        let refused = private.filter.as_ref().map(Filter::refused);
+        if let Some(hosts) = refused.filter(|h| !h.is_empty()) {
+            guard.log("hosts_refused", json!({"item": rule.item, "hosts": hosts}));
+        }
         end?;
         // Not the address the site ended on: it was made after the site knew the secret, and may carry it in a form
         // nobody can recognise.

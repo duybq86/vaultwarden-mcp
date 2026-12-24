@@ -9,6 +9,7 @@ compile_error!(
 pub mod browser;
 pub mod cdp;
 pub mod config;
+pub mod confine;
 pub mod error;
 pub mod gate;
 pub mod guard;

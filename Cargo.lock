@@ -2382,6 +2382,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nix",
  "p256",
  "rcgen",
  "rustix",

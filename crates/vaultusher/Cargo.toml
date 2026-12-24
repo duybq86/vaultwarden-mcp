@@ -37,7 +37,8 @@ zeroizing-alloc = "0.1"
 
 
 command-fds = { version = "0.3", features = ["tokio"] }
-rustix = { version = "1", features = ["fs", "pipe", "process"] }
+nix = { version = "0.32", default-features = false, features = ["sched"] }
+rustix = { version = "1", features = ["fs", "net", "pipe", "process"] }
 
 [dev-dependencies]
 h2 = "0.4"

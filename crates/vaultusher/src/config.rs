@@ -54,6 +54,9 @@ pub struct BrowserConfig {
     pub headless: bool,
     #[serde(default = "default_timeout")]
     pub login_timeout_seconds: u64,
+    /// Puts the private browser into a network namespace whose only way out is a filter for the item's origins.
+    #[serde(default)]
+    pub confine_network: bool,
 }
 
 /// MCP over HTTP.
@@ -113,6 +116,10 @@ pub struct AllowRule {
     /// Narrows the addresses of the item to these origins. It can never add one.
     #[serde(default)]
     pub origins: Vec<String>,
+    /// Origins that login pages may load scripts and pictures from until the first secret goes in. Everything else is out of
+    /// reach with `confine_network`.
+    #[serde(default)]
+    pub load_from: Vec<String>,
     /// RFC 3339 instant after which the rule is void.
     pub expires: Option<String>,
     /// Uses per run of the server.
@@ -197,12 +204,18 @@ impl Config {
             {
                 return Err(ConfigError::Invalid("expires must be an RFC 3339 instant"));
             }
+            if !r.load_from.is_empty() && !self.browser.confine_network {
+                return Err(ConfigError::Invalid(
+                    "load_from needs browser.confine_network = true",
+                ));
+            }
             if r.origins
                 .iter()
+                .chain(&r.load_from)
                 .any(|o| crate::origin::parse_origin(o).is_none())
             {
                 return Err(ConfigError::Invalid(
-                    "origins must look like https://host or https://host:port",
+                    "origins and load_from must look like https://host or https://host:port",
                 ));
             }
         }
@@ -368,6 +381,7 @@ mod tests {
             format!("{BASE}[daemon]\ntoken_file='/t'\naddress='a:1/x'\n"),
             format!("{BASE}[daemon]\ntoken_file='/t'\naddress='a'\n"),
             format!("{BASE}[daemon]\ntoken_file='/t'\nidle_lock_minutes=0\n"),
+            format!("{BASE}{rule}load_from=['https://cdn.test']\n"),
             format!("{BASE}mode='shared'\n"),
             format!("{BASE}allow_remote_cdp=true\n"),
             format!("{BASE}extra_args=['--no-sandbox']\n"),
