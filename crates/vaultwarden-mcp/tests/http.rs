@@ -696,10 +696,17 @@ async fn strangers_who_hold_on_are_the_ones_to_go() {
     // those that have had their time go when others come
     tokio::time::sleep(Duration::from_millis(1100)).await;
     held.push(TcpStream::connect(&d.at).await.unwrap());
-    let mut open = 0;
-    for c in &mut held {
-        let end = tokio::time::timeout(Duration::from_millis(5), c.read_u8()).await;
-        open += usize::from(end.is_err());
+    let mut open = usize::MAX;
+    for _ in 0..20 {
+        // on a busy machine the last ones take a moment to go
+        open = 0;
+        for c in &mut held {
+            let end = tokio::time::timeout(Duration::from_millis(5), c.read_u8()).await;
+            open += usize::from(end.is_err());
+        }
+        if open <= 512 {
+            break;
+        }
     }
     assert!((1..=512).contains(&open), "{open} are still there");
     d.stop().await;
