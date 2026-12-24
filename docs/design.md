@@ -1,6 +1,7 @@
 # Vaultusher design
 
-Status: sign-in with password, one-time code and passkey works and is tested with fake data. No security audit has been done.
+Status: sign-in with password, one-time code and passkey works and is tested with fake data, over stdio, HTTP and in a container.
+No security audit has been done.
 
 Vaultusher lets an AI agent (Claude Code, Codex, Orca and others) use credentials from a Vaultwarden vault without
 putting their values into the agent's context. The main case is signing in to web sites, so that the agent does not have
@@ -10,7 +11,7 @@ to wait for a person.
 
 | Topic | Decision |
 |---|---|
-| Interface | MCP first (stdio now, HTTP later), then an HTTP API, then a command line |
+| Interface | MCP first (stdio and HTTP), then an HTTP API, then a command line |
 | Vault access | Own Rust client, no `bw` program, read only |
 | Default policy | Everything denied; each item needs a rule in a file the agent cannot change through MCP |
 | Page binding | Exact origin of a URI stored in the item; the policy can narrow it, never widen it |
@@ -511,6 +512,20 @@ that was already under way, ahead of time, and through a service worker; a sessi
 a call that runs out of time, breaks off, is cancelled or killed, each with proof that the key was loaded; and an agent that
 looks for the key in its own browser.
 
+`tests/http.rs` starts the daemon and checks the token, `Host`, `Origin`, a missing or weak token, the idle lock, and DevTools
+passed on to a real browser. By hand, on 2026-12-24: the MCP SDK for TypeScript 1.32.3 and Playwright 1.66.1 worked with it.
+
+`scripts/container.sh` builds the image and runs `deploy/compose.yaml` with a fake shop, an attacker and a throwaway Vaultwarden.
+The login page sends out what is typed through WebTransport, WebRTC over TCP and name lookups, by name and by address. With the
+filter the sign-in works and the attacker gets nothing. **A second Vaultusher without the filter signs in at the same page, and all
+three arrive.** The script also checks that a script from `load_from` loads, that Chrome's sandbox is on, that agents
+reach no other port, that a client that hangs up ends its sign-in, that the process has no capability and cannot write to its
+root file system, that no process and no profile is left, that no secret is in log, environment or image, and that nothing starts
+with Docker's own seccomp profile.
+
+Not tested: a real cluster (the manifest is only checked against the schemas), arm64 (the image is for amd64), and user
+namespaces on desktop systems.
+
 `tests/memory.rs` searches the memory of its own process for a secret after use. The gate, the check at the moment of filling
 in, the order of the last check, the base address, the WebSocket block, the WebRTC flag, the bare environment, the binding of
 the session to the connection, its end with the last tab, the check of the relying party, the removal of the key, the gate for
@@ -523,9 +538,9 @@ The leak check for MCP output uses the same encoder list as the scrubber, so an 
 ## 13. Phases
 
 1. **Done:** workspace, stdio server, vault client, policy, sign-in with password and TOTP, tests.
-2. **Done:** passkey sign-in. Next: daemon; HTTP with required authentication; container image; idle lock; CI with
-   dependency and license checks; codes split over several boxes; login forms in frames.
-   Also to do: a network filter outside the browser; more tests of response headers, links and popups as ways past the gate; a
+2. **Done:** passkey sign-in; daemon with HTTP and idle lock; container image with a network filter; CI with dependency and
+   license checks. Next: a try on a real cluster; codes split over several boxes; login forms in frames.
+   Also to do: more tests of response headers, links and popups as ways past the gate; a
    directory whose `lock.new` has no mark, because the process was killed between making and marking the file, is never removed.
 3. SSH agent; TLS files; attachments; approval by a person for chosen items.
 4. HTTP API and command line; Windows and macOS builds; outside security review before a stable release.

@@ -24,6 +24,17 @@ headless = true
 # The browser the agent works in: http, a loopback address written as a number, a port, and nothing else.
 cdp_endpoint = "http://127.0.0.1:9222"
 
+# Puts the private browser into a network of its own that leads only to the addresses of the item. Needs Linux and a system that
+# lets programs without root make network namespaces. When that is not so, Vaultusher does not start.
+# confine_network = true
+
+# Only for `vaultusher daemon` (MCP over HTTP).
+# [daemon]
+# listen = "127.0.0.1:8787"
+# token_file = "/home/you/.config/vaultusher/token"    # openssl rand -hex 32; chmod 600
+# address = "vaultusher:8787"    # when agents reach it under another name; also passes on DevTools of their browser
+# idle_lock_minutes = 15
+
 # Everything is denied unless a rule allows it. The id is in the address of the item in the web vault.
 [[allow]]
 item = "00000000-0000-4000-8000-000000000001"
@@ -33,5 +44,7 @@ item = "00000000-0000-4000-8000-000000000001"
 actions = ["web_login"]
 # Optional: keep only some of the addresses stored in the item.
 # origins = ["https://login.example.com"]
+# Optional, only with confine_network: other origins the login page needs scripts from. Open until the first secret goes in.
+# load_from = ["https://static.example.com"]
 # expires = "2027-06-30T00:00:00Z"
 # max_uses = 20    # per run of the server
