@@ -21,6 +21,8 @@ token_file = "/run/secrets/token"
 # without encryption.
 url = "http://vaultwarden-mcp:8787"
 idle_lock_minutes = 15
+# Only without a [browser] section: gives the sessions of rules with `site` to `vaultwarden-mcp connect`, so to whoever has the token.
+# connect = true
 
 [[allow]]
 item = "00000000-0000-4000-8000-000000000001"

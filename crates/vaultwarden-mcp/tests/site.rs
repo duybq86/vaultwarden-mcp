@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use common::remote::{Remote, TOKEN, pass_on, tls_site};
 use common::{PASSWORD, SEED, Server, TestVault, USER, login_item, stand_in};
 use p256::pkcs8::EncodePrivateKey as _;
 use serde_json::{Value, json};
@@ -330,6 +331,16 @@ impl World {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("no cookie file");
+    }
+    /// Waits until the site has got this request.
+    async fn wait_for(&self, line: &str) {
+        for _ in 0..200 {
+            if self.count(line) > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no {line}: {:?}", self.lines());
     }
     /// The one session that was made is gone from the site and from Orca.
     fn assert_taken_back(&self) {
@@ -697,30 +708,6 @@ async fn rules_still_count_and_private_addresses_are_closed() {
     s.finish().await;
 }
 
-/// An authority, and a site with a certificate of it.
-fn tls_site() -> (String, tokio_rustls::TlsAcceptor) {
-    let ca_key = rcgen::KeyPair::generate().unwrap();
-    let mut p = rcgen::CertificateParams::new(Vec::new()).unwrap();
-    p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca = p.self_signed(&ca_key).unwrap();
-    let issuer = rcgen::Issuer::new(p, ca_key);
-    let key = rcgen::KeyPair::generate().unwrap();
-    let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
-        .unwrap()
-        .signed_by(&key, &issuer)
-        .unwrap();
-    let key = rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap();
-    let c = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.der().clone()], key)
-    .unwrap();
-    (ca.pem(), Arc::new(c).into())
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn the_certificate_has_to_be_vouched_for() {
     let (ca, tls) = tls_site();
@@ -769,4 +756,237 @@ async fn the_certificate_has_to_be_vouched_for() {
         w.log.lock().unwrap().clear();
         s.finish().await;
     }
+}
+
+/// `connect`, next to the stand-in for Orca with this answer of the page.
+async fn orca_connect(d: &Remote, w: &World, answer: &str) -> Server {
+    let (orca, _) = fake_orca(w.dir.path(), answer);
+    let runtime = w.dir.path().join("run");
+    let _ = std::fs::create_dir(&runtime);
+    let env = [("XDG_RUNTIME_DIR".to_owned(), runtime)];
+    let mut s = d.connect(["--orca".as_ref(), orca.as_os_str()], &env).await;
+    s.secrets.push(SID.into());
+    s
+}
+
+const KEEP: &str = "vaultwarden-mcp/keep";
+const DROP: &str = "vaultwarden-mcp/drop";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_opens_a_session_that_the_server_made() {
+    let w = world("code").await;
+    let d = Remote::start(&w.vault, &rule(&w.vault.ids[0], "web_login", ""), true).await;
+    let mut s = orca_connect(&d, &w, "ok").await;
+    let st = s.tool("status", json!({})).await.unwrap();
+    assert_eq!(
+        (&st["browser"], &st["server"]["browser"]),
+        (&json!("orca"), &json!("none"))
+    );
+    let found = s
+        .tool("find_items", json!({"query": "odoo"}))
+        .await
+        .unwrap();
+    assert_eq!(found["items"][0]["id"], json!(w.vault.ids[0]));
+    let r = w.login(&mut s, 0).await.unwrap();
+    assert_eq!(
+        (&r["session_in"], &r["page_id"]),
+        (&json!("orca"), &json!("t-1"))
+    );
+    let told = w.orca();
+    assert_eq!(
+        told.matches(SID).count(),
+        1,
+        "only in the private file: {told}"
+    );
+    assert!(
+        told.contains(&format!("FILE 600 session_id={SID}")) && told.contains("goto"),
+        "{told}"
+    );
+    assert!(!told.contains(TOKEN));
+    // the other tools of the server and its own requests are not there
+    let list = s.request("tools/list", json!({})).await.to_string();
+    assert!(!list.contains("vaultwarden-mcp/") && !list.contains("tls_export"));
+    let no = s.request("tools/call", json!({"name": KEEP})).await;
+    assert_eq!(no["error"]["code"], -32602);
+    let no = s
+        .request("vaultwarden-mcp/login", json!({"item_id": w.vault.ids[0]}))
+        .await;
+    assert_eq!(no["error"]["code"], -32601);
+    // errors of the server come through
+    let e = s
+        .tool("web_login", json!({"item_id": w.vault.ids[1]}))
+        .await;
+    assert_eq!(e.unwrap_err(), "not_allowed");
+    let log = s.finish().await;
+    assert!(log.contains("\"result\":\"signed_in\""), "{log}");
+    let log = d.stop().await;
+    assert!(
+        log.contains("\"result\":\"kept\"") && !log.contains("\"result\":\"ended\""),
+        "{log}"
+    );
+    assert_eq!(w.count("POST /web/session/destroy"), 0);
+}
+
+/// An agent whose client speaks to the server itself gets no session, whatever it calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinary_client_gets_no_session() {
+    let w = world("").await;
+    let rules = rule(&w.vault.ids[0], "web_login", "");
+    let d = Remote::start(&w.vault, &rules, true).await;
+    let ask = |d: &Remote, method: &str, params: Value| {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let headers = [
+            ("authorization", format!("Bearer {TOKEN}")),
+            ("content-type", "application/json".into()),
+        ];
+        let r = Req {
+            method: "POST".into(),
+            path: "/mcp".into(),
+            query: String::new(),
+            headers: headers.map(|(k, v)| (k.to_owned(), v)).into(),
+            body: body.to_string().into_bytes(),
+        };
+        String::from_utf8(pass_on(&d.at, &r).body).unwrap()
+    };
+    let id = json!({"item_id": w.vault.ids[0]});
+    let r = ask(
+        &d,
+        "tools/call",
+        json!({"name": "web_login", "arguments": id}),
+    );
+    assert!(r.contains("no_browser"), "{r}");
+    for name in ["vaultwarden-mcp/login", "login"] {
+        let r = ask(&d, "tools/call", json!({"name": name, "arguments": id}));
+        assert!(r.contains("unknown tool"), "{r}");
+    }
+    assert!(!ask(&d, "tools/list", json!({})).contains("vaultwarden-mcp/"));
+    assert!(w.lines().is_empty());
+    // the limit that the documents name: with the token, and with a program that asks as `connect` does, one gets it
+    let r = ask(&d, "vaultwarden-mcp/login", id.clone());
+    assert!(r.contains(SID));
+    d.stop().await;
+    assert_eq!(w.count("POST /web/session/destroy"), 1, "nobody kept it");
+
+    // and without `connect` not even so
+    let d = Remote::start(&w.vault, &rules, false).await;
+    let r = ask(&d, "vaultwarden-mcp/login", id);
+    assert!(r.contains("-32601"), "{r}");
+    let mut s = orca_connect(&d, &w, "ok").await;
+    assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "connect_off");
+    s.finish().await;
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_connect_cannot_place_is_ended() {
+    let w = world("").await;
+    let d = Remote::start(&w.vault, &rule(&w.vault.ids[0], "web_login", ""), true).await;
+    let mut s = orca_connect(&d, &w, "readable").await;
+    assert_eq!(
+        w.login(&mut s, 0).await.unwrap_err(),
+        "session_not_transferred"
+    );
+    // both ways, with a desktop and without, and then the word to the server
+    let told = w.orca();
+    assert_eq!(
+        told.matches("cookie delete --page t-1").count(),
+        2,
+        "{told}"
+    );
+    assert!(!told.contains("goto"));
+    assert_eq!((d.asked(KEEP), d.asked(DROP)), (0, 1));
+    assert_eq!(w.count("POST /web/session/destroy"), 1);
+    assert_eq!(w.runtime_files(), 0);
+    s.finish().await;
+    assert!(d.stop().await.contains("\"result\":\"ended\""));
+}
+
+/// The three messages of a hand-over, each lost in each direction.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_is_lost_never_leaves_a_session_behind() {
+    let one = async |lost: Vec<(&'static str, &'static str)>, want: Result<(), &str>| {
+        let w = world("").await;
+        let d = Remote::start(&w.vault, &rule(&w.vault.ids[0], "web_login", ""), true).await;
+        lost.iter().for_each(|(m, f)| d.lose(m, f));
+        let mut s = orca_connect(&d, &w, "ok").await;
+        let r = w.login(&mut s, 0).await.map(|_| ());
+        assert_eq!(r, want.map_err(str::to_owned), "{lost:?}");
+        s.finish().await;
+        let made = w.count("POST /web/login");
+        let early = w.count("POST /web/session/destroy");
+        d.stop().await; // what nobody has kept ends now, and else when its time is over
+        let ended = w.count("POST /web/session/destroy");
+        assert_eq!(ended, if want.is_ok() { 0 } else { made }, "{lost:?}");
+        let removed = w.orca().contains("cookie delete");
+        let put = w.orca().contains("FILE");
+        assert!(want.is_ok() || put == removed, "{lost:?}");
+        (made, early)
+    };
+    let (login, gone) = ("vaultwarden-mcp/login", Err("server_unavailable"));
+    let (a, b, c, d, e, f) = tokio::join!(
+        one(vec![(login, "request")], gone),
+        one(vec![(login, "answer")], gone),
+        // asked again, and the server does not mind
+        one(vec![(KEEP, "request")], Ok(())),
+        one(vec![(KEEP, "answer"), (KEEP, "answer")], Ok(())),
+        // kept by the server, but never confirmed: the server hears that it is not wanted
+        one(vec![(KEEP, "answer"); 3], gone),
+        one(
+            vec![
+                (KEEP, "request"),
+                (KEEP, "request"),
+                (KEEP, "request"),
+                (DROP, "request")
+            ],
+            gone
+        ),
+    );
+    assert_eq!(
+        [a, b, c, d, e, f],
+        [(0, 0), (1, 0), (1, 0), (1, 0), (1, 1), (1, 1)]
+    );
+}
+
+/// Waits until `connect` has the session and Orca hangs with it.
+async fn stuck_connect(w: &World, d: &Remote) -> Server {
+    let mut s = orca_connect(d, w, "hang").await;
+    let call = json!({"name": "web_login", "arguments": {"item_id": w.vault.ids[0]}});
+    s.send("tools/call", call).await;
+    for _ in 0..200 {
+        if w.orca().contains("FILE") {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no cookie file");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connect_that_ends_midway_leaves_no_session() {
+    let w = world("").await;
+    let rules = rule(&w.vault.ids[0], "web_login", "");
+    let d = Remote::start(&w.vault, &rules, true).await;
+    // asked to end, or left by its client: it cleans up itself
+    let mut s = stuck_connect(&w, &d).await;
+    s.signal("TERM").await;
+    w.assert_taken_back();
+    assert_eq!(d.asked(DROP), 1);
+    d.stop().await;
+
+    let w = world("").await;
+    let rules = rule(&w.vault.ids[0], "web_login", "");
+    let d = Remote::start(&w.vault, &rules, true).await;
+    let s = stuck_connect(&w, &d).await;
+    s.finish().await;
+    w.assert_taken_back();
+
+    // killed: the server does it, here because it ends itself
+    let w = world("").await;
+    let rules = rule(&w.vault.ids[0], "web_login", "");
+    let d = Remote::start(&w.vault, &rules, true).await;
+    let mut s = stuck_connect(&w, &d).await;
+    s.kill_hard().await;
+    assert_eq!(w.count("POST /web/session/destroy"), 0);
+    d.stop().await;
+    w.wait_for("POST /web/session/destroy").await;
 }

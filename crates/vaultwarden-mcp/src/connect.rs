@@ -1,0 +1,512 @@
+//! `vaultwarden-mcp connect`: an MCP server that runs next to the agent's browser and has no vault. It asks a Vaultwarden MCP elsewhere to
+//! sign in, gets nothing but the session, and opens it in that browser. The agent sees neither the token nor the session.
+//!
+//! It keeps a session only when it has put it into the browser and the server knows. In every other case it takes it out again and
+//! tells the server, which ends the session at the site. When that message does not arrive, the server ends it by itself.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, oneshot, watch};
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::cdp::Cdp;
+use crate::client::{self, Wiped, refused_certificate};
+use crate::devtools;
+use crate::error::{AgentError, Result};
+use crate::file::{Refused, read_private, token};
+use crate::guard::Guard;
+use crate::mcp::{self, METHOD_NOT_FOUND, Tools, login_args, only, shared_tools, text};
+#[cfg(unix)]
+use crate::orca::{self, Orca, Tab};
+use crate::session::{self, DROP, Given, KEEP, LOGIN};
+use crate::stop::stop_signal;
+
+pub const USAGE: &str = "usage: vaultwarden-mcp connect --server https://<host>/mcp --token-file <file> (--devtools http://127.0.0.1:<port> | --orca <program>)
+                                           MCP server on standard input and output, next to the agent's browser; it opens the
+                                           sessions there that a Vaultwarden MCP elsewhere made (--orca: not on Windows)";
+
+/// For a call that signs in: the server has a limit of its own, but may have to finish other sign-ins first.
+const SIGN_IN: Duration = Duration::from_secs(180);
+/// For any other call.
+const CALL: Duration = Duration::from_secs(60);
+/// For putting a session into the browser, with the word of the server. Less than the server waits.
+const PUT: Duration = Duration::from_secs(45);
+const _: () = assert!(PUT.as_secs() < session::HOLD.as_secs());
+/// For one message about a session.
+const TELL: Duration = Duration::from_secs(10);
+const PAUSE: Duration = Duration::from_millis(500);
+const TRIES: u32 = 3;
+const MAX_ANSWER: usize = 2 << 20;
+
+/// The browser of the agent.
+enum Browser {
+    DevTools(Url),
+    #[cfg(unix)]
+    Orca(PathBuf),
+}
+
+struct Options {
+    server: Url,
+    token_file: PathBuf,
+    browser: Browser,
+}
+
+impl Options {
+    /// Reads the command line. An error is a text for the operator, or `None` when the usage says it all.
+    fn parse(args: &[String]) -> std::result::Result<Self, Option<&'static str>> {
+        let (mut server, mut file, mut browser) = (None, None, None);
+        let (pairs, []) = args.as_chunks::<2>() else {
+            return Err(None);
+        };
+        for [k, v] in pairs {
+            let first = match k.as_str() {
+                "--server" => server.replace(address(v).ok_or(
+                    "--server must look like https://host/mcp, without user name, query or fragment",
+                )?).is_none(),
+                "--token-file" => file.replace(PathBuf::from(v)).is_none(),
+                "--devtools" => {
+                    let to = devtools::endpoint(v).ok_or("--devtools must be http://, a loopback address and a port, and nothing else, like http://127.0.0.1:9222")?;
+                    browser.replace(Browser::DevTools(to)).is_none()
+                }
+                #[cfg(unix)]
+                "--orca" => {
+                    let to = PathBuf::from(v);
+                    if !to.is_absolute() {
+                        return Err(Some("--orca must be an absolute path"));
+                    }
+                    browser.replace(Browser::Orca(to)).is_none()
+                }
+                #[cfg(not(unix))]
+                "--orca" => return Err(Some("--orca is not supported on this system; use --devtools")),
+                _ => false,
+            };
+            if !first {
+                return Err(None);
+            }
+        }
+        match (server, file, browser) {
+            (Some(server), Some(token_file), Some(browser)) => Ok(Options {
+                server,
+                token_file,
+                browser,
+            }),
+            _ => Err(None),
+        }
+    }
+}
+
+/// The address of the server. The token goes there and nowhere else, so it has to be encrypted, also on this machine.
+fn address(text: &str) -> Option<Url> {
+    let u = Url::parse(text).ok()?;
+    let bare = u.username().is_empty()
+        && u.password().is_none()
+        && u.query().is_none()
+        && u.fragment().is_none();
+    (u.scheme() == "https" && u.host().is_some() && bare).then_some(u)
+}
+
+/// Runs the command with its arguments.
+pub fn run(args: &[String]) -> ExitCode {
+    let c = match Options::parse(args).and_then(|o| Connect::new(o).map_err(Some)) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            eprintln!(
+                "{}",
+                e.map_or(USAGE.into(), |e| format!("vaultwarden-mcp: {e}"))
+            );
+            return ExitCode::from(2);
+        }
+    };
+    #[cfg(unix)]
+    orca::sweep();
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        return ExitCode::FAILURE;
+    };
+    rt.block_on(async {
+        let input = tokio::io::BufReader::new(tokio::io::stdin());
+        tokio::select! {
+            () = mcp::serve(Arc::clone(&c), input, tokio::io::stdout()) => {}
+            () = stop_signal() => {}
+        }
+        c.stop().await;
+    });
+    // Drops the tasks. A thread blocked on standard input is left behind.
+    rt.shutdown_timeout(Duration::from_secs(2));
+    ExitCode::SUCCESS
+}
+
+/// The other Vaultwarden MCP.
+struct Server {
+    http: reqwest::Client,
+    url: Url,
+    /// The `Authorization` header.
+    auth: HeaderValue,
+}
+
+impl Server {
+    /// Sends one request, once, and gives its result.
+    async fn ask(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
+        let gone = AgentError::ServerUnavailable;
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let body = Zeroizing::new(body.to_string().into_bytes());
+        let failed = |e: reqwest::Error| {
+            if refused_certificate(&e) {
+                AgentError::ServerCertificate
+            } else {
+                gone
+            }
+        };
+        let mut a = self
+            .http
+            .post(self.url.clone())
+            .timeout(limit)
+            .header(AUTHORIZATION, self.auth.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Bytes::from_owner(Wiped(body)))
+            .send()
+            .await
+            .map_err(failed)?;
+        match a.status().as_u16() {
+            200 => {}
+            401 | 403 => return Err(AgentError::ServerRefused),
+            429 => return Err(AgentError::ServerBusy),
+            _ => return Err(gone), // a redirect too
+        }
+        let mut out = Zeroizing::new(Vec::new());
+        while let Some(part) = a.chunk().await.map_err(failed)? {
+            if out.len() + part.len() > MAX_ANSWER {
+                return Err(gone);
+            }
+            out.extend_from_slice(&part);
+        }
+        let mut v: Value = serde_json::from_slice(&out).map_err(|_| gone)?;
+        if v["error"]["code"] == json!(METHOD_NOT_FOUND) {
+            return Err(AgentError::ConnectOff);
+        }
+        if v["id"] != json!(1) || !v["result"].is_object() {
+            return Err(gone);
+        }
+        Ok(v["result"].take())
+    }
+
+    /// Runs a tool of the server.
+    async fn tool(&self, name: &str, args: &Value) -> std::result::Result<Value, Value> {
+        let call = json!({"name": name, "arguments": args});
+        let mut r = self
+            .ask("tools/call", call, CALL)
+            .await
+            .map_err(AgentError::body)?;
+        let body = r["structuredContent"].take();
+        if r["isError"] == json!(false) {
+            Ok(body)
+        } else {
+            Err(error_of(&body))
+        }
+    }
+
+    /// Tells the server that the session of a ticket is in the browser. Without an answer, once more: that does no harm.
+    async fn keep(&self, ticket: &str) -> Result<()> {
+        let mut left = TRIES;
+        loop {
+            left -= 1;
+            match self.ask(KEEP, json!({"ticket": ticket}), TELL).await {
+                Err(AgentError::ServerUnavailable | AgentError::ServerBusy) if left > 0 => {
+                    tokio::time::sleep(PAUSE).await;
+                }
+                Err(e) => return Err(e),
+                Ok(v) if v.get("error").is_some() => return Err(AgentError::HandoverOver),
+                Ok(_) => return Ok(()),
+            }
+        }
+    }
+
+    /// Tells the server that the session of a ticket is not wanted.
+    async fn drop(&self, ticket: &str) {
+        for _ in 0..TRIES {
+            let r = self.ask(DROP, json!({"ticket": ticket}), TELL).await;
+            if !matches!(
+                r,
+                Err(AgentError::ServerUnavailable | AgentError::ServerBusy)
+            ) {
+                return;
+            }
+            tokio::time::sleep(PAUSE).await;
+        }
+    }
+}
+
+/// The error that a server gave. Nothing else of the answer is passed on.
+fn error_of(v: &Value) -> Value {
+    match (v["error"].as_str(), v["message"].as_str()) {
+        (Some(e), Some(m)) => json!({"error": e, "message": m}),
+        _ => AgentError::ServerUnavailable.body(),
+    }
+}
+
+/// What a sign-in has opened and may have to take back.
+#[derive(Default)]
+struct Opened {
+    given: Option<Given>,
+    /// In Orca. A tab in a browser with `DevTools` goes away with the connection.
+    #[cfg(unix)]
+    tab: Tab,
+}
+
+pub struct Connect {
+    server: Server,
+    browser: Browser,
+    /// Held during a sign-in: one at a time.
+    sign_in: Mutex<()>,
+    /// Set at the end of the program.
+    stopping: watch::Sender<bool>,
+}
+
+type Outcome = std::result::Result<Value, Value>;
+
+impl Connect {
+    /// Reads the token. An error is a text for the operator.
+    fn new(o: Options) -> std::result::Result<Self, &'static str> {
+        #[cfg(unix)]
+        const OPEN: &str = "others can read or change the token file, or it is not yours; mend it with: chmod 600 <file>";
+        #[cfg(not(unix))]
+        const OPEN: &str = "others can read or change the token file, or it is not yours; mend it in PowerShell with: icacls <file> /reset; icacls <file> /inheritance:r /grant:r \"$(whoami):F\"";
+        let raw = read_private(&o.token_file).map_err(|e| match e {
+            Refused::Missing => "cannot read the token file",
+            Refused::Unsafe => OPEN,
+        })?;
+        let t = token(&raw).ok_or("the token file must hold the token of the server: at least 32 characters without spaces")?;
+        let line = Zeroizing::new([b"Bearer ", t].concat());
+        let mut auth =
+            HeaderValue::from_bytes(&line).map_err(|_| "the token file holds no token")?;
+        auth.set_sensitive(true);
+        let http = client::strict().https_only(true).build();
+        Ok(Connect {
+            server: Server {
+                http: http
+                    .map_err(|_| "the certificates that this system trusts cannot be used")?,
+                url: o.server,
+                auth,
+            },
+            browser: o.browser,
+            sign_in: Mutex::default(),
+            stopping: watch::Sender::new(false),
+        })
+    }
+
+    /// Ends a sign-in that is under way and waits until it has taken back what it had opened, but not for ever.
+    async fn stop(&self) {
+        self.stopping.send_replace(true);
+        // Whoever waits for this lock comes first, and gives up at once.
+        let limit = TELL + Duration::from_secs(1);
+        let _ = tokio::time::timeout(limit, self.sign_in.lock()).await;
+    }
+
+    async fn status(&self) -> Value {
+        let (kind, at) = match &self.browser {
+            Browser::DevTools(u) => ("devtools", Some(u.origin().ascii_serialization())),
+            #[cfg(unix)]
+            Browser::Orca(_) => ("orca", None),
+        };
+        let server = self.server.tool("status", &json!({})).await;
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "browser": kind,
+            "browser_endpoint": at,
+            "server": server.unwrap_or_else(|e| e),
+        })
+    }
+
+    /// Signs in, in a task of its own: when the caller goes away, that task stops and takes back what it has opened.
+    async fn web_login(self: &Arc<Self>, args: Value) -> Outcome {
+        let (_here, gone) = oneshot::channel::<()>(); // the first half goes away with the caller
+        let c = Arc::clone(self);
+        tokio::spawn(async move { c.login_until(gone, &args).await })
+            .await
+            .unwrap_or(Err(AgentError::Stopped.body()))
+    }
+
+    async fn login_until(&self, gone: oneshot::Receiver<()>, args: &Value) -> Outcome {
+        let mut stopping = self.stopping.subscribe();
+        let stop = async {
+            tokio::select! {
+                _ = gone => {}
+                _ = stopping.wait_for(|s| *s) => {}
+            }
+        };
+        let _one = self.sign_in.lock().await;
+        let mut opened = Opened::default();
+        let end = tokio::select! {
+            biased;
+            () = stop => Err(AgentError::Stopped.body()),
+            r = self.login(args, &mut opened) => r,
+        };
+        // Only what the server named is logged: the arguments are text chosen by the caller.
+        let item = opened.given.as_ref().map(|g| g.item.clone());
+        if end.is_err() {
+            self.take_back(&opened).await;
+        }
+        let result = match &end {
+            Ok(_) => &json!("signed_in"),
+            Err(e) => &e["error"],
+        };
+        Guard::new().log("web_login", json!({"item": item, "result": result}));
+        end
+    }
+
+    async fn login(&self, args: &Value, opened: &mut Opened) -> Outcome {
+        // The browser first: without it, there is no reason to use a secret.
+        let to = match &self.browser {
+            Browser::DevTools(u) => Some(Cdp::connect(u).await.map_err(AgentError::body)?),
+            #[cfg(unix)]
+            Browser::Orca(p) => {
+                Orca(p).ready().await.map_err(AgentError::body)?;
+                None
+            }
+        };
+        let v = self.server.ask(LOGIN, args.clone(), SIGN_IN).await;
+        let v = v.map_err(AgentError::body)?;
+        if v.get("error").is_some() {
+            return Err(error_of(&v));
+        }
+        let Some(given) = Given::read(&v) else {
+            return Err(AgentError::ServerUnavailable.body()); // the server ends that session by itself
+        };
+        self.put(to, opened, given).await.map_err(AgentError::body)
+    }
+
+    /// Opens the session in the browser.
+    async fn put(&self, to: Option<Cdp>, opened: &mut Opened, given: Given) -> Result<Value> {
+        #[cfg(unix)]
+        let Opened { given: slot, tab } = opened;
+        #[cfg(not(unix))]
+        let Opened { given: slot } = opened;
+        let given = &*slot.insert(given);
+        let s = given.session();
+        let keep = self.server.keep(&given.ticket);
+        match (&self.browser, to) {
+            (Browser::DevTools(u), Some(cdp)) => {
+                let tab = devtools::open(cdp, &s, PUT, keep).await?;
+                let at = u.origin().ascii_serialization();
+                Ok(session::in_devtools(&tab, s.home, Some(&at), ""))
+            }
+            #[cfg(unix)]
+            (Browser::Orca(p), _) => {
+                let orca = Orca(p);
+                let label = format!("vaultwarden-mcp {}", given.item.to_lowercase());
+                let profile = orca.profile(&label).await?;
+                let page = orca.open(&profile, &s, PUT, tab, keep).await?;
+                Ok(session::in_orca(&page, &profile, &label, s.home))
+            }
+            (Browser::DevTools(_), None) => Err(AgentError::BrowserUnavailable),
+        }
+    }
+
+    /// Removes the session from the browser and has the server end it, side by side: either of them may hang.
+    async fn take_back(&self, opened: &Opened) {
+        let Some(given) = &opened.given else {
+            return;
+        };
+        let leave = async {
+            let _ = tokio::time::timeout(TELL, self.server.drop(&given.ticket)).await;
+        };
+        let close = async {
+            #[cfg(unix)]
+            if let Browser::Orca(p) = &self.browser {
+                let orca = Orca(p);
+                let close = orca.take_back(&opened.tab, given.session().cookie.0);
+                let _ = tokio::time::timeout(TELL, close).await;
+            }
+        };
+        tokio::join!(leave, close);
+    }
+}
+
+impl Tools for Connect {
+    const INSTRUCTIONS: &'static str = "Uses credentials from the user's vault for you. You never see a password, a code or a key \
+and must not ask the user for one. Call find_items, then web_login with the id of an item whose \"action\" is web_login or \
+passkey_login; other actions cannot be used here. After web_login, continue in the tab that it opened, in the browser that \
+session_in names (devtools: at browser_endpoint; orca: with the orca command and page_id); other tabs do not share its session. \
+When a call fails, report the error code to the user; do not try to work around a refusal.";
+
+    fn list() -> Value {
+        shared_tools().into()
+    }
+
+    async fn call(self: &Arc<Self>, name: &str, args: &Value) -> Option<Outcome> {
+        let known: &[&str] = match name {
+            "status" => &[],
+            "find_items" => &["query"],
+            "web_login" => &["item_id", "url"],
+            _ => return None,
+        };
+        // Nothing but arguments of the right form is sent on.
+        let fine = only(args, known) && text(args, "query", 200).is_ok();
+        if !fine || name == "web_login" && login_args(args).is_err() {
+            return Some(Err(AgentError::BadArguments.body()));
+        }
+        Some(match name {
+            "status" => Ok(self.status().await),
+            "find_items" => self.server.tool(name, args).await,
+            _ => self.web_login(args.clone()).await,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_token_goes_only_to_an_https_address() {
+        for good in ["https://a.test/mcp", "https://127.0.0.1:8443/mcp"] {
+            assert_eq!(address(good).unwrap().as_str(), good);
+        }
+        for bad in [
+            "http://a.test/mcp",
+            "http://127.0.0.1/mcp",
+            "https://name@a.test/mcp",
+            "https://:pass@a.test/mcp",
+            "https://a.test/mcp?x=1",
+            "https://a.test/mcp#x",
+            "a.test/mcp",
+            "file:///mcp",
+        ] {
+            assert!(address(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_the_command_line() {
+        let parse = |line: &str| {
+            let a: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            Options::parse(&a).map(|_| ())
+        };
+        let all = "--server https://a.test/mcp --token-file /t --devtools http://127.0.0.1:9222";
+        assert!(parse(all).is_ok());
+        for usage in [
+            "",
+            "--server",
+            "--server https://a.test/mcp --token-file /t",
+            "--token-file /t --devtools http://127.0.0.1:9222",
+            &format!("{all} --server https://b.test/mcp"),
+            &format!("{all} --devtools http://127.0.0.1:9223"),
+            &format!("{all} --insecure yes"),
+        ] {
+            assert_eq!(parse(usage), Err(None), "{usage}");
+        }
+        for told in [
+            "--server http://a.test/mcp --token-file /t --devtools http://127.0.0.1:9222",
+            "--server https://a.test/mcp --token-file /t --devtools http://10.0.0.1:9222",
+            "--server https://a.test/mcp --token-file /t --orca orca",
+        ] {
+            assert!(matches!(parse(told), Err(Some(_))), "{told}");
+        }
+    }
+}

@@ -10,10 +10,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::error::AgentError;
-use crate::service::Service;
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE: u64 = 1 << 20;
+pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 
 /// Whether this version of the protocol is supported.
 #[must_use]
@@ -21,24 +21,42 @@ pub fn knows(version: &str) -> bool {
     VERSIONS.contains(&version)
 }
 
-const INSTRUCTIONS: &str = "Uses credentials from the user's vault for you. You never see a password, a code or a key \
-and must not ask the user for one. Call find_items: \"action\" says what an item is for. web_login and passkey_login: call \
-web_login with the id. ssh_sign: call ssh_agent_info and use the socket with ssh or git. tls_export: call tls_export; never read or \
-print the key file, only pass its path on. After web_login, continue in the \
-tab that it opened, in the browser that session_in names (devtools: at browser_endpoint; orca: with the orca command and page_id); other \
-tabs do not share its session. When a call fails, report the error code to the user; do \
-not try to work around a refusal.";
+/// What a server offers.
+pub trait Tools: Send + Sync + 'static {
+    /// For the agent, about all tools.
+    const INSTRUCTIONS: &'static str;
 
-fn tools() -> Value {
-    json!([
-        {
+    /// Their descriptions.
+    fn list() -> Value;
+
+    /// Runs one tool. `None` when there is no such tool, else the answer, or the body of an error.
+    fn call(
+        self: &Arc<Self>,
+        name: &str,
+        args: &Value,
+    ) -> impl Future<Output = Option<Result<Value, Value>>> + Send;
+
+    /// Answers a method that is not part of MCP. `None` when there is no such method.
+    fn other(
+        self: &Arc<Self>,
+        _method: &str,
+        _params: &Value,
+    ) -> impl Future<Output = Option<Value>> + Send {
+        async { None }
+    }
+}
+
+/// The tools that a server and `connect` have in common.
+pub(crate) fn shared_tools() -> [Value; 3] {
+    [
+        json!({
             "name": "status",
             "title": "Server status",
             "description": "Shows whether the vault is unlocked and which browser is used.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             "annotations": {"readOnlyHint": true, "openWorldHint": false},
-        },
-        {
+        }),
+        json!({
             "name": "find_items",
             "title": "Find vault items",
             "description": "Lists the vault items you are allowed to use: id, name, allowed origins, and which sign-in \
@@ -50,8 +68,8 @@ fn tools() -> Value {
                 "additionalProperties": false,
             },
             "annotations": {"readOnlyHint": true, "openWorldHint": false},
-        },
-        {
+        }),
+        json!({
             "name": "web_login",
             "title": "Sign in to a web site",
             "description": "Signs in to the web site of a vault item with its password and one-time code, or with its passkey (the \
@@ -68,40 +86,16 @@ fn tools() -> Value {
                 "additionalProperties": false,
             },
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true},
-        },
-        {
-            "name": "ssh_identities",
-            "title": "List SSH keys",
-            "description": "Lists the public keys that the SSH agent offers. Private keys never leave the server.",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
-            "annotations": {"readOnlyHint": true, "openWorldHint": false},
-        },
-        {
-            "name": "ssh_agent_info",
-            "title": "Socket of the SSH agent",
-            "description": "Returns the path of the SSH agent's socket, for SSH_AUTH_SOCK. ssh and git can then sign in at the servers that \
-        the operator listed for a key.",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
-            "annotations": {"readOnlyHint": true, "openWorldHint": false},
-        },
-        {
-            "name": "tls_export",
-            "title": "Write a TLS certificate to files",
-            "description": "Writes the certificate and the private key of a vault item to files that only this user can read, and returns \
-        their paths and when they are removed. Pass the paths to the program that needs them. Do not read the key file.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"item_id": {"type": "string", "maxLength": 64, "description": "Id from find_items."}},
-                "required": ["item_id"],
-                "additionalProperties": false,
-            },
-            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
-        },
-    ])
+        }),
+    ]
 }
 
 /// An optional text argument.
-fn text<'a>(args: &'a Value, key: &str, max: usize) -> Result<Option<&'a str>, AgentError> {
+pub(crate) fn text<'a>(
+    args: &'a Value,
+    key: &str,
+    max: usize,
+) -> Result<Option<&'a str>, AgentError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s.len() <= max => Ok(Some(s)),
@@ -109,43 +103,20 @@ fn text<'a>(args: &'a Value, key: &str, max: usize) -> Result<Option<&'a str>, A
     }
 }
 
-async fn call_tool(
-    s: &Arc<Service>,
-    name: &str,
-    args: &Value,
-) -> Option<Result<Value, AgentError>> {
-    let known: &[&str] = match name {
-        "status" | "ssh_identities" | "ssh_agent_info" => &[],
-        "find_items" => &["query"],
-        "web_login" => &["item_id", "url"],
-        "tls_export" => &["item_id"],
-        _ => return None,
-    };
-    let ok = match args {
+/// Whether there are no other arguments than these.
+pub(crate) fn only(args: &Value, known: &[&str]) -> bool {
+    match args {
         Value::Null => true,
         Value::Object(o) => o.keys().all(|k| known.contains(&k.as_str())),
         _ => false,
-    };
-    if !ok {
-        return Some(Err(AgentError::BadArguments));
     }
-    Some(match name {
-        "status" => Ok(s.status()),
-        "find_items" => match text(args, "query", 200) {
-            Ok(q) => s.find_items(q.unwrap_or("")).await,
-            Err(e) => Err(e),
-        },
-        "ssh_identities" => s.ssh_identities().await,
-        "ssh_agent_info" => s.ssh_agent_info(),
-        "tls_export" => match text(args, "item_id", 64) {
-            Ok(Some(id)) => s.tls_export(id).await,
-            _ => Err(AgentError::BadArguments),
-        },
-        _ => match (text(args, "item_id", 64), text(args, "url", 2000)) {
-            (Ok(Some(id)), Ok(url)) => s.web_login(id, url).await,
-            _ => Err(AgentError::BadArguments),
-        },
-    })
+}
+
+/// The arguments of `web_login`.
+pub(crate) fn login_args(args: &Value) -> Result<(&str, Option<&str>), AgentError> {
+    let url = text(args, "url", 2000)?;
+    let id = text(args, "item_id", 64)?;
+    Ok((id.ok_or(AgentError::BadArguments)?, url))
 }
 
 fn rpc_error(id: &Value, code: i64, message: &'static str) -> Value {
@@ -156,7 +127,7 @@ fn rpc_error(id: &Value, code: i64, message: &'static str) -> Value {
 ///
 /// The text of a request is never repeated in the answer. Scrubbing it would tell a caller whether a guess equals a
 /// protected value, and not scrubbing it could leak one.
-pub async fn handle(s: &Arc<Service>, line: &[u8]) -> Option<Value> {
+pub async fn handle<T: Tools>(s: &Arc<T>, line: &[u8]) -> Option<Value> {
     let Ok(m) = serde_json::from_slice::<Value>(line) else {
         return Some(rpc_error(&Value::Null, -32700, "parse error"));
     };
@@ -182,18 +153,18 @@ pub async fn handle(s: &Arc<Service>, line: &[u8]) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "vaultwarden-mcp", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": INSTRUCTIONS,
+                "instructions": T::INSTRUCTIONS,
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools()}),
+        "tools/list" => json!({"tools": T::list()}),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").unwrap_or(&Value::Null);
-            let (body, failed) = match call_tool(s, name, args).await {
+            let (body, failed) = match s.call(name, args).await {
                 None => return Some(rpc_error(&id, -32602, "unknown tool")),
                 Some(Ok(v)) => (v, false),
-                Some(Err(e)) => (json!({"error": e.code(), "message": e.to_string()}), true),
+                Some(Err(e)) => (e, true),
             };
             json!({
                 "content": [{"type": "text", "text": body.to_string()}],
@@ -201,15 +172,19 @@ pub async fn handle(s: &Arc<Service>, line: &[u8]) -> Option<Value> {
                 "isError": failed,
             })
         }
-        _ => return Some(rpc_error(&id, -32601, "method not found")),
+        _ => match s.other(method, params).await {
+            Some(v) => v,
+            None => return Some(rpc_error(&id, METHOD_NOT_FOUND, "method not found")),
+        },
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
 /// Serves until the input ends. Requests run side by side; a sign-in that is still running when the input ends is
-/// cancelled.
-pub async fn serve<R, W>(service: Arc<Service>, mut input: R, mut output: W)
+/// cancelled. What it has opened is for the caller to take back.
+pub async fn serve<T, R, W>(service: Arc<T>, mut input: R, mut output: W)
 where
+    T: Tools,
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -248,7 +223,7 @@ where
             }
         });
     }
-    // Short calls get to answer; a sign-in is stopped, and `Service::stop` waits until it has cleaned up.
+    // Short calls get to answer; a sign-in is stopped.
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
         while running.join_next().await.is_some() {}
     })
@@ -256,5 +231,4 @@ where
     running.shutdown().await;
     drop(tx);
     let _ = writer.await;
-    service.lock();
 }

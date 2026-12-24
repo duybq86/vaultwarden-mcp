@@ -1,5 +1,6 @@
 //! Errors an agent may see. Every text is fixed: no value, page text, server answer or argument is ever formatted in.
 
+use serde_json::{Value, json};
 use thiserror::Error;
 
 /// Result alias of the crate.
@@ -85,9 +86,29 @@ pub enum AgentError {
     #[error("the page could not be opened")]
     NavigationFailed,
     #[error(
-        "this server has no browser that a session could be opened in, so it cannot sign in to web sites; nothing was sent to the site"
+        "this server has no browser that a session could be opened in, so it cannot sign in to web sites this way; nothing was sent to the site; `vaultwarden-mcp connect` next to the agent's browser can, if the operator allows it"
     )]
     NoBrowser,
+    #[error("the session was not taken over in time, or was given back; the server has ended it")]
+    HandoverOver,
+    #[error(
+        "the Vaultwarden MCP server could not be reached or gave an unusable answer; a session it may have made ends by itself"
+    )]
+    ServerUnavailable,
+    #[error(
+        "the certificate of the Vaultwarden MCP server was not accepted; the token was not sent"
+    )]
+    ServerCertificate,
+    #[error(
+        "the Vaultwarden MCP server refused the call: the token is wrong, or the server is not known by this address"
+    )]
+    ServerRefused,
+    #[error("there were too many calls to the Vaultwarden MCP server; wait a few seconds")]
+    ServerBusy,
+    #[error(
+        "the Vaultwarden MCP server does not hand over sessions; the operator has to set connect = true under [daemon]"
+    )]
+    ConnectOff,
     #[error("the browser could not be reached or started")]
     BrowserUnavailable,
     #[error(
@@ -139,6 +160,12 @@ impl AgentError {
             Self::Stopped => "stopped",
             Self::NavigationFailed => "navigation_failed",
             Self::NoBrowser => "no_browser",
+            Self::HandoverOver => "handover_over",
+            Self::ServerUnavailable => "server_unavailable",
+            Self::ServerCertificate => "server_certificate_refused",
+            Self::ServerBusy => "server_busy",
+            Self::ServerRefused => "server_refused",
+            Self::ConnectOff => "connect_off",
             Self::BrowserUnavailable => "browser_unavailable",
             Self::UnsafeBrowser => "unsafe_browser",
             Self::BrowserCommand => "browser_command",
@@ -146,5 +173,11 @@ impl AgentError {
             Self::VaultUnavailable => "vault_unavailable",
             Self::BadVaultData => "bad_vault_data",
         }
+    }
+
+    /// What an agent gets to see.
+    #[must_use]
+    pub fn body(self) -> Value {
+        json!({"error": self.code(), "message": self.to_string()})
     }
 }

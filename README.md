@@ -74,8 +74,41 @@ In Docker, the agent needs the same directory and the same numeric user: [deploy
 [deploy/kubernetes](deploy/kubernetes) runs Vaultwarden MCP as an HTTP server at `https://vault.example.com/mcp`, the address of the vault itself, behind Traefik. The files say what to fill in.
 
 - The image has no browser, no shell and about 60 MB. It needs no root, no capability, no writable file system and nothing on the nodes
-- **Without a browser, `web_login` gives `no_browser`**, and no password is sent. `status` and `find_items` work. A way to open sessions in the browser on your own machine is the next step
+- **Without a browser, `web_login` gives `no_browser`** to an agent that speaks to this server directly, and no password is sent. `status` and `find_items` work. To sign in, turn on `connect` and see the next section
 - `https://vault.example.com/mcp` is open to whoever can reach the vault, and the token is all that protects it: keep it like a password. [The design](docs/design.md#an-address-shared-with-the-vault) says what was done for that
+
+## A server elsewhere, the browser here
+
+`vaultwarden-mcp connect` runs next to the agent's browser and asks a server without a browser to sign in. The server uses the password, the code or the passkey; **only the session comes here**, and `connect` puts it into the browser. The agent sees neither the token nor the session. It works for rules with `site`, on Linux and on Windows (x86_64).
+
+On the server: `connect = true` under `[daemon]`, and no `[browser]` section. **Whoever has the token can then get the session of every item with `site`**, with a program of their own if they want: the token is as good as those accounts.
+
+The agent gets `connect` as an MCP server over stdio, and not the address of the server:
+
+```json
+{"mcpServers": {"vaultwarden-mcp": {"command": "/path/to/vaultwarden-mcp", "args": ["connect",
+  "--server", "https://vault.example.com/mcp", "--token-file", "/home/you/.config/vaultwarden-mcp/token",
+  "--devtools", "http://127.0.0.1:9222"]}}}
+```
+
+**Linux.** Build the program as above, or take it out of the image: `docker cp $(docker create <image>):/usr/local/bin/vaultwarden-mcp .` The token file needs `chmod 600`. With Orca, use `"--orca", "/absolute/path/to/orca"` instead of `--devtools`.
+
+**Windows.** Each run of the workflow "CI" on `main` has `vaultwarden-mcp-connect-windows-x86_64` with the program, and its SHA-256 in the summary. In PowerShell:
+
+```powershell
+$d = "$env:LOCALAPPDATA\vaultwarden-mcp"; New-Item -ItemType Directory -Force $d | Out-Null
+# put vaultwarden-mcp.exe there, and compare: Get-FileHash "$d\vaultwarden-mcp.exe"
+New-Item -ItemType File -Force "$d\token" | Out-Null
+icacls "$d\token" /reset; icacls "$d\token" /inheritance:r /grant:r "$(whoami):F"
+$t = Read-Host 'Token' -AsSecureString
+[IO.File]::WriteAllText("$d\token", [Net.NetworkCredential]::new('', $t).Password)
+# a browser with a profile of its own; Edge works the same way
+& "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 "--user-data-dir=$d\browser"
+```
+
+`connect` refuses a token file that others can read, and says how to mend it. Orca on Windows is not supported: that was never tried.
+
+[The design](docs/design.md#sessions-for-a-browser-elsewhere) has the steps of the hand-over and what is left open.
 
 ## Docker and Kubernetes, with browsers
 

@@ -16,10 +16,9 @@ use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use url::Url;
 
-use crate::browser::FIRST_PAGE;
 use crate::error::{AgentError, Result};
 use crate::owndir::Kind;
-use crate::site::Session;
+use crate::session::{FIRST_PAGE, GOOD, Session};
 
 const COMMAND: Duration = Duration::from_secs(30);
 const MAX_OUTPUT: u64 = 4 << 20;
@@ -119,19 +118,34 @@ impl Orca<'_> {
         id(&self.run(&new).await?["profile"]["id"])
     }
 
-    /// Opens a tab with this session in a profile, within `limit`, and returns its id. When this fails or is stopped,
-    /// [`Orca::take_back`] is still to be done with `tab`.
+    /// Whether Orca answers, without changing anything.
     ///
     /// # Errors
-    /// [`AgentError::SessionNotTransferred`], [`AgentError::BrowserUnavailable`], [`AgentError::BrowserCommand`], [`AgentError::Timeout`].
+    /// [`AgentError::BrowserUnavailable`], [`AgentError::BrowserCommand`].
+    pub async fn ready(&self) -> Result<()> {
+        self.run(&["tab", "profile", "list"]).await.map(|_| ())
+    }
+
+    /// Opens a tab with this session in a profile, within `limit`, and returns its id. `confirm` has the last word before the tab goes on
+    /// to the site. When this fails or is stopped, [`Orca::take_back`] is still to be done with `tab`.
+    ///
+    /// # Errors
+    /// [`AgentError::SessionNotTransferred`], [`AgentError::BrowserUnavailable`], [`AgentError::BrowserCommand`], [`AgentError::Timeout`],
+    /// and those of `confirm`.
     pub async fn open(
         &self,
         profile: &str,
         s: &Session<'_>,
         limit: Duration,
         tab: &mut Tab,
+        confirm: impl Future<Output = Result<()>>,
     ) -> Result<String> {
-        let page = tokio::time::timeout(limit, self.try_open(profile, s, tab))
+        let put = async {
+            let page = self.try_open(profile, s, tab).await?;
+            confirm.await?;
+            Ok(page)
+        };
+        let page = tokio::time::timeout(limit, put)
             .await
             .unwrap_or(Err(AgentError::Timeout))?;
         // The session works. How long the site takes to show its first page does not matter.
@@ -223,7 +237,7 @@ impl Orca<'_> {
         let r = self
             .run(&["eval", "--page", page, "--expression", &ask])
             .await?;
-        if r["result"] == crate::site::GOOD {
+        if r["result"] == GOOD {
             Ok(())
         } else {
             Err(AgentError::SessionNotTransferred)

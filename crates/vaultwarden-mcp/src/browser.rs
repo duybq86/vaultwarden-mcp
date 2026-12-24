@@ -7,43 +7,24 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
-use url::{Host, Url};
+use url::Url;
 
 use crate::cdp::{Cdp, Page};
 use crate::config::BrowserConfig;
 use crate::confine::{self, Filter, Reach};
+use crate::devtools::{endpoint, keep, new_context};
 use crate::error::{AgentError, Result};
 use crate::guard::Guard;
 use crate::login::still_signed_out;
 use crate::origin::Binding;
 use crate::owndir::Kind;
-use crate::site::{GOOD, Session};
-
-/// Checks the configured endpoint. The connection is not encrypted and carries sessions, so it must be a loopback address,
-/// written as a number: a name could resolve to another machine. Nothing but host and port is accepted, since agents get to
-/// see the endpoint and a user name, path or query could hold a credential.
-#[must_use]
-pub fn endpoint(cfg: &BrowserConfig) -> Option<Url> {
-    let u = Url::parse(&cfg.cdp_endpoint).ok()?;
-    let local = match u.host() {
-        Some(Host::Ipv4(a)) => a.is_loopback(),
-        Some(Host::Ipv6(a)) => a.is_loopback(),
-        _ => false,
-    };
-    let bare = u.username().is_empty()
-        && u.password().is_none()
-        && u.path() == "/"
-        && u.query().is_none()
-        && u.fragment().is_none();
-    (u.scheme() == "http" && local && bare).then_some(u)
-}
 
 /// Connects to the browser of the agent.
 ///
 /// # Errors
 /// [`AgentError::BrowserUnavailable`].
 pub async fn agent_browser(cfg: &BrowserConfig) -> Result<Cdp> {
-    Cdp::connect(&endpoint(cfg).ok_or(AgentError::BrowserUnavailable)?).await
+    Cdp::connect(&endpoint(&cfg.cdp_endpoint).ok_or(AgentError::BrowserUnavailable)?).await
 }
 
 const PROFILE: &str = "profile";
@@ -155,22 +136,6 @@ pub struct Private {
     /// With `confine_network`: the only way of this browser to the network.
     pub filter: Option<Filter>,
     _process: Reaper,
-}
-
-/// Makes a browser context that the browser itself removes, with its tabs and cookies, when the connection `cdp` ends.
-/// That holds however it ends: an error, a cancelled call, or the death of this process.
-async fn new_context(cdp: &Cdp) -> Result<String> {
-    let c = cdp
-        .call(
-            None,
-            "Target.createBrowserContext",
-            json!({"disposeOnDetach": true}),
-        )
-        .await?;
-    c["browserContextId"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or(AgentError::BrowserCommand)
 }
 
 impl Private {
@@ -295,8 +260,6 @@ impl Private {
 
 /// How long the question of [`never_fetches_ahead`] may take in all.
 const ASK: Duration = Duration::from_secs(15);
-/// How long to wait for the first page of a session that is known to work.
-pub(crate) const FIRST_PAGE: Duration = Duration::from_secs(15);
 
 /// Asks the browser whether the preference of [`make_profile`] is in effect. Only its settings pages can tell the value that
 /// counts after policies; this one is the smallest. No answer in time counts as a no. This looks once, at the start: a policy
@@ -429,97 +392,10 @@ pub async fn hand_over(
     Ok(target)
 }
 
-/// Opens a session that was made without a browser. The same as [`hand_over`] otherwise, but the site itself is asked whether the
-/// session works, and all of it has to happen within `limit`. When it does not, the connection ends and the browser forgets the session.
-///
-/// # Errors
-/// See [`hand_over`].
-pub async fn open(to: Cdp, s: &Session<'_>, limit: Duration) -> Result<String> {
-    let (context, page) = tokio::time::timeout(limit, fill(&to, s))
-        .await
-        .unwrap_or(Err(AgentError::Timeout))?;
-    // The session works. How long the site takes to show its first page does not matter.
-    let _ = tokio::time::timeout(FIRST_PAGE, page.navigate(s.home.as_str())).await;
-    page.detach().await;
-    let target = page.target;
-    tokio::spawn(keep(to, context));
-    Ok(target)
-}
-
-async fn fill<'a>(to: &'a Cdp, s: &Session<'_>) -> Result<(String, Page<'a>)> {
-    let (name, value) = s.cookie;
-    let cookie = json!({"name": name, "value": value, "url": s.quiet.as_str(), "path": "/",
-        "secure": s.quiet.scheme() == "https", "httpOnly": true, "sameSite": "Lax"});
-    let context = new_context(to).await?;
-    to.call(
-        None,
-        "Storage.setCookies",
-        json!({"cookies": [cookie], "browserContextId": context}),
-    )
-    .await?;
-    let page = Page::open(to, Some(&context)).await?;
-    page.navigate(s.quiet.as_str()).await?;
-    if page.run(&s.question(), &[]).await? != GOOD {
-        return Err(AgentError::SessionNotTransferred);
-    }
-    Ok((context, page))
-}
-
-/// Holds the connection while the context has a tab. The agent may open more tabs in it and close the first one.
-async fn keep(cdp: Cdp, context: String) {
-    let discover = json!({"discover": true, "filter": [{"type": "page"}]});
-    if cdp
-        .call(None, "Target.setDiscoverTargets", discover)
-        .await
-        .is_err()
-    {
-        return;
-    }
-    while let Ok(t) = cdp.call(None, "Target.getTargets", json!({})).await {
-        let tabs = t["targetInfos"].as_array();
-        let open = |t: &Value| t["type"] == "page" && t["browserContextId"] == json!(context);
-        if !tabs.is_some_and(|t| t.iter().any(open)) {
-            return;
-        }
-        cdp.tab_closed().await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use vwclient::{ItemUri, UriMatch};
-
-    #[test]
-    fn endpoint_must_be_a_loopback_address() {
-        let ok = |e: &str| {
-            endpoint(&BrowserConfig {
-                cdp_endpoint: e.into(),
-                executable: Some("/b".into()),
-                orca: None,
-                headless: true,
-                login_timeout_seconds: 60,
-                confine_network: false,
-            })
-            .is_some()
-        };
-        assert!(ok("http://127.0.0.1:9222") && ok("http://[::1]:9222"));
-        for bad in [
-            "http://browser.test:9222",
-            "http://localhost:9222",
-            "http://10.0.0.1:9222",
-            "http://0.0.0.0:9222",
-            "ws://127.0.0.1:9222",
-            "file:///x",
-            "http://name@127.0.0.1:9222",
-            "http://:secret@127.0.0.1:9222",
-            "http://127.0.0.1:9222/path",
-            "http://127.0.0.1:9222/?token=x",
-            "http://127.0.0.1:9222/#x",
-        ] {
-            assert!(!ok(bad), "{bad}");
-        }
-    }
 
     #[test]
     fn cookies_keep_their_scope() {

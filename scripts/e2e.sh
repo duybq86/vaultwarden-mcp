@@ -53,11 +53,12 @@ run real-passkey env VWCLIENT_TEST_URL="$passkey_url" $t -p vaultwarden-mcp --te
 run real-client env VWCLIENT_TEST_URL="$client_url" $t -p vwclient --lib real
 run real-share env VWCLIENT_TEST_URL="$share_url" $t -p vaultwarden-mcp --test share -- --include-ignored --test-threads=4
 run fake-share $t -p vaultwarden-mcp --test share -- --include-ignored --test-threads=4
+run connect $t -p vaultwarden-mcp --test connect -- --include-ignored
 run http $t -p vaultwarden-mcp --test http -- --include-ignored --test-threads=4
 wait
 status=0
 # every suite has to say that it passed
-for n in real-e2e fake-e2e real-passkey real-client real-share fake-share http; do
+for n in real-e2e fake-e2e real-passkey real-client real-share fake-share http connect; do
   if grep -q '^FAILED (status' "$logs/$n" || ! grep -q '^test result: ok' "$logs/$n"; then status=1; fi
 done
 for f in "$logs"/*; do

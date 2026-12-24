@@ -109,6 +109,7 @@ pub fn quiet_panics() {
 
 /// Forbids core dumps and, on Linux, reading this process's memory by other processes of the same user.
 pub fn harden_process() {
+    #[cfg(unix)]
     {
         use rustix::process::{Resource, Rlimit, setrlimit};
         let _ = setrlimit(

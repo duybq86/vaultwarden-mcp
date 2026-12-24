@@ -413,6 +413,34 @@ the call goes to the vault, token included; the example says which setting preve
 
 `scripts/kubernetes.sh` checks this with a real Traefik and Vaultwarden, `tests/http.rs` without them.
 
+### Sessions for a browser elsewhere
+
+`vaultwarden-mcp connect` is an MCP server over stdio next to the agent's browser. It has no vault, and offers `status`, `find_items` and `web_login`. The other tools make files and
+sockets on the machine of the server, where they are of no use to this agent.
+
+1. `connect` checks that its browser is there. Without one it asks for nothing.
+2. It sends `vaultwarden-mcp/login` with the item. The server signs in over HTTP as always, with the same rules, counts and log, and answers with the session cookie, three addresses of the site and a ticket.
+3. `connect` opens the session as the server would in a browser of its own: DevTools with a context of its own, or a profile in Orca. The site is asked there whether the session works.
+4. It sends `vaultwarden-mcp/keep` with the ticket. Only after the answer does the tab go on to the site, and the agent hears that it is signed in.
+
+**Until step 4 the server holds on to the session too.** It signs the session out when `connect` sends `vaultwarden-mcp/drop`, when nothing comes within 60 seconds, and when the server itself ends. So a
+crash or a cut on either side leaves no session behind. `connect` takes at most 45 seconds for steps 3 and 4. When it hears no answer to `keep`, it asks up to three times, then takes the session out of the browser and
+sends `drop`, which counts within the 60 seconds also after `keep`. What is left: the answer to `keep` is lost and no `drop` gets through either. Then the session lives on at the site until it expires there, but nobody has it.
+
+**Who gets a session.** The three requests are no tools: they are not in `tools/list`, and `tools/call` does not know them. The client of an agent sends only tool calls for its model, so an agent
+that is connected to the server directly gets `no_browser`. **This is no lock.** Whoever has the token can send the same requests with a program of his own and gets the session of every item with
+`site` in its rule. The server cannot tell such a program from `connect`. Therefore `connect = true` has to be set under `[daemon]`, and is refused together with `[browser]`. Password, code and passkey do not leave the server either way.
+
+**The token** is in a file, not on the command line or in a variable. On Linux the file has to have mode 600 or less and belong to this user or root. On Windows its access list is read from the
+open file: only this user, SYSTEM and the administrators may be on it, and one of them has to be the owner. Whatever is not known there counts as access for others. The token goes to the one `https` address that is given, without
+redirects and proxies, and only after the system has accepted the certificate. `http` is refused, also for this machine.
+
+**The session** is only in the memory of `connect` and goes to the browser over the loopback address. It is in no answer, log, command line or variable. With DevTools it is in no file either; with Orca it is for a moment in the private file that is described
+under [Sign-in over HTTP](#sign-in-over-http). Whoever can connect to the port of the browser gets it, as always.
+
+**On Windows** only `connect` runs, with Chrome or Edge. The modules of the server are not compiled there. The two questions for Windows itself, who may use an open file and who runs this program, are in a small crate, `winacl`, since they need
+`unsafe`, which the main one forbids. Crates that wrap these calls exist, but had no release since 2021. Whether the `orca` command works the same way on Windows could not be tried, so `--orca` is refused there.
+
 ### Idle lock
 
 After `idle_lock_minutes` (default 15) without use, the daemon locks the vault. The next call that needs it unlocks again, without asking
@@ -790,6 +818,10 @@ address rule at each step; limits of size and time; private addresses; certifica
 does not keep safe is removed and ended; and that the same happens after `SIGTERM`, when the client goes away, when Orca hangs, and when the time is over after
 the password was accepted.
 
+It also puts the real daemon and the real `connect` together, with a TLS proxy between them that loses messages: each of `login`, `keep` and `drop`, on its way or on the way back. Whatever is lost, a session is either in
+the browser and kept, or signed out. The same when `connect` gets `SIGTERM`, loses its client, or is killed. `tests/connect.rs` tries `connect` against a made-up server, on Linux and Windows: that the token goes nowhere else, that a token file
+which others can read is refused, and that a session gets into a real browser or leaves nothing there. CI runs it on Windows with the browser of the machine.
+
 `scripts/kubernetes.sh` tries the image without a browser. A real API server (k3s without a node) takes the manifests of `deploy/kubernetes`, with the
 "restricted" rules for pods, and a real Traefik reads its routes from there. Vaultwarden and Vaultwarden MCP run as plain containers with user, limits and files as in the manifest. It checks that the web
 vault works as before at the same host name; that only `/mcp` leads to Vaultwarden MCP, with the certificate of the vault's route; each kind of answer, also those of Traefik itself; 3,600 calls with wrong tokens while a user works; 3,200 more with
@@ -797,7 +829,7 @@ vault works as before at the same host name; that only `/mcp` leads to Vaultward
 
 `scripts/odoo.sh` starts Odoo 19 and 20 with a temporary database in Docker and signs in with password, code and passkey, also twice in one period, and with a
 wrong password. It reads the tab, its storage and all cookies the way an agent can, and looks for the secrets there, in the answers and in
-the log. With `VAULTWARDEN_MCP_TEST_ORCA` it does the same in Orca, there also in the lists of requests and messages.
+the log. It does this directly and through `connect`. With `VAULTWARDEN_MCP_TEST_ORCA` it does the same in Orca, there also in the lists of requests and messages.
 
 The end-to-end tests check that:
 
@@ -871,7 +903,7 @@ The leak check for MCP output uses the same encoder list as the scrubber, so an 
    license checks. Next: a try on a real cluster; codes split over several boxes; login forms in frames.
    Also to do: more tests of response headers, links and popups as ways past the gate; a
    directory whose `lock.new` has no mark, because the process was killed between making and marking the file, is never removed.
-   In progress: sign-in over HTTP instead of the private browser. **Done:** Odoo, DevTools and Orca. Next: Authentik; plain login forms; a way to
-   reach the agent's browser from a container; then Chrome, `agent-browser` and the seccomp profile can go.
+   In progress: sign-in over HTTP instead of the private browser. **Done:** Odoo, DevTools and Orca, also from a server elsewhere (`connect`). Next: Authentik; plain login forms;
+   then Chrome, `agent-browser` and the seccomp profile can go.
 3. **Done:** SSH agent; TLS files. Next: attachments; approval by a person for chosen items.
-4. HTTP API and command line; Windows and macOS builds; outside security review before a stable release.
+4. HTTP API and command line; Windows (only `connect` so far) and macOS builds; outside security review before a stable release.

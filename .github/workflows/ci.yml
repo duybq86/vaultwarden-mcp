@@ -33,6 +33,50 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  # The part that runs next to the agent's browser. The server itself is for Linux.
+  connect-on-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      # the C runtime goes into the program, so that it runs without an installer
+      RUSTFLAGS: -C target-feature=+crt-static
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+      - run: cargo clippy --locked -p vaultwarden-mcp -p winacl --lib --bins -- -D warnings
+      - name: An authority for the tests, which this machine is told to trust
+        run: |
+          mkdir "$RUNNER_TEMP/ca"
+          echo "VAULTWARDEN_MCP_TEST_CA=$(cygpath -w "$RUNNER_TEMP/ca")" >>"$GITHUB_ENV"
+          VAULTWARDEN_MCP_TEST_CA=$(cygpath -w "$RUNNER_TEMP/ca") cargo test --locked -p vaultwarden-mcp --test connect -- --ignored make_an_authority
+          certutil.exe -addstore -f Root "$(cygpath -w "$RUNNER_TEMP/ca/ca.pem")"
+      # with the Chrome or Edge of the machine
+      - run: cargo test --locked -p vaultwarden-mcp --lib --test connect -- --include-ignored
+      - name: The program for other machines
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          cargo build --release --locked -p vaultwarden-mcp
+          mkdir out
+          cp target/release/vaultwarden-mcp.exe LICENSE-APACHE LICENSE-MIT NOTICE out/
+          scripts/licenses.sh out/licenses x86_64-pc-windows-msvc
+          out/vaultwarden-mcp.exe --version
+          (cd out && sha256sum vaultwarden-mcp.exe | tr -d '*' | tee vaultwarden-mcp.exe.sha256)
+          { echo "SHA-256 of \`vaultwarden-mcp.exe\`:"; echo; echo "    $(cut -c1-64 out/vaultwarden-mcp.exe.sha256)"; } >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: vaultwarden-mcp-connect-windows-x86_64
+          path: out
+          if-no-files-found: error
+
   dependencies:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

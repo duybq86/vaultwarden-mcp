@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use common::remote::Remote;
 use common::{AgentBrowser, SEED, Server, TestVault, assert_clean, login_item};
 use serde_json::{Value, json};
 use vwclient::testkit::Item;
@@ -142,6 +143,39 @@ async fn odoo_sessions_go_to_the_agents_browser() {
     .await;
 }
 
+/// The way of a server without a browser: it signs in, and `connect` opens the session.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Odoo and a browser: scripts/odoo.sh"]
+async fn odoo_sessions_go_through_connect() {
+    each("coded3@example.test", |w| async move {
+        let b = AgentBrowser::start().await;
+        let d = Remote::start(&w.vault, &w.rules(), true).await;
+        let to = ["--devtools".as_ref(), b.endpoint.as_ref()];
+        let mut s = d.connect(to, &[]).await;
+        s.secrets.push(w.key.clone());
+        let mut seen = String::new();
+        for i in 0..3 {
+            let r = w.login(&mut s, i).await.unwrap();
+            let (text, at) = b.read_tab(r["target_id"].as_str().unwrap()).await;
+            assert!(at.starts_with(&format!("{}/odoo", w.url)), "{at}");
+            assert!(!at.contains("session_id"));
+            seen += &format!("{r}{text}{at}");
+        }
+        assert_eq!(w.login(&mut s, 3).await.unwrap_err(), "password_rejected");
+        for c in b.contexts().await {
+            let cookies = b.cookies(Some(&c)).await;
+            let id = cookies.iter().find_map(|c| c.strip_prefix("session_id="));
+            let id = id.unwrap().split('@').next().unwrap();
+            assert!(!seen.contains(id));
+            s.secrets.push(id.into());
+        }
+        assert_clean("what the agent can read", &seen);
+        s.finish().await;
+        assert_eq!(d.stop().await.matches("\"result\":\"kept\"").count(), 3);
+    })
+    .await;
+}
+
 /// The program, only for a test that was asked for: it opens tabs and makes profiles in the Orca of the user, and removes them.
 fn orca(args: &[&str]) -> Value {
     let program = std::env::var("VAULTWARDEN_MCP_TEST_ORCA").expect("path of orca");
@@ -166,15 +200,22 @@ async fn odoo_sessions_go_to_orca() {
         return;
     };
     // One after the other: the made-up vaults use the same ids, and so the same profiles.
-    for w in worlds("coded2@example.test").await {
-        let rules = format!("orca = {program:?}\n{}", w.rules());
-        let mut s =
-            Server::start_with(&w.vault, "http://127.0.0.1:9", &rules, common::MASTER).await;
+    let worlds = worlds("coded2@example.test").await;
+    for (w, through) in worlds.iter().flat_map(|w| [(w, false), (w, true)]) {
+        let d;
+        let mut s = if through {
+            d = Remote::start(&w.vault, &w.rules(), true).await;
+            d.connect(["--orca".as_ref(), program.as_ref()], &[]).await
+        } else {
+            let rules = format!("orca = {program:?}\n{}", w.rules());
+            Server::start_with(&w.vault, "http://127.0.0.1:9", &rules, common::MASTER).await
+        };
         s.secrets.push(w.key.clone());
         let mut made = Vec::new();
         let mut seen = String::new();
         let mut sessions = Vec::new();
-        for i in 0..3 {
+        // a second code would have to wait for the next period
+        for i in (0..3).filter(|i| !(through && *i == 1)) {
             let r = w.login(&mut s, i).await;
             let Ok(r) = r else {
                 made.push(r);

@@ -12,6 +12,7 @@ use vwclient::Secret;
 use zeroize::Zeroizing;
 
 use crate::confine::Internal;
+pub use crate::file::{Refused, read_checked};
 
 /// The whole file.
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +80,10 @@ pub struct DaemonConfig {
     /// `https://host` when a TLS proxy is in front. Every address in an answer starts with it. With it, the DevTools of the
     /// agent's browser are passed on there as well.
     pub url: Option<String>,
+    /// Gives sessions to `vaultwarden-mcp connect`, which opens them in a browser next to it. Then whoever has the token can get the
+    /// session of every item with `site` in its rule.
+    #[serde(default)]
+    pub connect: bool,
     #[serde(default = "default_idle")]
     pub idle_lock_minutes: u32,
 }
@@ -103,7 +108,7 @@ fn default_endpoint() -> String {
 fn yes() -> bool {
     true
 }
-fn default_timeout() -> u64 {
+pub(crate) fn default_timeout() -> u64 {
     60
 }
 
@@ -356,6 +361,11 @@ impl Config {
                     "daemon.listen is not a loopback address, so daemon.url must say how agents reach it",
                 ));
             }
+            if d.connect && self.browser.is_some() {
+                return Err(ConfigError::Invalid(
+                    "daemon.connect is for a server without [browser]: sessions go to one place only",
+                ));
+            }
             if !(1..=1440).contains(&d.idle_lock_minutes) {
                 return Err(ConfigError::Invalid(
                     "daemon.idle_lock_minutes must be between 1 and 1440",
@@ -417,46 +427,6 @@ fn is_plain_url(s: &str) -> bool {
     })
 }
 
-/// Why a file was not read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refused {
-    Missing,
-    Unsafe,
-}
-
-const MAX_FILE: u64 = 1 << 20;
-
-/// Opens a file once, checks that open file, and reads it. Checking the path and opening it later would let someone put
-/// another file there in between. The file must be a regular file of this user or root, without any of the permission
-/// bits in `forbidden`. Symbolic links are followed (Kubernetes mounts secrets that way); the owner check covers the target.
-///
-/// # Errors
-/// [`Refused`].
-pub fn read_checked(path: &Path, forbidden: u32) -> Result<Zeroizing<Vec<u8>>, Refused> {
-    use std::io::Read as _;
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        // do not wait for the writer of a named pipe
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
-        .open(path)
-        .map_err(|_| Refused::Missing)?;
-    let m = f.metadata().map_err(|_| Refused::Missing)?;
-    let me = rustix::process::geteuid().as_raw();
-    if !m.is_file()
-        || (m.uid() != me && m.uid() != 0)
-        || m.mode() & forbidden != 0
-        || m.len() > MAX_FILE
-    {
-        return Err(Refused::Unsafe);
-    }
-    let mut out = Zeroizing::new(Vec::new());
-    f.take(MAX_FILE)
-        .read_to_end(&mut out)
-        .map_err(|_| Refused::Missing)?;
-    Ok(out)
-}
-
 /// Reads a secret from a file, or from the standard output of a command. `None` when that fails; the cause is not
 /// reported in detail because the output of the command may be the secret.
 pub async fn read_secret(file: Option<&Path>, command: Option<&[String]>) -> Option<Secret> {
@@ -499,6 +469,17 @@ mod tests {
         let c = Config::parse(BASE).unwrap();
         assert!(c.allow.is_empty());
         assert!(c.rule("00000000-0000-4000-8000-000000000001").is_none());
+    }
+
+    #[test]
+    fn sessions_are_handed_over_only_when_asked_for() {
+        let daemon = "[daemon]\ntoken_file='/t'\n";
+        let vault = &BASE[..BASE.find("[browser]").unwrap()];
+        let connect = |t: &str| Config::parse(t).map(|c| c.daemon.unwrap().connect);
+        assert!(!connect(&format!("{vault}{daemon}")).unwrap());
+        assert!(connect(&format!("{vault}{daemon}connect=true\n")).unwrap());
+        assert!(!connect(&format!("{BASE}{daemon}")).unwrap());
+        assert!(connect(&format!("{BASE}{daemon}connect=true\n")).is_err());
     }
 
     #[test]

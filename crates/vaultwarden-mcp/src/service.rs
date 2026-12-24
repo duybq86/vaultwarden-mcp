@@ -8,22 +8,27 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, oneshot, watch};
 use url::Url;
 use vwclient::{ItemType, Secret};
 
 use crate::browser;
 use crate::cdp::{Cdp, Page};
-use crate::config::{Action, AllowRule, BrowserConfig, Config, SiteKind, read_checked};
+use crate::config::{
+    Action, AllowRule, BrowserConfig, Config, SiteKind, default_timeout, read_checked,
+};
 use crate::confine::{Filter, Internal, Reach};
+use crate::devtools;
 use crate::error::{AgentError, Result};
 use crate::gate::Gate;
 use crate::guard::Guard;
+use crate::handover::Handovers;
 use crate::login::Login;
 use crate::odoo;
 use crate::orca::{Orca, Tab};
 use crate::origin::Binding;
 use crate::passkey::{self, Authenticator};
+use crate::session::{self, Session as WebSession};
 use crate::share::{self, Share};
 use crate::site::{self, Site};
 use crate::ssh::{self, Key, Public, Refusal, Request, Session};
@@ -50,6 +55,7 @@ pub struct Service {
     sign_in: Mutex<()>,
     /// Set at the end of the program.
     stopping: watch::Sender<bool>,
+    handovers: Handovers,
     /// Set once the program runs, if a rule needs it.
     share: OnceLock<Share>,
     ssh: std::sync::Mutex<Known>,
@@ -69,6 +75,17 @@ enum Target<'a> {
     DevTools(Cdp),
     /// The program, the id of the profile, and its name.
     Orca(Orca<'a>, String, String),
+    /// `vaultwarden-mcp connect`, with a place among the sessions that wait for it.
+    Connect(OwnedSemaphorePermit),
+}
+
+/// Who asked for a sign-in, and so where its session goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum For {
+    /// An agent: the session goes into the browser of the configuration.
+    Agent,
+    /// `vaultwarden-mcp connect`: the session is in the answer.
+    Connect,
 }
 
 /// What a sign-in over HTTP has opened. It outlives the sign-in, so that it can be taken back however that ends.
@@ -118,7 +135,7 @@ impl Service {
     pub fn new(cfg: Config) -> std::result::Result<Self, String> {
         let mut endpoint = None;
         if let Some(b) = cfg.browser.as_ref().filter(|b| b.orca.is_none()) {
-            let own = browser::endpoint(b).ok_or("browser.cdp_endpoint must be http://, a loopback address and a port, and nothing else, like http://127.0.0.1:9222")?;
+            let own = devtools::endpoint(&b.cdp_endpoint).ok_or("browser.cdp_endpoint must be http://, a loopback address and a port, and nothing else, like http://127.0.0.1:9222")?;
             let shared = cfg.daemon.as_ref().and_then(|d| d.url.clone());
             endpoint = Some(shared.unwrap_or_else(|| own.origin().ascii_serialization()));
         }
@@ -131,6 +148,7 @@ impl Service {
                 cas.insert(r.item.clone(), site::read_ca(&pem)?);
             }
         }
+        let stopping = watch::Sender::new(false);
         Ok(Service {
             cfg,
             vault,
@@ -139,7 +157,8 @@ impl Service {
             codes: odoo::Codes::default(),
             cas,
             sign_in: Mutex::default(),
-            stopping: watch::Sender::new(false),
+            handovers: Handovers::new(stopping.subscribe(), session::HOLD),
+            stopping,
             share: OnceLock::new(),
             ssh: std::sync::Mutex::default(),
             activity: std::sync::Mutex::new(Activity {
@@ -154,6 +173,12 @@ impl Service {
         self.cfg.browser.as_ref().ok_or(AgentError::NoBrowser)
     }
 
+    /// Whether `vaultwarden-mcp connect` may ask for sessions.
+    #[must_use]
+    pub fn gives_sessions(&self) -> bool {
+        self.cfg.daemon.as_ref().is_some_and(|d| d.connect)
+    }
+
     /// The address that agents know this server by.
     #[must_use]
     pub fn public_url(&self) -> Option<&str> {
@@ -164,7 +189,10 @@ impl Service {
     #[must_use]
     pub fn shared_browser(&self) -> Option<(Url, String)> {
         let url = self.public_url()?.to_owned();
-        Some((browser::endpoint(self.cfg.browser.as_ref()?)?, url))
+        Some((
+            devtools::endpoint(&self.cfg.browser.as_ref()?.cdp_endpoint)?,
+            url,
+        ))
     }
 
     fn activity(&self) -> std::sync::MutexGuard<'_, Activity> {
@@ -246,12 +274,16 @@ impl Service {
         }
     }
 
-    /// Ends a sign-in that is under way and waits until it has taken back what it had opened, but not for ever.
+    /// Ends a sign-in that is under way and all sessions that nobody has taken over yet, and waits for that, but not for ever.
     pub async fn stop(&self) {
         self.stopping.send_replace(true);
         // Whoever waits for this lock comes first, and gives up at once.
         let limit = TAKE_BACK + Duration::from_secs(1);
-        let _ = tokio::time::timeout(limit, self.sign_in.lock()).await;
+        let _ = tokio::time::timeout(limit, async {
+            let _one = self.sign_in.lock().await;
+            self.handovers.finished().await;
+        })
+        .await;
     }
 
     /// The end of the program: forgets the vault and removes the socket and all files.
@@ -303,6 +335,7 @@ impl Service {
                 Some(_) => "devtools",
             },
             "browser_endpoint": self.endpoint,
+            "gives_sessions_to_connect": self.gives_sessions(),
             "network_filter": self.cfg.confined(),
             "allowed_items": self.cfg.allow.len(),
         })
@@ -362,9 +395,30 @@ impl Service {
     /// # Errors
     /// See [`AgentError`].
     pub async fn web_login(self: &Arc<Self>, id: &str, url: Option<&str>) -> Result<Value> {
+        self.login(id, url, For::Agent).await
+    }
+
+    /// The same for `vaultwarden-mcp connect`, which gets the session with a ticket, and has to say with [`Service::settle`] that it is in
+    /// the browser. Else the session is ended.
+    ///
+    /// # Errors
+    /// See [`AgentError`].
+    pub async fn login_for_connect(self: &Arc<Self>, id: &str, url: Option<&str>) -> Result<Value> {
+        self.login(id, url, For::Connect).await
+    }
+
+    /// Keeps the session of a ticket, or ends it.
+    ///
+    /// # Errors
+    /// [`AgentError::HandoverOver`] when it has ended already.
+    pub async fn settle(&self, ticket: &str, keep: bool) -> Result<()> {
+        self.handovers.settle(ticket, keep).await
+    }
+
+    async fn login(self: &Arc<Self>, id: &str, url: Option<&str>, who: For) -> Result<Value> {
         let (_here, gone) = oneshot::channel::<()>(); // the first half goes away with the caller
         let (s, id, url) = (Arc::clone(self), id.to_owned(), url.map(str::to_owned));
-        tokio::spawn(async move { s.login_until(gone, &id, url.as_deref()).await })
+        tokio::spawn(async move { s.login_until(gone, &id, url.as_deref(), who).await })
             .await
             .unwrap_or(Err(AgentError::Stopped))
     }
@@ -374,6 +428,7 @@ impl Service {
         gone: oneshot::Receiver<()>,
         id: &str,
         url: Option<&str>,
+        who: For,
     ) -> Result<Value> {
         let mut busy = self.busy();
         let mut stopping = self.stopping.subscribe();
@@ -386,9 +441,13 @@ impl Service {
         // Lives as long as this call, and the secrets in it too.
         let guard = Guard::new();
         let r = self
-            .try_login(id, url, &guard, stop)
+            .try_login(id, url, who, &guard, stop)
             .await
-            .map(|v| guard.clean(v));
+            .map(|v| match who {
+                For::Agent => guard.clean(v),
+                // holds the session, and else only what was known before
+                For::Connect => v,
+            });
         busy.success = r.is_ok();
         // Only an id that is in the configuration is logged: anything else is text chosen by the caller.
         let known = self.cfg.rule(id).map(|r| r.item.as_str());
@@ -403,6 +462,7 @@ impl Service {
         &self,
         id: &str,
         url: Option<&str>,
+        who: For,
         guard: &Guard,
         stop: impl Future<Output = ()>,
     ) -> Result<Value> {
@@ -410,14 +470,19 @@ impl Service {
         if !rule.allows(Action::PasskeyLogin) && !rule.allows(Action::WebLogin) {
             return Err(AgentError::NotAllowed);
         }
-        self.browser()?; // no reason to open the vault
+        // no reason to open the vault
+        match who {
+            For::Agent => _ = self.browser()?,
+            For::Connect if rule.site.is_none() => return Err(AgentError::NoBrowser),
+            For::Connect => {}
+        }
         self.usable(rule)?;
         let _one = self.sign_in.lock().await;
         let mut opened = Opened::default();
         let end = tokio::select! {
             biased;
             () = stop => Err(AgentError::Stopped),
-            r = self.sign_in_with(rule, url, guard, &mut opened) => r,
+            r = self.sign_in_with(rule, url, who, guard, &mut opened) => r,
         };
         if end.is_err() {
             self.take_back(opened).await;
@@ -447,6 +512,7 @@ impl Service {
         &self,
         rule: &AllowRule,
         url: Option<&str>,
+        who: For,
         guard: &Guard,
         opened: &mut Opened,
     ) -> Result<Value> {
@@ -479,6 +545,7 @@ impl Service {
                 .sign_in_to_odoo(
                     rule,
                     &start,
+                    who,
                     odoo::Means {
                         vault: &self.vault,
                         item: &item,
@@ -552,44 +619,45 @@ impl Service {
         } else {
             ""
         };
-        json!({
-            "status": "signed_in",
-            "session_in": "devtools",
-            "target_id": tab,
-            "url": at.as_str(),
-            "browser_endpoint": self.endpoint,
-            "next": format!("The signed-in tab is open in the browser at browser_endpoint, in a private window of its own. \
-                     Continue in that tab: tabs you open yourself do not share its session. The tab closes when this MCP server stops.{token}"),
-        })
+        session::in_devtools(tab, at, self.endpoint.as_deref(), token)
     }
 
-    /// Signs in over HTTP, in this process, and puts nothing but the session cookie into the agent's browser.
+    /// Signs in over HTTP, in this process, and puts nothing but the session cookie into the agent's browser, or into the answer for
+    /// `connect`.
     async fn sign_in_to_odoo(
         &self,
         rule: &AllowRule,
         start: &Url,
+        who: For,
         with: odoo::Means<'_>,
         opened: &mut Opened,
     ) -> Result<Value> {
-        let browser = self.browser()?;
-        let limit = browser.timeout();
-        let Opened { site, tab } = opened;
+        let browser = match who {
+            For::Agent => Some(self.browser()?),
+            For::Connect => None,
+        };
+        let limit = browser.map_or(
+            Duration::from_secs(default_timeout()),
+            BrowserConfig::timeout,
+        );
+        let Opened { site: made, tab } = opened;
         let at = |p| start.join(p).map_err(|_| AgentError::BadArguments);
         let (home, quiet, renew) = (at(odoo::HOME)?, at(odoo::QUIET)?, at(odoo::SESSION)?);
         let internal = rule.internal.iter().filter_map(|i| Internal::parse(i));
         let ca = self.cas.get(&rule.item).cloned();
         let sign_in = async {
             // The browser first: without it, there is no reason to use a secret.
-            let to = match &browser.orca {
-                Some(program) => {
+            let to = match browser.map(|b| (b, &b.orca)) {
+                None => Target::Connect(self.handovers.place().await?),
+                Some((_, Some(program))) => {
                     let orca = Orca(program);
                     let label = format!("vaultwarden-mcp {}", rule.item.to_lowercase());
                     let profile = orca.profile(&label).await?;
                     Target::Orca(orca, profile, label)
                 }
-                None => Target::DevTools(browser::agent_browser(browser).await?),
+                Some((b, None)) => Target::DevTools(browser::agent_browser(b).await?),
             };
-            let site = site.insert(Site::new(start, internal.collect(), ca).await?);
+            let site = made.insert(Site::new(start, internal.collect(), ca).await?);
             self.take_use(rule)?;
             let mut login = odoo::Login { site, with };
             Ok((to, login.run().await?))
@@ -597,30 +665,26 @@ impl Service {
         let (to, session) = tokio::time::timeout(limit, sign_in)
             .await
             .unwrap_or(Err(AgentError::Timeout))?;
-        let s = site::Session {
+        let s = WebSession {
             cookie: (odoo::COOKIE, &session),
             quiet: &quiet,
             renew: &renew,
             home: &home,
         };
         // Waiting for the period of a one-time code can take most of the first limit, so this has one of its own.
+        let fine = async { Ok(()) };
         match to {
-            Target::DevTools(cdp) => browser::open(cdp, &s, limit)
+            Target::DevTools(cdp) => devtools::open(cdp, &s, limit, fine)
                 .await
                 .map(|tab| self.in_devtools(&tab, &home)),
             Target::Orca(orca, profile, label) => {
-                let page = orca.open(&profile, &s, limit, tab).await?;
-                Ok(json!({
-                    "status": "signed_in",
-                    "session_in": "orca",
-                    "page_id": page,
-                    "profile_id": profile,
-                    "profile": label,
-                    "url": home.as_str(),
-                    "next": "The signed-in tab is open in the browser of Orca, in a profile of its own. Continue in it with \
-                             `orca snapshot --page <page_id>` and the other browser commands of orca. A tab you open with `orca tab create \
-                             --profile <profile_id>` shares the session, others do not. The session stays in that profile until someone signs out.",
-                }))
+                let page = orca.open(&profile, &s, limit, tab, fine).await?;
+                Ok(session::in_orca(&page, &profile, &label, &home))
+            }
+            Target::Connect(place) => {
+                let site = made.take().ok_or(AgentError::Stopped)?;
+                let ticket = self.handovers.hold(&rule.item, site, place)?;
+                Ok(s.give(&rule.item, &ticket))
             }
         }
     }

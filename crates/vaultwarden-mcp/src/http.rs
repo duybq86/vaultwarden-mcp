@@ -21,7 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
-use crate::config::read_checked;
+use crate::file::{read_checked, token};
 use crate::service::Service;
 use crate::{cdp, mcp};
 
@@ -41,8 +41,6 @@ const CALLS_PER_SECOND: f64 = 10.0;
 const MAX_TUNNELS: usize = 16;
 const HEAD_TIME: Duration = Duration::from_secs(10);
 const BODY_TIME: Duration = Duration::from_secs(10);
-/// Shorter tokens are refused, since somebody may have made them up.
-const MIN_TOKEN: usize = 32;
 
 type Answer = Response<Full<Bytes>>;
 
@@ -57,12 +55,7 @@ impl Token {
     pub fn load(path: &Path) -> Result<Self, &'static str> {
         let raw = read_checked(path, 0o027)
             .map_err(|_| "daemon.token_file is missing, or others can read or change it")?;
-        let t = raw.trim_ascii();
-        if t.len() < MIN_TOKEN || !t.iter().all(u8::is_ascii_graphic) {
-            return Err(
-                "daemon.token_file must hold at least 32 characters without spaces, for example from: openssl rand -hex 32",
-            );
-        }
+        let t = token(&raw).ok_or("daemon.token_file must hold at least 32 characters without spaces, for example from: openssl rand -hex 32")?;
         Ok(Token(Sha256::digest(t).into()))
     }
 

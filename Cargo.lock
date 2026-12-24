@@ -2591,6 +2591,7 @@ dependencies = [
  "toml",
  "url",
  "vwclient",
+ "winacl",
  "zeroize",
  "zeroizing-alloc",
 ]
@@ -2736,6 +2737,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "winacl"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

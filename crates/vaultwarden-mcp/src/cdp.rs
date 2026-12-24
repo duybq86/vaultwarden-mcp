@@ -229,6 +229,7 @@ impl Cdp {
     }
 
     /// Speaks over the pipes of `--remote-debugging-pipe`: messages end with a zero byte.
+    #[cfg(unix)]
     #[must_use]
     pub fn over_pipe(
         mut to: tokio::net::unix::pipe::Sender,

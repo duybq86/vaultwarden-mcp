@@ -20,7 +20,7 @@ export TEST_DIR
 TEST_DIR=$(mktemp -d)
 image=${VAULTWARDEN_MCP_TEST_BUILT:-$name}
 cleanup() {
-  docker rm -f "$name-k3s" "$name-traefik" "$name-vault" "$name-mcp" >/dev/null 2>&1 || true
+  docker rm -f "$name-k3s" "$name-traefik" "$name-vault" "$name-mcp" "$name-connect" >/dev/null 2>&1 || true
   docker volume rm "$name" >/dev/null 2>&1 || true
   docker network rm "$name" >/dev/null 2>&1 || true
   [ "$image" != "$name" ] || docker image rm "$name" >/dev/null 2>&1 || true
@@ -61,7 +61,7 @@ put tls.key
 kube -n vaultwarden create secret tls vaultwarden-tls --cert=/run/tls.crt --key=/run/tls.key >/dev/null
 for f in "$manifests"/*.yaml; do
   echo "---"
-  sed "s/agent@example.com\|REPLACE_AGENT_EMAIL/$(cat "$TEST_DIR/email")/; s/00000000-0000-4000-8000-000000000001\|REPLACE_ITEM_ID/$(cat "$TEST_DIR/item")/; s/REPLACE_DIGEST/$(printf '0%.0s' {1..64})/" "$f"
+  sed "s/agent@example.com\|REPLACE_AGENT_EMAIL/$(cat "$TEST_DIR/email")/; s/00000000-0000-4000-8000-000000000001\|REPLACE_ITEM_ID/$(cat "$TEST_DIR/item")/; s/REPLACE_DIGEST/$(printf '0%.0s' {1..64})/; s/# connect = true/connect = true/" "$f"
 done >"$TEST_DIR/all.yaml"
 kube create namespace vaultwarden-mcp >/dev/null
 openssl rand -hex 32 >"$TEST_DIR/token"
@@ -98,7 +98,7 @@ docker start "$name-traefik" >/dev/null
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
 start_mcp() {
   # what the pod gets: its user, read-only, no capability, Docker's own seccomp profile, arguments of the image
-  docker run -d --name "$name-mcp" --network "$name" --add-host "$host:$(ip "$name-traefik")" --memory 512m \
+  docker run -d --name "$name-mcp" --network "$name" --add-host "$host:$(ip "$name-traefik")" --add-host site.example.test:127.0.0.1 --memory 512m \
     --user "$(get deployment '{.spec.template.spec.securityContext.runAsUser}'):$(get deployment '{.spec.template.spec.securityContext.fsGroup}')" --read-only --cap-drop ALL --security-opt no-new-privileges \
     --mount "type=volume,src=$name,dst=/etc/vaultwarden-mcp,volume-subpath=etc,readonly" \
     --mount "type=volume,src=$name,dst=/run/secrets/vaultwarden-mcp,volume-subpath=run,readonly" \
@@ -164,6 +164,22 @@ harmless "a large call" 413 -H @"$TEST_DIR/auth" -d @"$TEST_DIR/big"
 want "status after strangers" "$(call status | grep -o '"vault_unlocked":[a-z]*' | head -n1)" '"vault_unlocked":false'
 call find_items | grep -q '"name":"Fake site"' || fail "find_items: $(call find_items)"
 want "web_login" "$(call web_login "{\"item_id\":\"$(cat "$TEST_DIR/item")\"}" | grep -o '"error":"[a-z_]*"' | head -n1)" '"error":"no_browser"'
+
+echo "== connect, through Traefik"
+on=$(grep -c '^connect = true' "$TEST_DIR/files/config.toml" || true)
+method() { mcp -H @"$TEST_DIR/auth" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}"; }
+a=$(method vaultwarden-mcp/login "{\"item_id\":\"$(cat "$TEST_DIR/item")\"}")
+if [ "$on" = 1 ]; then grep -q '"error":"address_refused"' <<<"$a" || fail "login: $a"; else grep -q '"code":-32601' <<<"$a" || fail "login without connect: $a"; fi
+(umask 077; cp "$TEST_DIR/token" "$TEST_DIR/own-token")
+beside() { # connect as on the machine of a user; there is no browser at that address
+  { for t in status find_items; do echo "{\"jsonrpc\":\"2.0\",\"id\":\"$t\",\"method\":\"tools/call\",\"params\":{\"name\":\"$t\"}}"; done
+    sleep 3; } | docker run --rm -i --name "$name-connect" --network "$name" --add-host "$host:$(ip "$name-traefik")" --user "$(id -u):$(id -g)" --read-only --cap-drop ALL \
+    -v "$TEST_DIR/own-token:/token:ro" "$@" "$image" connect --server "https://$host/mcp" --token-file /token --devtools http://127.0.0.1:9222
+}
+a=$(beside -v "$TEST_DIR/ca.crt:/etc/ssl/certs/ca-certificates.crt:ro" 2>&1)
+grep -q '"name":"Fake site"' <<<"$a" && grep -q '"browser":"none"' <<<"$a" || fail "connect: $a"
+a=$(beside 2>&1) # with the authorities of the world only
+grep -q server_certificate_refused <<<"$a" && ! grep -q 'Fake site' <<<"$a" || fail "connect with a certificate nobody vouches for: $a"
 
 echo "== strangers in large numbers"
 flood() { # a file with the header of each request

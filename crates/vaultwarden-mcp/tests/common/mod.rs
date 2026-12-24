@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod keys;
+pub mod remote;
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
@@ -323,13 +324,27 @@ impl Server {
         let file = dir.path().join("config.toml");
         std::fs::write(&file, cfg).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        Self::spawn(
+            dir,
+            &["serve".as_ref(), "--config".as_ref(), file.as_os_str()],
+            env,
+        )
+        .await
+    }
+
+    /// The program with these arguments. Its files are in `dir`.
+    pub async fn spawn(
+        dir: tempfile::TempDir,
+        args: &[&std::ffi::OsStr],
+        env: &[(String, PathBuf)],
+    ) -> Self {
         // Nothing listens there: a server that obeyed these would reach nothing.
         let proxy = "http://127.0.0.1:9";
         let mut child = Command::new(env!("CARGO_BIN_EXE_vaultwarden-mcp"))
-            .args(["serve", "--config"])
-            .arg(&file)
+            .args(args)
             .env("TMPDIR", dir.path())
             .env("http_proxy", proxy)
+            .env("https_proxy", proxy)
             .env("all_proxy", proxy)
             .env_remove("no_proxy")
             .env_remove("NO_PROXY")

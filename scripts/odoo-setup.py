@@ -18,7 +18,7 @@ def user(login):
 
 user(os.environ["TEST_USER"])
 # one for each browser: Odoo takes a code once, whoever sends it
-for login in ("coded@example.test", "coded2@example.test"):
+for login in ("coded@example.test", "coded2@example.test", "coded3@example.test"):
     env.cr.execute("UPDATE res_users SET totp_secret = %s WHERE id = %s", (os.environ["TEST_SEED"], user(login).id))
 
 key = ec.generate_private_key(ec.SECP256R1())

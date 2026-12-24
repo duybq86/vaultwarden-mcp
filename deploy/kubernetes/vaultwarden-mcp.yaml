@@ -41,6 +41,9 @@ data:
     listen = "0.0.0.0:8787"
     url = "https://vault.example.com"    # <-- the address agents use, without /mcp
     token_file = "/run/secrets/vaultwarden-mcp/token"
+    # Signs in for `vaultwarden-mcp connect`, which opens the sessions in the browser on your own machine. Whoever has the token can then get the
+    # session of every item with `site` below. Without this line, nobody can sign in through this server.
+    # connect = true
     idle_lock_minutes = 15
 
     # Everything is denied unless a rule allows it.
