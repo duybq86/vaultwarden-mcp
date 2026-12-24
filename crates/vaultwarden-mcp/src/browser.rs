@@ -199,7 +199,8 @@ impl Private {
                 // which ignores the preference in `make_profile`.
                 "--disable-http2",
                 "--disable-quic",
-                "--disable-features=EnableEarlyHintsOnHttp11",
+                // Autofill would send the version of Chrome and a hash of the login form to Google, to learn how to fill it in.
+                "--disable-features=EnableEarlyHintsOnHttp11,AutofillServerCommunication",
                 "--enable-features=NoStatePrefetchHoldback",
                 "--password-store=basic",
                 "--use-mock-keychain",

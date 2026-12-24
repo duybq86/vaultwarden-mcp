@@ -231,6 +231,7 @@ log:
 | `dns-prefetch`, `preconnect` | Off; Chrome ignores them in an in-memory context |
 | Pages fetched ahead of time (speculation rules) | Off, by the preference `network_prediction_options`. A policy of the machine can override it, so the value in effect is read once at each start of the browser, and not again during the sign-in; if it is not "never", or cannot be read, the call fails with `unsafe_browser` |
 | Fetches named by an answer "103 Early Hints" | Off, by `--disable-http2`: Chrome uses such answers with HTTP/2 and HTTP/3 only. HTTP/3 is turned off as well (`--disable-quic`), but was not tested. The preference above has no effect here |
+| Questions of Chrome's own autofill to Google about a login form: the version of Chrome and a hash of the form, before anything is filled in | Off, by `--disable-features=AutofillServerCommunication`. The gate does not see them. The network log of Chrome shows none |
 | WebTransport | **Open.** Its UDP packets reached a server of another origin, also with `--disable-quic`, and we found no flag that turns it off. Closed by the network filter |
 | WebRTC to a TURN server over TCP, and the name lookup for it | **Open.** No flag or policy we found turns it off. Closed by the network filter |
 

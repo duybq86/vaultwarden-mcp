@@ -261,8 +261,14 @@ async fn world() -> World {
     let evil = Web::start(move |r| {
         l.add(&r);
         if r.path == "/" {
-            // no test sends anybody here; the headers tell who came
-            eprintln!("unexpected: {} / {:?}", r.method, r.headers);
+            // No test sends anybody here. The headers and the query tell who came; of a body only the length, since it could be a secret.
+            eprintln!(
+                "unexpected: {} /?{} with {} bytes, {:?}",
+                r.method,
+                r.query,
+                r.body.len(),
+                r.headers
+            );
         }
         html(&form("action=/take method=post", FIELDS))
     })
@@ -407,6 +413,36 @@ async fn signs_in_step_by_step_and_with_forms_that_name_no_method() {
     assert_eq!(w.log.posts(), ["POST /api", "POST /plain", "POST /plain"]);
     assert_clean("addresses the site saw", &w.log.addresses());
     s.finish().await;
+}
+
+/// What the private browser does on the network of its own accord, by its own log: it does not ask Google about the login form.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser"]
+async fn the_browser_tells_nobody_about_the_form() {
+    let w = world().await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("net.json");
+    let script = format!(
+        "exec '{}' '--log-net-log={}' \"$@\"",
+        common::browser_program().display(),
+        log.display()
+    );
+    let program = common::stand_in(dir.path(), &script);
+    let mut s = Server::start_program(
+        &w.vault,
+        &w.agent.endpoint,
+        &allow(&w.vault.ids[0]),
+        common::MASTER,
+        &program,
+        40,
+    )
+    .await;
+    w.login(&mut s, "/login").await.unwrap();
+    s.finish().await;
+    let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).into_owned();
+    let site = w.web.url.strip_prefix("http://").unwrap();
+    assert!(log.contains(site), "the log is of this browser");
+    assert!(!log.contains("content-autofill"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
