@@ -1265,13 +1265,9 @@ async fn a_rule_of_its_own_counts_before_the_one_for_all() {
     assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "rule_expired");
     w.login(&mut s, 1).await.unwrap();
     assert_eq!(w.login(&mut s, 1).await.unwrap_err(), "no_uses_left");
-    // another item has uses of its own, and another spelling of the id has none
+    // another item has uses of its own
     w.login(&mut s, 2).await.unwrap();
     assert_eq!(w.login(&mut s, 2).await.unwrap_err(), "no_uses_left");
-    let mut ask = w.vault.ask(2);
-    ask["item_id"] = json!(w.vault.ids[2].to_uppercase());
-    let r = s.tool("web_login", ask).await;
-    assert_eq!(r.unwrap_err(), "no_uses_left");
     let found = answer(&mut s, "find_items", json!({"url": w.url})).await;
     let action = |i: &Value| {
         (

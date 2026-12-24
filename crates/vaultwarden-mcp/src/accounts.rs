@@ -319,6 +319,20 @@ mod tests {
         }
     }
 
+    /// Uses are counted by the id, so another spelling must not begin a new count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_item_has_one_id_however_it_is_written() {
+        const ID: &str = "abcdef01-0000-4000-8000-00000000000a";
+        let f = Fake::start(account()).await;
+        f.add_item(&item("first"));
+        f.st().ciphers[0]["id"] = json!(ID);
+        let dir = tempfile::tempdir().unwrap();
+        let s = service(&f.srv.url, &f.acct.email, dir.path());
+        for id in [ID.to_owned(), ID.to_uppercase()] {
+            assert_eq!(choose(&s, &id).await.as_deref(), Ok(ID));
+        }
+    }
+
     /// The same with a collection of a real Vaultwarden, shared the way its administrator does it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_collection_decides_what_the_agent_can_use() {
