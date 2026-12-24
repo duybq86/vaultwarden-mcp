@@ -380,7 +380,7 @@ no tool needs them. When the client hangs up, a running sign-in is cancelled.
   loopback only. An ingress in front would work too, but leaves the way from the ingress to the pod open, unless it encrypts that again.
 - **`--vault-host`** has to be given to the daemon when it shares the agent's browser and `confine_network` is on. When it is not the host of
   `vault.url`, the daemon does not start. The examples give the daemon and `agent-browser` the same one setting.
-- **Limits.** 64 connections of callers with the token and 512 of others, 16 WebSockets to the agent's browser, 16 KB and 10 s for the head of a
+- **Limits.** 64 connections of callers with the token, 512 of others that have waited for more than a second and 4,096 in all (or half of the files the process may open), 16 WebSockets to the agent's browser, 16 KB and 10 s for the head of a
   request, 1 MB and 10 s for its body. With the token, 50 calls at once and 10 more in each second; then 429. A caller without the token is
   disconnected after the answer. Dead connections end after about two minutes.
 
@@ -397,9 +397,10 @@ can send requests. What follows from that:
   user in the web vault is of no use here.
 - **Strangers learn nothing.** Without the right token the answer is 401 without content, the same for every path, whether the token is missing or wrong. It is given before the
   body is read, does not touch the vault and does not open it.
-- **Strangers do not get in the way of a user here.** Wrong tokens are not counted and lock nobody out: with 256 random bits there is nothing to guess, and a
-  lock would be a way to shut out the user. Only calls with the right token count for the limit. A connection is closed after a refusal, and when there are too many without the token, the oldest
-  goes. A request with two `Authorization` headers is refused.
+- **Strangers have a hard time to get in the way of a user.** Wrong tokens are not counted and lock nobody out: with 256 random bits there is nothing to guess, and a
+  lock would be a way to shut out the user. Only calls with the right token count for the limit. A connection is closed after a refusal. When more than 512 have not shown the token, those
+  go that have waited for more than a second. Only when somebody opens thousands within that second, a new call of a user can be cut off as well, and has to be
+  repeated. Calls that are running are never cut off. A request with two `Authorization` headers is refused.
 - **The ingress must not count by token.** The first example did that, with a `rateLimit` of Traefik by the `Authorization` header. Traefik keeps every value it sees, up to
   1 MB each: about 1,000 requests of a stranger used up 1 GiB, and with Traefik every site behind it went away. Now the ingress remembers nothing about a caller. What a stranger can still do is what
   he can do to any site there: send much, to an ingress that has no limit for all of them together.

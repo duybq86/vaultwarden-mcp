@@ -650,9 +650,9 @@ async fn strangers_learn_nothing_and_are_in_nobodys_way() {
         &[("Host", SHARED), ("Authorization", "Bearer wrong"), kind],
         &find,
     );
-    let strangers = futures_util::stream::iter(0..1000)
+    let strangers = futures_util::stream::iter(0..3000)
         .map(|_| d.raw(&wrong))
-        .buffer_unordered(200)
+        .buffer_unordered(800)
         .map(|a| assert_eq!(a.0, 401))
         .collect::<Vec<()>>();
     let user = async {
@@ -693,6 +693,9 @@ async fn strangers_who_hold_on_are_the_ones_to_go() {
             assert!(begin.elapsed() < Duration::from_secs(2), "after {i}");
         }
     }
+    // those that have had their time go when others come
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    held.push(TcpStream::connect(&d.at).await.unwrap());
     let mut open = 0;
     for c in &mut held {
         let end = tokio::time::timeout(Duration::from_millis(5), c.read_u8()).await;

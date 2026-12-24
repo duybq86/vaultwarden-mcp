@@ -29,8 +29,11 @@ const MAX_BODY: usize = 1 << 20;
 const MAX_HEAD: usize = 16 << 10;
 /// Connections whose caller has shown the token.
 const MAX_CONNECTIONS: usize = 64;
-/// Those of all others. So many that nobody can open them all in the moment that a user needs to show the token.
+/// Those of all others. Beyond this, whoever has waited for longer than a user needs to show the token has to go.
 const MAX_STRANGERS: usize = 512;
+const TO_SHOW_IT: Duration = Duration::from_secs(1);
+/// Beyond this, or half of the files that this process may open, the oldest has to go at once.
+const MAX_WAITING: usize = 4096;
 /// Calls that may come at once, and how many are added in a second.
 const CALLS: f64 = 50.0;
 const CALLS_PER_SECOND: f64 = 10.0;
@@ -77,7 +80,8 @@ impl Token {
 /// Who is connected. A caller is a stranger until it has shown the token. When there are too many strangers, the one that has been here
 /// longest has to go. So they cannot keep a user out by holding on to connections: a user sends the token at once.
 struct Door {
-    strangers: Mutex<VecDeque<Arc<Notify>>>,
+    strangers: Mutex<VecDeque<(Instant, Arc<Notify>)>>,
+    most: usize,
     users: Arc<Semaphore>,
 }
 
@@ -91,8 +95,11 @@ struct Place {
 
 impl Door {
     fn new() -> Arc<Self> {
+        let files = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+        let files = files.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
         Arc::new(Door {
             strangers: Mutex::default(),
+            most: MAX_WAITING.min(files / 2),
             users: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         })
     }
@@ -103,11 +110,12 @@ impl Door {
             .strangers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        all.push_back(Arc::clone(&out));
-        if all.len() > MAX_STRANGERS
-            && let Some(oldest) = all.pop_front()
-        {
-            oldest.notify_one();
+        all.push_back((Instant::now(), Arc::clone(&out)));
+        let late = |(since, _): &(Instant, _)| since.elapsed() > TO_SHOW_IT;
+        while all.len() > self.most || all.len() > MAX_STRANGERS && all.front().is_some_and(late) {
+            if let Some((_, oldest)) = all.pop_front() {
+                oldest.notify_one();
+            }
         }
         drop(all);
         Arc::new(Place {
@@ -124,7 +132,7 @@ impl Place {
             .strangers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|o| !Arc::ptr_eq(o, &self.out));
+            .retain(|(_, o)| !Arc::ptr_eq(o, &self.out));
     }
 
     /// The caller has shown the token. False when there are too many users.
