@@ -46,7 +46,7 @@ transcript, MCP results, error texts or logs.
    file, run the password command, start its own copy, change the configuration, or attach a debugger to the private
    browser.
    Vaultusher turns off core dumps and, on Linux, memory reading of its own process, but that only raises the effort. A
-   real boundary needs another user, a container, or another machine (section 7).
+   stronger separation needs another user, a container, or another machine (section 7, with what each leaves open).
 2. **The session is the prize.** After a sign-in the agent holds session cookies and can do what the account can do,
    including changing the password on sites that do not ask for the old one. Give agents accounts with few rights.
 3. **The site gets the password.** Any script on the login page can read it, and the site can send it back. A copy in an
@@ -167,7 +167,7 @@ it. Anything else stays. They are removed by `serve` and before a sign-in; `chec
 
 The gate lowers the risk. **It is not a network boundary**: it stops what DevTools shows it, and Chrome has ways to the network
 that DevTools does not show. The list below holds those we know. There may be more, and a new version of Chrome can add some. The
-real boundary is the network filter outside the browser (section 7), which is on in the container and off by default on the
+filter that covers those ways is outside the browser (section 7), which is on in the container and off by default on the
 desktop. Without it, add rules only for sites whose login pages and their scripts you trust.
 
 Checking the form is not enough: a server can answer the POST with a 307 or 308 redirect, and the browser then sends the
@@ -252,9 +252,9 @@ query is refused, since it could hold a credential and agents see the endpoint.
 | Caller check | None needed | Token, `Host` and `Origin` | The same |
 | Master password from | Command (OS keyring) or private file | The same | Mounted secret file |
 | Unlocked key | Memory of the process | Memory; locked after idle time | The same |
-| Separation from the agent | None (same user) | Good when run as another user | Good: other container, no shared volume or process namespace |
+| Separation from the agent | None (same user) | By the operating system, when run as another user | By the container: no shared volume or process namespace. Not from whoever may control containers |
 | Network filter around the private browser | **Off** unless `confine_network` is set and the system allows it | The same | On |
-| Agent's browser | Local | Local | Container of the same pod, reached through Vaultusher |
+| Agent's browser | Local, network not limited | The same | Container of the same pod with a filter of its own, reached through Vaultusher |
 
 Notes:
 
@@ -273,31 +273,50 @@ no tool needs them. When the client hangs up, a running sign-in is cancelled.
 
 - **Token.** Read from `token_file`, at least 32 characters. Without it the program does not start. The hashes of the two tokens
   are compared in constant time. There is one token, so all callers share rules and `max_uses`; run one Vaultusher per agent.
-- **`Host`** must be the address it listens on, or the configured `address`. **A request with an `Origin` is refused**, whatever
+- **`Host`** must be the address it listens on, or that of the configured `url`. **A request with an `Origin` is refused**, whatever
   it says: no web page has a reason to call. Together they stop DNS rebinding.
-- It listens on `127.0.0.1` by default. Any other address needs `listen` and `address` in the configuration.
+- It listens on `127.0.0.1` by default. Any other address needs `listen` and `url` in the configuration.
 - It does not speak TLS. Over a network, the token and the traffic of the agent's browser are readable for whoever can listen in.
   Inside one Docker network or an encrypted cluster network that may be fine; anywhere else, put a TLS proxy in front.
+- **`url`** is where agents reach it. Every address in an answer starts with it: `browser_endpoint`, and the WebSocket addresses of
+  DevTools (`wss` for `https`). Clients follow these and send the token along, so with a TLS proxy it must be the `https` address. A
+  test follows them through a TLS proxy.
+- **Limits.** 64 connections, 16 WebSockets to the agent's browser, 10 s for the head of a request and 10 s for its body. A caller
+  without the token is disconnected after the answer. Dead connections end after about two minutes.
 
 ### Idle lock
 
-After `idle_lock_minutes` (default 15) without a call, the daemon forgets the vault key and the items. The next call unlocks again.
-This shortens the time in which the key is in memory. It does not help against someone who can read the master password file.
+After `idle_lock_minutes` (default 15) without a call, the daemon locks the vault. The next call unlocks again, without asking anybody.
+
+- **Wiped:** the vault key, the keys of organizations, the access and refresh tokens and the API secret are overwritten. The synced
+  items, which are kept encrypted, are freed, and the allocator overwrites what it frees. The master password is not kept after an
+  unlock in any case.
+- **Not covered:** stack and registers, swap, copies in the kernel (network buffers, file cache), keys of open TLS connections to the
+  vault, and the account's e-mail address.
+- **Not touched:** the master password file, the session tokens on the side of the vault server, and the signed-in sessions in the
+  agent's browser.
+
+So it shortens the time in which somebody who gets to read the memory finds the vault key. It is no barrier for someone who can read
+the master password file, or for a caller with the token. The tests check that the vault gets locked, not during a call, and unlocks
+again. A search through the memory was only done for the secrets of a sign-in, not for the vault key after a lock.
 
 ### Containers: who can reach what
 
-One pod for each agent, or the same with Docker Compose. The containers of a pod share the loopback interface and nothing else.
+One pod for each agent, or the same with Docker Compose. The two containers share the network of the pod, its loopback interface
+included. They share no volume and no processes. Neither of the two browsers sees that network.
 
 ```
  agent (other pod or container)
    |  HTTP with token: /mcp, and DevTools of the agent's browser
    v
- +-- pod ------------------------------------------------------+
- |  vaultusher  --127.0.0.1:9222-->  agent browser --> internet |
- |     |  pipes, and a filtering proxy                          |
- |     v                                                        |
- |  private browser: network namespace of its own, no way out   |
- +--------------------------------------------------------------+
+ +-- pod --------------------------------------------------------------+
+ |  vaultusher --127.0.0.1:9222--> agent-browser (launcher and proxy)  |
+ |     |  pipes, and a proxy            |  DevTools, and a proxy        |
+ |     v                                v                               |
+ |  private browser                  browser of the agent               |
+ |  own network, no way out          own network, no way out            |
+ |  proxy: hosts of the item         proxy: public addresses, no vault  |
+ +----------------------------------------------------------------------+
 ```
 
 **The hand-over between containers.** A browser's DevTools port has no password: who reaches it owns the browser and every session
@@ -309,19 +328,37 @@ Two other ways were left out. Opening the DevTools port to the network with a ne
 lock, and many clusters do not enforce one. Putting the agent into the pod works too, and needs nothing from us, but then the agent
 shares a loopback with the pod.
 
-| The agent must not reach | What stops it |
-|---|---|
-| The private browser | It is controlled through pipes. It has no port, and it is in a network namespace of its own |
-| Master password, token of others, vault key | Other container: no shared volume, no shared processes. The image runs without root and without capabilities |
-| The DevTools port without a token | It listens on the loopback of the pod |
-| The vault with the account of Vaultusher | It has no credentials for it. A network policy should keep it away from the vault all the same |
+| The agent must not reach | What stops it | Shown by a test |
+|---|---|---|
+| The private browser | It is controlled through pipes. It has no port, and a network of its own | No port of it answers from outside |
+| Master password, vault key, configuration | Other container: no shared volume, no shared processes. Both containers run without root and without capabilities | The agent's browser cannot open these files; privileges are read from `/proc` |
+| The DevTools port without a token | It listens on the loopback of the pod | The port is closed for the agent, and for its browser |
+| From its browser: the loopback and the address of the pod | Network namespace, and the proxy refuses these addresses | By number, by name, by a name of an attacker that leads to loopback, and with a proxy setting that says "direct" |
+| From its browser: the vault | The proxy refuses the host `--vault-host` and every address it has | By name with and without TLS, and by address |
+| From its browser: other private, link-local and special addresses | The proxy refuses them unless `--internal` lists them for that host | A second name of a listed address is refused |
 
-The agent's browser belongs to the agent. The agent can make it open any address the pod can reach, also inside the cluster. The
-sample network policy therefore lets the pod out to public addresses and the vault only.
+The test opens the same addresses in a plain browser in a second pod, where all of them answer.
+
+**The agent's browser** needs this because the agent controls it fully, and because a `NetworkPolicy` judges the pod and cannot tell its
+containers apart. `vaultusher agent-browser` starts it in the way described below for the private browser. The browser has no
+route, whatever the agent sets through DevTools. No privilege is needed beyond what its own sandbox needs. A pod of its own was the
+other choice, but then DevTools, which have no password, would have to be on the network between the pods.
+
+What stays open:
+
+- The agent can still go where its own pod may go. Keep it from the vault with a network policy of its own.
+- The agent can open every public address with this browser, which includes services of yours on public addresses. If the vault
+  shares its public address with other sites (a content delivery network), these are refused as well, and a second address of the
+  network that `--vault-host` does not resolve to is not recognised.
+- `--internal` counts more than the address of the vault. If the listed site and the vault are behind the same ingress address, the
+  proxy only refuses the name of the vault, and cannot see which name is asked for inside the connection.
+- If the name of the vault cannot be looked up, only hosts listed with `--internal` can be reached.
+- Both proxies are ordinary programs in their containers. A bug in Chrome that gives control over its main process, together with one in
+  the kernel or the proxy, would get past them.
 
 ### Network filter
 
-This is the boundary that the gate of section 6 is not. With `confine_network = true`:
+This does what the gate of section 6 cannot: it is outside of the browser. With `confine_network = true`:
 
 1. The private browser starts in a **new network namespace**. It holds a loopback interface and nothing else: no route, no name
    server. Whatever Chrome tries, with UDP, TCP or name lookups, ends there. The kernel enforces this, not Chrome.
@@ -330,6 +367,11 @@ This is the boundary that the gate of section 6 is not. With `confine_network = 
 3. The proxy lets through **host and port of the item's origins**. If a login page needs scripts from elsewhere, the operator lists those
    origins in the rule (`load_from`). They are open only until the first secret goes in; then their connections are cut before the
    secret is written. Hosts refused before that moment are logged, so that the operator can see what a page lacks.
+4. **Addresses count too.** The proxy looks a name up once, drops every address that is not public (loopback, private, link-local, those
+   of this machine and other special ranges, for IPv4 and IPv6), and connects to exactly what is left. So a name server that gives
+   another answer the next time (DNS rebinding) gains nothing. A site on a private address needs `internal = ["host=address"]` in the
+   rule, or a range; it opens these addresses for this host only.
+5. At most 128 connections are open at once.
 
 If the namespace cannot be made, Vaultusher does not start. There is no fallback.
 
@@ -339,7 +381,9 @@ filter judges host and port, not content; the gate still judges addresses. Befor
 
 **What it costs.** Making a namespace without root needs unprivileged user namespaces, exactly what Chrome's own sandbox needs.
 The default seccomp profile of Docker and Kubernetes forbids them. `deploy/seccomp.json` is the profile of Docker plus three
-calls without conditions: `clone`, `unshare` and `chroot`. The container needs no capability, no root and no privileged mode.
+calls. `clone` and `unshare` may make user, process and network namespaces, and no mount, IPC, host name, cgroup or time namespaces; a test
+tries each. `chroot` has no condition, because seccomp cannot look at a path. The kernel allows it only to a process
+with `CAP_SYS_CHROOT`, which here exists only inside a user namespace. `clone3` stays off, since seccomp cannot see its flags. The container needs no capability, no root and no privileged mode.
 The price is that a hostile process in the container can reach more kernel code, which has had bugs. The gain is that Chrome keeps
 its sandbox: without the profile it would have to run with `--no-sandbox`, and a single bug in the page renderer would then reach the
 passwords. We judge that worse. In Kubernetes the profile has to be on the node (`localhostProfile`), which takes an administrator.
