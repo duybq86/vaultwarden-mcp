@@ -50,6 +50,8 @@ function (op, rules, value) {
     );
   });
 
+  const offers = passkeys.some((e) => /\b(sign|log|use|with|continue|verify|unlock)\b/.test(label(e)));
+
   const pick = { username: user, password: passwords[0], otp: otps[0], passkey: passkeys[0] };
   const buttonOf = (e) => {
     const root = e.form || e.closest("[role=form], dialog, main, section") || document.body;
@@ -105,6 +107,7 @@ function (op, rules, value) {
       passwords: passwords.length,
       otps: otps.length,
       passkey: passkeys.length > 0,
+      offers,
       // the button that was pressed is still there: the same page still asks for the passkey
       waiting: !!globalThis.vaultusherPressed?.isConnected && usable(globalThis.vaultusherPressed),
       marked: globalThis.vaultusherMark || 0,

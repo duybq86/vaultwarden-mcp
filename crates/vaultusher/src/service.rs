@@ -163,9 +163,13 @@ impl Service {
         let agent = browser::agent_browser(&self.cfg.browser).await?;
         let ua = browser::user_agent(&agent).await;
         let private = browser::Private::launch(&self.cfg.browser, &ua).await?;
-        Gate::install(&private.cdp).await?;
-        let gate = Gate::new(&binding, guard);
+        Gate::install(&private.cdp, key.is_some()).await?;
         let page = Page::open(&private.cdp, Some(&private.context)).await?;
+        let auth = match &key {
+            Some(k) => Some(Authenticator::add(&private.cdp, &page, &binding, k).await?),
+            None => None,
+        };
+        let gate = Gate::new(&binding, guard, auth.as_ref(), &page.target);
         let login = Login {
             page: &page,
             vault: &self.vault,
@@ -174,27 +178,19 @@ impl Service {
             guard,
             gate: &gate,
         };
-        let auth = match &key {
-            Some(k) => Some((k, Authenticator::add(&private.cdp, &page).await?)),
-            None => None,
-        };
         let sign_in = async {
             match &auth {
-                Some((key, auth)) => login.run_passkey(&start, auth, key).await,
+                Some(auth) => login.run_passkey(&start, auth).await,
                 None => login.run(&start).await,
             }
         };
-        let done = tokio::select! {
+        // On any failure this returns at once. Dropping `private` kills the browser, and a key that is still in it was only
+        // ever in its memory. A command to remove the key first could take longer than the time limit.
+        tokio::select! {
             r = tokio::time::timeout(self.cfg.browser.timeout(), sign_in) =>
-                r.unwrap_or(Err(AgentError::Timeout)),
-            () = gate.run(&private.cdp) => Err(AgentError::BrowserUnavailable),
-        };
-        if let (Err(_), Some((_, auth))) = (&done, &auth) {
-            // After a signature it is already gone. A cancelled call does not get here: dropping `private` kills the
-            // browser, and the key only ever was in its memory.
-            let _ = auth.remove().await;
+                r.unwrap_or(Err(AgentError::Timeout))?,
+            () = gate.run(&private.cdp) => return Err(AgentError::BrowserUnavailable),
         }
-        done?;
         // Not the address the site ended on: it was made after the site knew the secret, and may carry it in a form
         // nobody can recognise.
         let at = start.join("/").map_err(|_| AgentError::BadArguments)?;

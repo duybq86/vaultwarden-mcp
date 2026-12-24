@@ -2,8 +2,8 @@
 //! included) until it is judged here. From the moment the first secret is written into a page, requests may only go to the
 //! origins of the item, and no address may contain a secret.
 //!
-//! WebSockets and WebRTC do not pass the gate. The private browser is started so that it cannot open WebSockets or send
-//! UDP. WebRTC over TCP stays open (docs/design.md, section 6).
+//! WebSockets, WebRTC and pages fetched ahead of time do not pass the gate. The private browser is started so that it cannot open WebSockets, send
+//! UDP or fetch ahead. WebRTC over TCP stays open (docs/design.md, section 6).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,10 +14,15 @@ use crate::cdp::Cdp;
 use crate::error::Result;
 use crate::guard::Guard;
 use crate::origin::{Binding, origin_of};
+use crate::passkey::Authenticator;
 
 pub struct Gate<'a> {
     origins: Vec<String>,
     guard: &'a Guard,
+    /// For a sign-in with a passkey.
+    key: Option<&'a Authenticator<'a>>,
+    /// The top frame of the tab of the sign-in.
+    top: &'a str,
     armed: AtomicBool,
     tripped: AtomicBool,
 }
@@ -33,10 +38,17 @@ enum Verdict {
 
 impl<'a> Gate<'a> {
     #[must_use]
-    pub fn new(binding: &Binding, guard: &'a Guard) -> Self {
+    pub fn new(
+        binding: &Binding,
+        guard: &'a Guard,
+        key: Option<&'a Authenticator<'a>>,
+        top: &'a str,
+    ) -> Self {
         Gate {
             origins: binding.origins(),
             guard,
+            key,
+            top,
             armed: AtomicBool::new(false),
             tripped: AtomicBool::new(false),
         }
@@ -72,19 +84,21 @@ impl<'a> Gate<'a> {
         }
     }
 
-    /// Makes the browser hold back all requests.
+    /// Makes the browser hold back all requests; with `answers` also the documents that come back.
     ///
     /// # Errors
     /// See [`Cdp::call`].
-    pub async fn install(cdp: &Cdp) -> Result<()> {
+    pub async fn install(cdp: &Cdp, answers: bool) -> Result<()> {
+        let mut patterns = vec![json!({"urlPattern": "*"})];
+        if answers {
+            patterns.push(
+                json!({"urlPattern": "*", "resourceType": "Document", "requestStage": "Response"}),
+            );
+        }
         // On the browser itself, not on a tab: a tab would miss popups, service workers and shared workers.
-        cdp.call(
-            None,
-            "Fetch.enable",
-            json!({"patterns": [{"urlPattern": "*"}]}),
-        )
-        .await
-        .map(|_| ())
+        cdp.call(None, "Fetch.enable", json!({"patterns": patterns}))
+            .await
+            .map(|_| ())
     }
 
     /// Judges requests until the browser is gone. When this stops running, requests stay held back.
@@ -92,18 +106,47 @@ impl<'a> Gate<'a> {
         while let Some(p) = cdp.paused().await {
             let url = p["request"]["url"].as_str().unwrap_or("");
             // a frame counts as a document too: a sign-in in progress has no reason to load a foreign one
-            let verdict = self.judge(url, p["resourceType"] == json!("Document"));
+            let document = p["resourceType"] == json!("Document");
+            let top = document && p["frameId"] == json!(self.top);
+            let answer =
+                p.get("responseStatusCode").is_some() || p.get("responseErrorReason").is_some();
+            let redirect = p["responseStatusCode"]
+                .as_u64()
+                .is_some_and(|c| (300..400).contains(&c));
+            let mut verdict = self.judge(url, document);
+            if let Some(key) = self.key
+                && verdict == Verdict::Pass
+            {
+                let to = top.then(|| Url::parse(url).ok()).flatten();
+                if key.before(to.as_ref(), !answer).await.is_err() {
+                    verdict = Verdict::Trip;
+                }
+            }
             if verdict == Verdict::Trip {
                 self.tripped.store(true, Ordering::SeqCst);
             }
             let id: &Value = &p["requestId"];
-            if verdict == Verdict::Pass {
-                cdp.post("Fetch.continueRequest", &json!({"requestId": id}));
-            } else {
+            if verdict != Verdict::Pass {
                 cdp.post(
                     "Fetch.failRequest",
                     &json!({"requestId": id, "errorReason": "BlockedByClient"}),
                 );
+            } else if let (Some(_), true, Some(h)) = (
+                self.key,
+                answer && !redirect,
+                p["responseHeaders"].as_array(),
+            ) {
+                // Only the tab itself may ask for a passkey: no frame, whatever the page allows it.
+                let mut h = h.clone();
+                let who = if top { "(self)" } else { "()" };
+                h.push(json!({"name": "Permissions-Policy",
+                    "value": format!("publickey-credentials-get={who}")}));
+                cdp.post(
+                    "Fetch.continueResponse",
+                    &json!({"requestId": id, "responseCode": p["responseStatusCode"], "responseHeaders": h}),
+                );
+            } else {
+                cdp.post("Fetch.continueRequest", &json!({"requestId": id}));
             }
         }
     }
@@ -122,7 +165,7 @@ mod tests {
         };
         let g = Guard::new();
         g.protect(b"p&ss word/1", "x");
-        let gate = Gate::new(&Binding::new(&[uri], &[]), &g);
+        let gate = Gate::new(&Binding::new(&[uri], &[]), &g, None, "");
         assert_eq!(gate.judge("https://cdn.test/x.js", false), Verdict::Pass);
         gate.arm();
         for (url, document, want) in [

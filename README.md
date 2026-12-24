@@ -10,7 +10,7 @@ The agent asks to sign in to a vault item. Vaultusher checks that the page belon
 
 - MCP server over stdio with three tools: `status`, `find_items`, `web_login`
 - Web sign-in with a password and one-time code, in a separate browser that opens no port and is not offered to the agent; only session cookies are then handed to the agent's browser, in a private window that closes when Vaultusher stops
-- Web sign-in with a passkey stored in the item, for items whose rule says `passkey_login`; the private key stays in the separate browser and is removed after one signature
+- Web sign-in with a passkey stored in the item, for items whose rule says `passkey_login`; the private key stays in the separate browser and is removed after its use
 - Everything is denied until you add a rule for an item
 - From the moment a secret is filled in, web requests of the separate browser go only to the origins stored in the item; this is not a full network sandbox (see Limits)
 

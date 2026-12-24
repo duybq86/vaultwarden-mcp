@@ -25,7 +25,7 @@ pub enum AgentError {
     )]
     UnsafeForm,
     #[error(
-        "the page tried to leave the addresses of the item during the sign-in, or to put a secret into an address; that request was stopped"
+        "the page tried to leave the addresses of the item during the sign-in, to put a secret into an address, or to use the passkey too often; it was stopped"
     )]
     RequestBlocked,
     #[error(
@@ -54,7 +54,7 @@ pub enum AgentError {
     UnsupportedPasskey,
     #[error("the page did not ask for the passkey in a way that is recognised; it was not used")]
     NoPasskeyRequest,
-    #[error("the site did not accept the passkey; it was used once")]
+    #[error("the site did not accept the passkey; it was not tried again")]
     PasskeyRejected,
     #[error("the sign-in did not finish in time")]
     Timeout,

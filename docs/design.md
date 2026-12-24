@@ -158,8 +158,9 @@ of the context is closed. So a failed or cancelled call
 and a killed Vaultusher leave no session behind, without any clean-up code that would have to run.
 
 Directories of private browsers that were left behind are recognised by name, owner, mode 0700, a marked lock file nobody
-holds, and no foreign content. One that was given up before its lock file was complete is empty but for that file; it is
-removed when it is ten minutes old. They are removed by `serve` and before a sign-in; `check` removes nothing.
+holds, and no foreign content. The mark is written under the lock, so this also covers one that was given up before the lock
+file got its final name. An empty directory with such a name is removed when it is ten minutes old, since nothing is lost with
+it. Anything else stays. They are removed by `serve` and before a sign-in; `check` removes nothing.
 
 ### Network gate
 
@@ -181,6 +182,7 @@ network log:
 |---|---|
 | WebRTC over UDP (STUN, peers) | Off, by `--webrtc-ip-handling-policy=disable_non_proxied_udp` |
 | `dns-prefetch`, `preconnect` | Off; Chrome ignores them in an in-memory context |
+| Pages fetched ahead of time (speculation rules) | Off, by the preference `network_prediction_options`. Without it they go to any host, with any address, and the gate does not see them |
 | WebRTC to a TURN server over TCP, and the name lookup for it | **Open.** No flag or policy we found turns it off |
 
 A hostile script on the login page can use the open way to send out what is typed. Closing it needs a boundary outside the
@@ -263,17 +265,18 @@ The rule of the item decides, and nothing else: `actions = ["web_login"]` uses t
 other, neither on failure nor because the page offers it, and the agent cannot choose. So for an item that holds both, the
 operator can tell from the rule what a site will get. A rule written before passkeys were supported still means the password.
 
-### Checks before the key is used
+### Who checks what
 
-These run before a browser starts:
+| Check | By | When |
+|---|---|---|
+| The relying party id is the host of an allowed address of the item, or a parent domain of one | Vaultusher | Before a browser starts (`passkey_mismatch`) |
+| The page is allowed by the rules, including "exact" and "starts with", and **its own** host is the relying party id or below it | Vaultusher | Before the key goes in, and before any document loads in the tab while it is in |
+| The relying party id is not a public suffix such as `co.uk`, and fits the origin that asks | Chrome | At each request of a page |
+| Related origins (a site lets other domains use its passkeys) | Never reached | The second check refuses such pages, although Chrome would allow them |
+| Key: PKCS#8, elliptic curve P-256, parsed as a whole; counter 0; one fitting passkey in the item | Vaultusher | Before a browser starts (`unsupported_passkey`) |
 
-- The relying party id of the passkey must be the host of an allowed address, or a parent domain of one:
-  otherwise `passkey_mismatch`. The browser checks once more, for each request, that the page may use this id; it also knows
-  the public suffixes. Passkeys that a site uses across unrelated domains (related origins) are not supported.
-- The key must be ECDSA on P-256, in the fields of the item and in the key itself, with a use counter of 0, and there must be
-  one such passkey only: otherwise `unsupported_passkey`. A counter would have to be written back to the vault, which is
-  read only here. An unreadable counter is `bad_vault_data`.
-- An item without a passkey gives `no_passkey`.
+A counter above 0 would have to be written back to the vault, which is read only here. A missing or unreadable counter is
+refused with `bad_vault_data`; the official browser extension stores a counter of 0. An item without a passkey gives `no_passkey`.
 
 `find_items` tells whether an item has a passkey (`has_passkey`), and nothing about it.
 
@@ -283,14 +286,30 @@ These run before a browser starts:
 2. If there is a passkey button, the user name is filled in where asked, and the button is pressed. If the page wants only a user
    name, that is sent. If there is neither, the page is loaded once more: a page that asks by itself did so before the key was
    there.
-3. The key goes in right before that step, and with it the network gate closes, as for a password.
-4. Chrome reports the first signature. The authenticator is then removed with the key. A page that wants a second signature, or
-   wants to create a new passkey, gets nothing.
-5. The authenticator is also removed when the sign-in fails or runs out of time. When a call is cancelled or Vaultusher is
-   killed, the private browser is killed. The key was only in its memory: a test searches the files it left behind.
+3. The key goes in right before that step, and with it the network gate closes, as for a password. It goes in only if the
+   document that was checked is still there and no other one is on its way.
+4. While the key is in, the gate holds back every document for the tab, both the request and the answer. If the address is
+   outside the rules, the key is taken out first. Then the page may load; it finds no key.
+5. After a signature, the gate holds back every request until the key and then the authenticator are removed. The key goes
+   first, and the empty authenticator stays for 20 ms: Chrome does not report a signature that ends while its authenticator is
+   being removed, and the limit below depends on the reports. So a site that has received a signature cannot get another one,
+   or create a new passkey.
+6. When the sign-in fails, runs out of time or is cancelled, or when Vaultusher is killed, the private browser is killed. The key
+   was only in its memory: a test searches the files it left behind. There is no command to remove the key in these cases,
+   since waiting for its answer could exceed the time limit. The limit counts from the first page, not from the start of the
+   browser.
 
-The signature is made with the counter 0 and marked as backed up, as Bitwarden clients do. Chrome would count up by itself. A
-site that compares counters would then refuse the next sign-in with the same passkey, also from Bitwarden.
+The authenticator belongs to the whole tab, so frames need a rule of their own: the gate adds a `Permissions-Policy` header to
+every document. It lets only the tab itself ask for a passkey, whatever the page grants its frames.
+
+### Values we assume
+
+The signature carries the counter 0, as those of Bitwarden clients do. Chrome would count up by itself. A site that compares
+counters would then refuse the next sign-in with the same passkey, also from Bitwarden.
+
+It also carries the flags "may be backed up" and "is backed up" (BE and BS). **This is an assumption**: Bitwarden synchronises its
+passkeys and declares them so, which we saw with the browser extension, but the vault does not store the flags. If a passkey was
+registered without them, for example one that was imported from elsewhere, a strict site refuses the signature.
 
 ### Why only in the private browser
 
@@ -306,9 +325,14 @@ not part of the test suite. Not tried: passkeys made by the mobile or desktop cl
 
 ### Limits
 
-- A script on the login page can ask for the one signature itself. The signature is valid only for this site and this challenge,
+- **One signature is not guaranteed.** A quick page can ask again before it sends the first signature. Chrome reports a
+  sign-in with a list of credentials twice, so Vaultusher cannot tell two reports from two signatures: up to two can be sent.
+  With more, none is sent and the call fails with `request_blocked`.
+- **Addresses are checked for documents, not for scripts.** A page inside an "exact" rule can change its shown address without
+  loading anything. Frames and pages of the same origin can call each other's functions. An "exact" rule therefore does not
+  protect against another page of the same origin that already runs code in the tab.
+- A script on the login page can ask for the signature itself. The signature is valid only for this site and this challenge,
   but whoever can send it to the site first gets the session. The gate stops that as far as it stops anything (section 6).
-- A site can ask for a signature more than once in the moment before the authenticator is removed.
 - The passkey button is found by its words ("passkey", "security key", "WebAuthn", "FIDO"), in English only.
 - Pages that ask by themselves work if they load without scripts from other origins, because the gate is closed when they are
   loaded again.
@@ -351,6 +375,7 @@ The end-to-end tests check that:
 - the password, the TOTP seed, codes and the master password appear nowhere in MCP output or logs, in any encoding the
   scrubber knows;
 - foreign origins, forms that point to one (also through `<base>`) and `get` forms are refused before anything is filled in;
+- a page fetched ahead of time does not carry a copy of the input away;
 - 307 and 308 redirects, a redirect after the sign-in, and a script that puts the password into an address are stopped. The
   attacker's server records every request and receives none; the same for a page that copies its input through fetch,
   beacon, image, WebSocket and worker;
@@ -365,14 +390,17 @@ The end-to-end tests check that:
 
 `tests/passkey.rs` does the same for passkeys, with a site that checks challenge, origin, relying party, flags, counter, user and
 signature: pages with a button, with the user name first, and that ask by themselves; keys that must be refused before a
-browser starts; a password rule on a passkey page and the reverse; a site that refuses; a site that wants more than one
-signature; a script that sends the signature elsewhere; a call that is cancelled or killed while the key is loaded; and an agent
-that looks for the key in its own browser.
+browser starts; a password rule on a passkey page and the reverse; a site that refuses; a site that wants more signatures; a
+script that sends the signature elsewhere; frames that ask; pages outside an "exact" rule, reached by a button, by a navigation
+that was already under way, ahead of time, and through a service worker; a session that does not work in the agent's browser;
+a call that runs out of time, breaks off, is cancelled or killed, each with proof that the key was loaded; and an agent that
+looks for the key in its own browser.
 
 `tests/memory.rs` searches the memory of its own process for a secret after use. The gate, the check at the moment of filling
 in, the order of the last check, the base address, the WebSocket block, the WebRTC flag, the bare environment, the binding of
 the session to the connection, its end with the last tab, the check of the relying party, the removal of the key, the gate for
-passkeys, the counter, the flags, the allocator and the killing of the browser were each removed once to see that a
+passkeys, the counter, the flags, the checks of documents, frames and service workers, the limit of signatures, the block on
+fetching ahead, the allocator and the killing of the browser were each removed once to see that a
 test fails.
 
 The leak check for MCP output uses the same encoder list as the scrubber, so an encoding unknown to both would be missed.

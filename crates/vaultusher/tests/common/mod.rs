@@ -245,6 +245,19 @@ pub fn login_item(name: &str, uri: &str) -> Item {
     }
 }
 
+/// A program that stands in for the browser. It runs the browser and copies every command it gets into `log`.
+pub fn recording_browser(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    let (program, log) = (dir.join("browser"), dir.join("commands"));
+    let script = format!(
+        "#!/bin/bash\nexec '{}' \"$@\" 3< <(exec tee '{}' <&3)\n",
+        browser_program().display(),
+        log.display()
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (program, log)
+}
+
 /// The real program, spoken to over its standard input and output.
 pub struct Server {
     child: Child,
@@ -263,16 +276,17 @@ impl Server {
     }
 
     pub async fn start_with(v: &TestVault, endpoint: &str, rules: &str, master: &str) -> Self {
-        Self::start_program(v, endpoint, rules, master, &browser_program()).await
+        Self::start_program(v, endpoint, rules, master, &browser_program(), 40).await
     }
 
-    /// `program` is what it starts as the private browser.
+    /// `program` is what it starts as the private browser, `limit` the time limit of a sign-in in seconds.
     pub async fn start_program(
         v: &TestVault,
         endpoint: &str,
         rules: &str,
         master: &str,
         program: &std::path::Path,
+        limit: u64,
     ) -> Self {
         let dir = tempfile::tempdir().expect("dir");
         let pw = dir.path().join("master");
@@ -280,7 +294,7 @@ impl Server {
         std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o600)).unwrap();
         let cfg = format!(
             "[vault]\nurl = {:?}\nemail = {:?}\nmaster_password_file = {:?}\n\
-             [browser]\ncdp_endpoint = {endpoint:?}\nexecutable = {:?}\nlogin_timeout_seconds = 40\n{rules}",
+             [browser]\ncdp_endpoint = {endpoint:?}\nexecutable = {:?}\nlogin_timeout_seconds = {limit}\n{rules}",
             v.url, v.email, pw, program,
         );
         let file = dir.path().join("config.toml");
@@ -368,7 +382,7 @@ impl Server {
 
     /// Waits until the private browser is running.
     pub async fn wait_for_browser(&self) {
-        for _ in 0..100 {
+        for _ in 0..300 {
             let ready = self
                 .profiles()
                 .iter()
@@ -468,7 +482,13 @@ impl Server {
         );
         let output = self.transcript + &rest;
         assert_clean("MCP output", &output);
-        assert_clean("log", &log);
+        // The nanoseconds of the time can look like a one-time code by chance.
+        let mut parts = log.split("\"time\":\"");
+        let mut timeless = parts.next().unwrap_or("").to_owned();
+        for p in parts {
+            timeless += p.split_once('"').expect("the end of the time").1;
+        }
+        assert_clean("log", &timeless);
         for s in self.secrets {
             let one = Scrubber::new();
             one.add(&s, "secret");

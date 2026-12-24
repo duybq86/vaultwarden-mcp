@@ -487,11 +487,10 @@ impl Client {
                     decrypt_opt(key, f.key_value.as_deref())?.unwrap_or_default(),
                 ),
                 user_handle: text(&f.user_handle)?,
-                // an unreadable counter must not pass for "does not count"
-                counter: match text(&f.counter)?.as_str() {
-                    "" => 0,
-                    n => n.parse().map_err(|_| Error::Decrypt("passkey counter"))?,
-                },
+                // missing or unreadable: nobody knows whether this key counts its uses
+                counter: text(&f.counter)?
+                    .parse()
+                    .map_err(|_| Error::Decrypt("passkey counter"))?,
                 discoverable: text(&f.discoverable)?.eq_ignore_ascii_case("true"),
             });
         }

@@ -1,12 +1,12 @@
 //! The sign-in itself: a loop that looks at the page, decides one step, and checks the address again inside the page at
-//! the moment it writes a value. The password and the code are each sent at most once, and a passkey signs once.
+//! the moment it writes a value. The password and the code are each sent at most once, and a passkey is taken away after its first use.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 use url::Url;
-use vwclient::{ItemRef, Passkey};
+use vwclient::ItemRef;
 
 use crate::cdp::Page;
 use crate::error::{AgentError, Result};
@@ -37,10 +37,19 @@ struct Seen {
     otps: u64,
     /// There is a button that starts a sign-in with a passkey.
     passkey: bool,
+    /// Its words say that it signs in, like "sign in with a passkey". "Passkeys" alone may be an entry of a menu.
+    offers: bool,
     /// That button was pressed in this document and is still there.
     waiting: bool,
     /// This document is the one the last form was sent from.
     marked: bool,
+}
+
+impl Seen {
+    /// Whether a page without a password field still looks like a login page.
+    fn asks_again(&self, url: &Url, start: &Url) -> bool {
+        self.offers || (url == start && (self.user || self.passkey))
+    }
 }
 
 pub(crate) struct Login<'a> {
@@ -63,6 +72,7 @@ async fn look(page: &Page<'_>, binding: &Binding) -> Result<Seen> {
         passwords: v["passwords"].as_u64().unwrap_or(0),
         otps: v["otps"].as_u64().unwrap_or(0),
         passkey: v["passkey"] == json!(true),
+        offers: v["offers"] == json!(true),
         waiting: v["waiting"] == json!(true),
         marked: v["marked"].as_u64().unwrap_or(0) > 0,
     })
@@ -79,7 +89,7 @@ pub(crate) async fn still_signed_out(
     let mut calm: Option<Instant> = None;
     while begin.elapsed() < LOOK {
         sleep(POLL).await;
-        let s = match look(page, binding).await {
+        let mut s = match look(page, binding).await {
             Ok(s) => s,
             Err(AgentError::BrowserCommand) => {
                 calm = None;
@@ -87,11 +97,15 @@ pub(crate) async fn still_signed_out(
             }
             Err(e) => return Err(e),
         };
-        let Some(url) = s.url.filter(|u| s.ready && u.as_str() != "about:blank") else {
+        let Some(url) = s
+            .url
+            .take()
+            .filter(|u| s.ready && u.as_str() != "about:blank")
+        else {
             calm = None;
             continue;
         };
-        if s.passwords > 0 || s.otps > 0 || !binding.at_home(&url) || (s.user && url == *start) {
+        if s.passwords > 0 || s.otps > 0 || !binding.at_home(&url) || s.asks_again(&url, start) {
             return Ok(true);
         }
         if calm.get_or_insert_with(Instant::now).elapsed() >= CALM {
@@ -186,31 +200,27 @@ impl Login<'_> {
     }
 
     /// Signs in with a passkey. The key is in the browser from the first step that can make the page ask for it until the
-    /// first signature. The password is never used.
-    pub(crate) async fn run_passkey(
-        &self,
-        start: &Url,
-        auth: &Authenticator<'_>,
-        key: &Passkey,
-    ) -> Result<()> {
+    /// first signature, and never while a page outside the rules is there. The password is never used.
+    pub(crate) async fn run_passkey(&self, start: &Url, auth: &Authenticator<'_>) -> Result<()> {
         if !self.binding.allows(start) {
             return Err(AgentError::OriginMismatch);
         }
         self.page.navigate(start.as_str()).await?;
-        let (mut loaded, mut signed, mut sent_user, mut reloaded) = (false, false, false, false);
+        let (mut signed, mut sent_user, mut reloaded) = (false, false, false);
         let mut pressed = 0;
         let mut since = Instant::now(); // of the last step
         let mut calm: Option<(Url, Instant)> = None;
         loop {
             tokio::select! {
                 () = sleep(POLL) => {}
-                () = auth.signed(), if loaded && !signed => {
+                () = auth.signed(), if !signed => {
                     auth.remove().await?;
                     signed = true;
                     since = Instant::now();
                 }
             }
             let waited = since.elapsed();
+            let moment = auth.moment().await;
             let Some((s, url)) = self.see(waited).await? else {
                 continue;
             };
@@ -220,8 +230,7 @@ impl Login<'_> {
             }
             if signed {
                 let form = s.passwords > 0 || s.otps > 0 || s.waiting;
-                let again = !s.marked && url == *start && (s.user || s.passkey);
-                if form || again {
+                if form || (!s.marked && s.asks_again(&url, start)) {
                     // a new document that asks again is a refusal; the same one gets time to react
                     if !s.marked || waited > REACT {
                         return Err(AgentError::PasskeyRejected);
@@ -242,12 +251,23 @@ impl Login<'_> {
             let press = s.passkey && !s.marked && pressed < PRESSES;
             let name = s.user && !sent_user && (press || s.passwords == 0);
             // A page that asks on its own did so before the key was there: load it once more.
-            let reload = !press && !name && !s.marked && !reloaded && waited > SETTLE;
+            let may = auth.may_ask(&url);
+            let reload = may && !press && !name && !s.marked && !reloaded && waited > SETTLE;
             if !(press || name || reload) {
                 if waited > LOOK {
                     return Err(AgentError::NoPasskeyRequest);
                 }
                 continue;
+            }
+            if may {
+                self.gate.arm();
+                if !auth.load(moment).await? {
+                    // the tab is on its way to another page
+                    if waited > LOOK {
+                        return Err(AgentError::NoPasskeyRequest);
+                    }
+                    continue;
+                }
             }
             if name {
                 match self.vault.username(self.item) {
@@ -257,11 +277,6 @@ impl Login<'_> {
                     Err(e) => return Err(e),
                 }
                 sent_user = true;
-            }
-            if !loaded {
-                self.gate.arm();
-                auth.load(key).await?;
-                loaded = true;
             }
             if press {
                 self.submit("passkey").await?;

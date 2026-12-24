@@ -1,4 +1,4 @@
-//! A small client for the Chrome DevTools protocol: commands, answers, and three events.
+//! A small client for the Chrome DevTools protocol: commands, answers, and a few events.
 //!
 //! Written for this project because messages carry secrets: nothing here logs or stores a message, and an error keeps
 //! neither the text of the browser nor the parameters.
@@ -23,17 +23,23 @@ use crate::error::{AgentError, Result};
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HTTP_ANSWER: u64 = 1 << 20;
 
-/// The network gate judges a request. Events other than the three here are dropped.
+/// The network gate judges a request. Events other than those here are dropped.
 const PAUSED: &str = "Fetch.requestPaused";
 /// A virtual authenticator signed. Its parameters hold the private key, so only the fact is passed on.
 const SIGNED: &str = "WebAuthn.credentialAsserted";
 /// A tab was closed.
 const CLOSED: &str = "Target.targetDestroyed";
 
-/// Wakes those who wait for an event. A signal that nobody waits for yet is kept.
+/// A frame got a new document.
+const COMMITTED: &str = "Page.frameNavigated";
+
+/// Counts events, and wakes those who wait for one. A signal that nobody waits for yet is kept.
 #[derive(Default)]
 struct Signals {
     signed: Notify,
+    signatures: AtomicU64,
+    /// New documents of top frames.
+    commits: AtomicU64,
     closed: Notify,
 }
 
@@ -72,7 +78,13 @@ fn deliver(
             Some(PAUSED) => {
                 let _ = events.send(v["params"].take());
             }
-            Some(SIGNED) => signals.signed.notify_one(),
+            Some(SIGNED) => {
+                signals.signatures.fetch_add(1, Ordering::SeqCst);
+                signals.signed.notify_one();
+            }
+            Some(COMMITTED) if v["params"]["frame"].get("parentId").is_none() => {
+                signals.commits.fetch_add(1, Ordering::SeqCst);
+            }
             Some(CLOSED) => signals.closed.notify_one(),
             _ => {}
         }
@@ -257,6 +269,19 @@ impl Cdp {
     /// Waits until a virtual authenticator of this browser signed something.
     pub async fn signed(&self) {
         self.signals.signed.notified().await;
+    }
+
+    /// How many signatures virtual authenticators of this browser reported. When a page names several credentials, Chrome
+    /// first tries them out, and reports that try as well.
+    #[must_use]
+    pub fn signatures(&self) -> u64 {
+        self.signals.signatures.load(Ordering::SeqCst)
+    }
+
+    /// How many documents the attached tabs have loaded.
+    #[must_use]
+    pub fn commits(&self) -> u64 {
+        self.signals.commits.load(Ordering::SeqCst)
     }
 
     /// Waits until a tab closed (after `Target.setDiscoverTargets`) or the browser is gone.
