@@ -37,21 +37,29 @@ passkey_url=$(server passkey)
 client_url=$(server client)
 share_url=$(server share)
 
+# A few suites at a time: each one starts browsers, and some tests check that an answer comes in time. The limit for a suite is
+# only there to end one that hangs.
+at_once=${VAULTWARDEN_MCP_TEST_JOBS:-3}
 run() { # name, then the command
   local n=$1
   shift
-  timeout "${VAULTWARDEN_MCP_TEST_TIMEOUT:-90}" "$@" >"$logs/$n" 2>&1 || { echo "FAILED (status $?)" >>"$logs/$n"; return 1; }
+  while [ "$(jobs -rp | wc -l)" -ge "$at_once" ]; do wait -n || true; done
+  { timeout "${VAULTWARDEN_MCP_TEST_TIMEOUT:-300}" "$@" >"$logs/$n" 2>&1 || echo "FAILED (status $?)" >>"$logs/$n"; } &
 }
 t="cargo test --quiet"
-run real-e2e env VWCLIENT_TEST_URL="$e2e_url" $t -p vaultwarden-mcp --test e2e -- --include-ignored --test-threads=4 & p1=$!
-run real-passkey env VWCLIENT_TEST_URL="$passkey_url" $t -p vaultwarden-mcp --test passkey -- --include-ignored --nocapture & p2=$!
-run real-client env VWCLIENT_TEST_URL="$client_url" $t -p vwclient --lib real & p3=$!
-run fake-e2e $t -p vaultwarden-mcp --test e2e -- --include-ignored --test-threads=4 & p4=$!
-run real-share env VWCLIENT_TEST_URL="$share_url" $t -p vaultwarden-mcp --test share -- --include-ignored & p6=$!
-run fake-share $t -p vaultwarden-mcp --test share -- --include-ignored & p7=$!
-run http $t -p vaultwarden-mcp --test http -- --include-ignored & p5=$!
+run real-e2e env VWCLIENT_TEST_URL="$e2e_url" $t -p vaultwarden-mcp --test e2e -- --include-ignored --test-threads=4
+run fake-e2e $t -p vaultwarden-mcp --test e2e -- --include-ignored --test-threads=4
+run real-passkey env VWCLIENT_TEST_URL="$passkey_url" $t -p vaultwarden-mcp --test passkey -- --include-ignored --nocapture --test-threads=4
+run real-client env VWCLIENT_TEST_URL="$client_url" $t -p vwclient --lib real
+run real-share env VWCLIENT_TEST_URL="$share_url" $t -p vaultwarden-mcp --test share -- --include-ignored --test-threads=4
+run fake-share $t -p vaultwarden-mcp --test share -- --include-ignored --test-threads=4
+run http $t -p vaultwarden-mcp --test http -- --include-ignored --test-threads=4
+wait
 status=0
-for p in $p1 $p2 $p3 $p4 $p5 $p6 $p7; do wait "$p" || status=1; done
+# every suite has to say that it passed
+for n in real-e2e fake-e2e real-passkey real-client real-share fake-share http; do
+  if grep -q '^FAILED (status' "$logs/$n" || ! grep -q '^test result: ok' "$logs/$n"; then status=1; fi
+done
 for f in "$logs"/*; do
   echo "== $(basename "$f")"
   cat "$f"
