@@ -39,7 +39,7 @@ This looks at the pod as a whole, past the proxy. Where the vault is on a privat
 
 ## The pod
 
-- [ ] It gets ready. A missing seccomp file shows in `kubectl -n vaultwarden-mcp describe pod`, a namespace that cannot be made or a wrong `vault-host`
+- [ ] It gets ready. A pod that runs but does not get ready has a daemon that does not answer; its log says why. A missing seccomp file shows in `kubectl -n vaultwarden-mcp describe pod`, a namespace that cannot be made or a wrong `vault-host`
       in `kubectl -n vaultwarden-mcp logs deploy/vaultwarden-mcp -c vaultwarden-mcp`.
 - [ ] `kubectl -n vaultwarden-mcp exec deploy/vaultwarden-mcp -c agent-browser -- grep -E 'CapEff|NoNewPrivs|Seccomp:' /proc/1/status` shows no
       capabilities (all zeros), `1` and `2`.

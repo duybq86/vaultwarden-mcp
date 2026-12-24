@@ -100,11 +100,17 @@ impl Run {
 }
 
 impl Share {
-    /// Makes the directory of this run, and removes those of runs that were killed.
+    /// Makes the directory of this run, and `base` if only that is missing, and removes those of runs that were killed.
     ///
     /// # Errors
     /// The error of the operating system.
     pub fn open(base: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        // `/run/user/...` is empty after each login
+        match std::fs::DirBuilder::new().mode(0o700).create(base) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
         DIRS.sweep(base);
         let (dir, lock) = DIRS.make(base)?;
         let handle = open_dir(CWD, dir.path())?;
@@ -305,6 +311,11 @@ mod tests {
         assert!(live_path.join("key.pem").exists());
         drop((live, next));
         assert_eq!(names(base.path()), Vec::<String>::new());
+        // the configured directory is made if it is missing, but not its parents
+        let new = base.path().join("new");
+        drop(Share::open(&new).unwrap());
+        assert_eq!(mode(&new), 0o700);
+        assert!(Share::open(&base.path().join("a/b")).is_err());
     }
 
     #[test]

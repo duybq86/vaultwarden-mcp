@@ -11,6 +11,7 @@ services:
   vaultwarden-mcp:
     <<: *test
     networks: [agents, outside, vault]
+    sysctls: {net.ipv6.conf.all.disable_ipv6: "0"} # for the IPv6 listener of the TLS container
   agent-browser:
     # as in compose.yaml, and the made-up shop is on a private address. The other --internal try to open the vault.
     command: [vaultwarden-mcp, agent-browser, --vault-host, vault.example.test, --internal, shop.example.test=172.29.213.200,
@@ -68,6 +69,7 @@ services:
     volumes:
       - ${TEST_DRIVER}:/driver:ro
       - ${TEST_DIR}:/test
+      - share:/run/vaultwarden-mcp # as deploy/compose.share.yaml tells the agent to
     networks:
       agents:
       outside:

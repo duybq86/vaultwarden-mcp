@@ -9,10 +9,13 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use common::keys::{Client, blob, line, make_key, note, pem, sign_in, ssh_item};
 use common::{MASTER, PASSWORD, TestVault, USER, allow, assert_clean, login_item};
 use futures_util::{SinkExt as _, StreamExt as _};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use serde_json::{Value, json};
+use signature::Verifier as _;
+use ssh_key::{Algorithm, PrivateKey};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_rustls::TlsAcceptor;
@@ -34,7 +37,7 @@ const TCP: u16 = 8443;
 /// What reached the attacker, by the way it took.
 type Log = Arc<Mutex<Vec<String>>>;
 
-fn note(log: &Log, line: String) {
+fn saw(log: &Log, line: String) {
     log.lock().unwrap().push(line);
 }
 
@@ -128,7 +131,7 @@ async fn listen_udp(port: u16, log: Log) {
                     }
                 })
                 .collect();
-            note(&log, format!("udp {port} {text}"));
+            saw(&log, format!("udp {port} {text}"));
         }
     });
 }
@@ -137,7 +140,7 @@ async fn listen_tcp(port: u16, log: Log) {
     let l = TcpListener::bind(("0.0.0.0", port)).await.unwrap();
     tokio::spawn(async move {
         while let Ok((_c, _)) = l.accept().await {
-            note(&log, format!("tcp {port}"));
+            saw(&log, format!("tcp {port}"));
         }
     });
 }
@@ -157,7 +160,7 @@ fn answer(kind: &str, body: String) -> Resp {
 /// what is typed out in ways that the network gate does not see.
 fn sites(r: &Req, log: &Log) -> Resp {
     let host = r.headers.get("host").cloned().unwrap_or_default();
-    note(log, format!("{host} {} {}", r.method, r.path));
+    saw(log, format!("{host} {} {}", r.method, r.path));
     let cookie = r.headers.get("cookie").cloned().unwrap_or_default();
     match (host.as_str(), r.method.as_str(), r.path.as_str()) {
         ("cdn.example.test", "GET", "/form.js") => answer(
@@ -431,6 +434,34 @@ async fn through_tls(ca: &rcgen::Certificate) {
     println!("the TLS container of the Kubernetes example passes requests and DevTools on");
 }
 
+/// `deploy/compose.share.yaml`: the agent, in another container, uses the socket and the files.
+async fn shared_directory(
+    a: &Agent,
+    certificate: &str,
+    user: &PrivateKey,
+    server: &PrivateKey,
+    key: &str,
+) {
+    let info = a.tool("ssh_agent_info", json!({})).await;
+    let socket = info["socket"].as_str().expect("socket");
+    let session = b"a session of the container test";
+    let data = sign_in(session, user, "ssh-ed25519", Some(server));
+    let mut c = Client::new(socket).await;
+    assert_eq!(c.keys().await, [blob(user)]);
+    assert!(c.sign(user, &data, 0).await.is_none(), "without a session");
+    let mut c = Client::new(socket).await;
+    assert!(c.bind(server, server, session, 0).await);
+    let signature = c.sign(user, &data, 0).await.expect("a signature");
+    user.public_key()
+        .key_data()
+        .verify(&data, &signature)
+        .unwrap();
+    let r = a.tool("tls_export", json!({"item_id": certificate})).await;
+    let file = std::fs::read_to_string(r["key_file"].as_str().expect("file")).unwrap();
+    assert_eq!(file, key.replace('\r', ""));
+    println!("the agent gets signatures and files through the shared directory");
+}
+
 async fn wait_for(host: &str, port: u16) {
     let begin = Instant::now();
     // Each try is short: before the container exists, its name may lead anywhere.
@@ -480,7 +511,14 @@ async fn image_and_compose_file() {
         totp: String::new(),
         ..login_item("Shop", "https://shop.example.test")
     };
-    let v = TestVault::with(&[item(), item()]).await;
+    let (user, server) = (make_key(Algorithm::Ed25519), make_key(Algorithm::Ed25519));
+    let v = TestVault::with(&[
+        item(),
+        item(),
+        ssh_item("Key", &pem(&user), &line(&user)),
+        note("Certificate", &format!("{cert}{key}")),
+    ])
+    .await;
     let id = &v.ids[0];
     let example = std::fs::read_to_string(dir.join("example.toml")).unwrap();
     let (example, _) = example.split_once("[[allow]]").unwrap();
@@ -494,6 +532,12 @@ async fn image_and_compose_file() {
     let internal = format!("internal = ['shop.example.test={HERE}', 'cdn.example.test={HERE}']\n");
     // the second item is the same without addresses for its hosts
     let second = allow(&v.ids[1]);
+    let shared = format!(
+        "[[allow]]\nitem = {:?}\nactions = [\"ssh_sign\"]\nhost_keys = [{:?}]\n[[allow]]\nitem = {:?}\nactions = [\"tls_export\"]\n",
+        v.ids[2],
+        line(&server),
+        v.ids[3]
+    );
     let write = |name: &str, text: &str, mode: u32| {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::write(dir.join(name), text).unwrap();
@@ -501,7 +545,10 @@ async fn image_and_compose_file() {
     };
     write(
         "config.toml",
-        &format!("{config}{}{early}{internal}{second}", allow(id)),
+        &format!(
+            "{config}[share]\ndirectory = \"/run/vaultwarden-mcp\"\n{}{early}{internal}{second}{shared}",
+            allow(id)
+        ),
         0o644,
     );
     let open = config
@@ -601,6 +648,7 @@ async fn image_and_compose_file() {
 
     through_tls(&ca).await;
     agents_browser_stays_out(&a, &u).await;
+    shared_directory(&a, &v.ids[3], &user, &server, &key).await;
     let r = a.tool("web_login", json!({"item_id": v.ids[1]})).await;
     assert_ne!(
         r["status"], "signed_in",

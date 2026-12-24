@@ -1,0 +1,27 @@
+# Only if agents need SSH keys or TLS certificates: a directory in memory that Vaultwarden MCP and the agent share, for the socket of
+# the SSH agent and for exported files. It is off unless you add this file:
+#   docker compose -f compose.yaml -f compose.share.yaml up -d
+# and put into config.toml:
+#   [share]
+#   directory = "/run/vaultwarden-mcp"
+#
+# Your agent has to mount the volume at the same path and to run as the same user (VAULTWARDEN_MCP_UID), because nobody else may open
+# what is in it:
+#   agent:
+#     user: "1000:1000"
+#     volumes: ["share:/run/vaultwarden-mcp"]
+#
+# Whoever has this volume and that user can sign in with the SSH keys at the servers listed for them while Vaultwarden MCP runs, and can
+# read exported private keys. docs/design.md, sections 9 and 10, has the limits.
+
+services:
+  vaultwarden-mcp:
+    volumes:
+      - share:/run/vaultwarden-mcp
+
+volumes:
+  share:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=16m,mode=0700,uid=${VAULTWARDEN_MCP_UID:-1000},gid=${VAULTWARDEN_MCP_GID:-1000},noexec,nosuid,nodev"

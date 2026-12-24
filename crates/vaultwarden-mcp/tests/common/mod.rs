@@ -1,6 +1,8 @@
 //! Harness of the end-to-end tests. All names, passwords and seeds here are made up.
 #![allow(dead_code)]
 
+pub mod keys;
+
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::Stdio;

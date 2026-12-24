@@ -10,19 +10,16 @@ The agent asks to sign in to a vault item. Vaultwarden MCP checks that the page 
 
 ## What works
 
-- MCP server with three tools, `status`, `find_items`, `web_login`: over stdio, or over HTTP with a token (`vaultwarden-mcp daemon`), which also locks the vault when it is idle
+- MCP server with six tools, `status`, `find_items`, `web_login`, `ssh_identities`, `ssh_agent_info`, `tls_export`: over stdio, or over HTTP with a token (`vaultwarden-mcp daemon`), which also locks the vault when it is idle
 - Container image, Docker Compose file and Kubernetes example. There, a filtering proxy is the only way out for each of the two browsers. The sign-in gets to host and port of the item, and before the secret goes in also to the hosts the rule lists. The agent's browser gets to public addresses and to private ones you list, and never to an address that the name of the vault leads to
 - Web sign-in with a password and one-time code, in a separate browser that opens no port and is not offered to the agent; only session cookies are then handed to the agent's browser, in a private window that closes when Vaultwarden MCP stops
 - Web sign-in with a passkey stored in the item, for items whose rule says `passkey_login`; the private key stays in the separate browser and is removed after its use
+- SSH keys: `ssh` and `git` sign in through an SSH agent that never gives a key away. It signs only sign-ins at servers whose keys the rule lists, and logs each one
+- TLS certificates: written to files that only the same user can read, for programs that need files. They are removed after an hour or when the program stops
 - Everything is denied until you add a rule for an item
 - From the moment a secret is filled in, Vaultwarden MCP stops the requests it sees in the separate browser that go to other origins than those stored in the item. This lowers the risk but is **not a network boundary**: some ways out are known to be open (see Limits). The network filter of the container closes the ones we know, but it cannot stop a page from sending data to the site itself
 
 Linux only so far. Tested with Vaultwarden 1.38.0 and Chrome 159.
-
-## Planned
-
-- SSH keys, used through an SSH agent
-- TLS certificates and keys, written to restricted files
 
 ## Try it
 
@@ -31,6 +28,22 @@ Linux only so far. Tested with Vaultwarden 1.38.0 and Chrome 159.
 3. Start the browser the agent will use: `google-chrome --remote-debugging-port=9222 --user-data-dir=<separate directory>`
 4. Register the MCP server, for example: `claude mcp add vaultwarden-mcp -- vaultwarden-mcp serve --config <file>`
 5. Connect the agent's browser tool to the same browser, for example Playwright MCP with `--cdp-endpoint http://127.0.0.1:9222`
+
+## SSH keys and TLS certificates
+
+Both are off until you name a directory, `[share] directory`, for the socket and the files. It should be in memory, like `/run/user/1000/vaultwarden-mcp`, and is made if it is missing.
+
+**SSH.** Store the key as an item of the type "SSH key" (Ed25519, or RSA from 2048 bits, without a passphrase). Add a rule with `actions = ["ssh_sign"]` and, in `host_keys`, the public keys of the servers it may be used at. The agent asks for `ssh_agent_info`, and then:
+
+```sh
+SSH_AUTH_SOCK=<path from ssh_agent_info> git clone git@git.example.com:team/project.git
+```
+
+It needs `ssh` from OpenSSH 8.9 or later. It does not sign commits or files, and agent forwarding does not work.
+
+**TLS.** Store everything in the notes of a **secure note**, as PEM and in this order: certificate, intermediate certificates, private key (`cat fullchain.pem privkey.pem`). Custom fields and attachments are not read. Add a rule with `actions = ["tls_export"]`. The agent calls `tls_export` and gets two paths, for example for `curl --cert <certificate_file> --key <key_file>`.
+
+In Docker, the agent needs the same directory and the same numeric user: [deploy/compose.share.yaml](deploy/compose.share.yaml). In Kubernetes this works only within one pod, and the example does not have it. [The design](docs/design.md#9-ssh-keys) has the reasons and the limits.
 
 ## Docker and Kubernetes
 
@@ -59,6 +72,8 @@ Vaultwarden MCP aims to keep secrets out of an agent's context, transcripts and 
 - **Same user:** any process of the same operating system user can get at the secrets, and so can an agent with an unrestricted shell. Running it as another user (`vaultwarden-mcp daemon`), in the container or on another machine takes these ways away. It is still no proof against bugs in Chrome, the kernel or Vaultwarden MCP itself, and an agent with rights over the container (Docker, `kubectl exec`) is not kept out.
 - **The site:** the site and every script on its login page see the password. They can send it out in ways Vaultwarden MCP does not see (WebTransport, WebRTC over TCP, name lookups, and maybe others we do not know), or put a changed copy of it into a cookie or a page the agent then sees.
 - **Passkeys:** only P-256 keys without a use counter, which is what Bitwarden clients create today. The site has to show a passkey button, ask for the user name first, or ask by itself when the page loads. Two limits to know: [frames that the page fills itself](docs/design.md#steps-of-a-passkey-sign-in) can ask for the passkey too, and [the number of signatures has no hard limit](docs/design.md#limits-of-passkeys).
+- **SSH:** whoever can open the socket can sign in at the listed servers while Vaultwarden MCP runs, as any account there that accepts the key. Use a key made for the agent, and limit it on the server.
+- **TLS files:** whoever can read an exported key file has the key, for good. An agent with a shell and the same user can. Use only certificates made for the agent, with a short life. After `kill -9` the files stay until the next start.
 - **The session:** an agent can do everything the signed-in account can do.
 
 Before you use it:
@@ -76,7 +91,7 @@ The full threat model is in [docs/design.md](docs/design.md).
 ## Tests
 
 - `cargo test --workspace`
-- `scripts/e2e.sh` runs the browser tests; it needs Docker and Chrome or Chromium
+- `scripts/e2e.sh` runs the tests with a browser, `sshd`, `git` and `curl`; it needs these, Docker, and Chrome or Chromium
 - `scripts/container.sh` builds the image and tests the Compose file; it needs Docker with Compose
 
 ## License

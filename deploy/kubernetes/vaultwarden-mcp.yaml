@@ -11,6 +11,10 @@
 #    The pod waits for it. The agent has to trust its issuer; programs that run on Node read NODE_EXTRA_CA_CERTS.
 # 5. Check that your cluster enforces NetworkPolicy. Some network plugins ignore it.
 #
+# SSH keys and TLS certificates ([share] in config.toml) are not in this example. A socket and a volume in memory work only inside one
+# pod, so the agent would have to be a container of this pod, and would share its loopback interface and network policy:
+# docs/design.md, section 10.
+#
 # Run one of these for each agent: all callers of one Vaultwarden MCP share its rules and its browser. After a change of the
 # ConfigMap or a Secret, also after a new certificate, restart the pod. docs/cluster-checklist.md says what to try first.
 #
@@ -70,6 +74,7 @@ data:
     stream {
       server {
         listen 8443 ssl;
+        listen [::]:8443 ssl; # remove it if the nodes start without IPv6 (ipv6.disable=1): nginx would not start
         ssl_certificate /run/secrets/tls/tls.crt;
         ssl_certificate_key /run/secrets/tls/tls.key;
         ssl_protocols TLSv1.2 TLSv1.3;
@@ -120,6 +125,12 @@ spec:
             - name: VAULT_HOST
               valueFrom:
                 configMapKeyRef: {name: vaultwarden-mcp, key: vault-host}
+          # The daemon listens on loopback only, where the kubelet cannot reach it. So this asks from inside. The pod is not ready
+          # while the daemon does not answer, although the TLS container in front does.
+          readinessProbe:
+            exec:
+              command: [bash, -c, "exec 3<>/dev/tcp/127.0.0.1/8787 && printf 'GET / HTTP/1.0\\r\\n\\r\\n' >&3 && read -r -t 3 answer <&3 && [[ $answer == HTTP/1* ]]"]
+            timeoutSeconds: 5
           securityContext: &locked
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

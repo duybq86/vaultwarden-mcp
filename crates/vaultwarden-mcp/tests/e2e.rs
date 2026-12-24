@@ -670,15 +670,23 @@ async fn a_browser_that_may_fetch_ahead_is_not_used() {
 
 /// Answers every request with "103 Early Hints" that name addresses of the attacker, and later with a page that ends the
 /// sign-in at once. Chrome uses such hints with HTTP/2, so the server offers it.
-async fn hinting(tcp: tokio::net::TcpStream, tls: tokio_rustls::TlsAcceptor, evil: String) {
+async fn hinting(
+    tcp: tokio::net::TcpStream,
+    tls: tokio_rustls::TlsAcceptor,
+    evil: String,
+    steps: Arc<Mutex<Vec<String>>>,
+) {
+    let step = |s: &str| steps.lock().unwrap().push(s.to_owned());
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     const PAGE: &str = "<input type=password><input type=password>";
     let link =
         format!("<{evil}/hint.js>; rel=preload; as=script, <{evil}/hint.mjs>; rel=modulepreload");
     let pause = || tokio::time::sleep(Duration::from_millis(1000));
-    let Ok(mut c) = tls.accept(tcp).await else {
-        return;
+    let mut c = match tls.accept(tcp).await {
+        Ok(c) => c,
+        Err(e) => return step(&format!("handshake: {e}")),
     };
+    step("connected");
     if c.get_ref().1.alpn_protocol() == Some(b"h2") {
         let mut c = h2::server::handshake(c).await.unwrap();
         while let Some(Ok((_, mut answer))) = c.accept().await {
@@ -695,8 +703,15 @@ async fn hinting(tcp: tokio::net::TcpStream, tls: tokio_rustls::TlsAcceptor, evi
         }
         return;
     }
-    let mut buf = [0; 4096];
-    if c.read(&mut buf).await.is_ok_and(|n| n > 0) {
+    let (mut request, mut buf) = (Vec::new(), [0; 4096]);
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        match c.read(&mut buf).await {
+            Ok(n) if n > 0 => request.extend(&buf[..n]),
+            end => return step(&format!("no request: {end:?}")),
+        }
+    }
+    {
+        step("request");
         let hints = format!("HTTP/1.1 103 Early Hints\r\nLink: {link}\r\n\r\n");
         c.write_all(hints.as_bytes()).await.unwrap();
         pause().await;
@@ -704,8 +719,11 @@ async fn hinting(tcp: tokio::net::TcpStream, tls: tokio_rustls::TlsAcceptor, evi
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
             PAGE.len()
         );
-        let _ = c.write_all(page.as_bytes()).await;
-        let _ = c.shutdown().await;
+        let sent = c.write_all(page.as_bytes()).await;
+        let closed = c.shutdown().await;
+        // Until the browser closes too: ending earlier can reset the connection and take the page away from it.
+        let end = c.read_to_end(&mut request).await;
+        step(&format!("page: {sent:?}, {closed:?}, {end:?}"));
     }
 }
 
@@ -738,9 +756,11 @@ async fn early_hints_fetch_nothing() {
         listener.local_addr().unwrap().port()
     );
     let e = evil.url.clone();
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let st = Arc::clone(&steps);
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
-            tokio::spawn(hinting(tcp, tls.clone(), e.clone()));
+            tokio::spawn(hinting(tcp, tls.clone(), e.clone(), Arc::clone(&st)));
         }
     });
 
@@ -765,7 +785,12 @@ async fn early_hints_fetch_nothing() {
     )
     .await;
     let r = s.tool("web_login", json!({"item_id": vault.ids[0]})).await;
-    assert_eq!(r.unwrap_err(), "ambiguous_form", "the page was seen");
+    assert_eq!(
+        r.unwrap_err(),
+        "ambiguous_form",
+        "the page was not seen; the server saw {:?}",
+        steps.lock().unwrap()
+    );
     assert_eq!(evil_log.lines(), Vec::<String>::new());
     s.finish().await;
 }

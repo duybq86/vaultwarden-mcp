@@ -60,4 +60,4 @@ jobs:
           echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  kubeconform.tgz" | sha256sum --check
           tar xzf kubeconform.tgz -C "$RUNNER_TEMP" kubeconform
           "$RUNNER_TEMP/kubeconform" -strict -summary deploy/kubernetes
-      - run: VAULT_HOST=vault.example.com docker compose -f deploy/compose.yaml config --quiet
+      - run: VAULT_HOST=vault.example.com docker compose -f deploy/compose.yaml -f deploy/compose.share.yaml config --quiet

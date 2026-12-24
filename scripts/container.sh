@@ -9,7 +9,7 @@ TEST_DIR=$(mktemp -d)
 export TEST_DIR VAULTWARDEN_MCP_DIR="$TEST_DIR" VAULTWARDEN_MCP_IMAGE="$name" VAULTWARDEN_MCP_SECCOMP="$PWD/deploy/seccomp.json"
 VAULTWARDEN_MCP_UID=$(id -u) VAULTWARDEN_MCP_GID=$(id -g)
 export VAULTWARDEN_MCP_UID VAULTWARDEN_MCP_GID VAULT_HOST=vault.example.test
-compose() { docker compose --progress quiet -p "$name" -f deploy/compose.yaml -f scripts/container/compose.test.yaml "$@"; }
+compose() { docker compose --progress quiet -p "$name" -f deploy/compose.yaml -f deploy/compose.share.yaml -f scripts/container/compose.test.yaml "$@"; }
 cleanup() {
   compose down -v --timeout 2 >/dev/null 2>&1 || true
   docker image rm "$name" >/dev/null 2>&1 || true
@@ -32,6 +32,8 @@ manifest=deploy/kubernetes/vaultwarden-mcp.yaml
 TLS_IMAGE=$(sed -n 's/^ *image: \(nginx:.*\)/\1/p' "$manifest")
 export TLS_IMAGE
 awk '/^  nginx.conf: \|/ {on = 1; next} on && !/^    / {exit} on {print substr($0, 5)}' "$manifest" >"$TEST_DIR/nginx.conf"
+PROBE=$(sed -n 's/^ *command: \[bash, -c, "\(.*\)"\]$/\1/p' "$manifest" | sed 's/\\\\/\\/g')
+[ -n "$PROBE" ] || fail "no probe in the manifest"
 grep -q ssl_certificate_key "$TEST_DIR/nginx.conf" || fail "no nginx.conf in the manifest"
 mkdir "$TEST_DIR/tls"
 
@@ -69,6 +71,10 @@ id=$(compose ps -q vaultwarden-mcp)
 one=$(docker exec "$id" sh -c 'grep -E "^(Uid|CapEff|CapBnd|NoNewPrivs|Seccomp):" /proc/1/status' | tr -s '\t\n' ' ')
 echo "$one"
 grep -q 'CapEff: 0000000000000000 CapBnd: 0000000000000000 NoNewPrivs: 1 Seccomp: 2' <<<"$one" || fail "privileges"
+# the readiness probe of the manifest, and the same for a port where nobody answers; and the TLS container over IPv6
+docker exec "$id" bash -c "$PROBE" || fail "the probe"
+if docker exec "$id" bash -c "${PROBE/8787/8788}" 2>/dev/null; then fail "the probe finds a daemon that is not there"; fi
+docker exec "$id" bash -c '</dev/tcp/::1/8443' || fail "no TLS over IPv6"
 docker exec "$id" unshare --user --net true || fail "no namespace"
 for n in mount uts ipc cgroup time; do
   if docker exec "$id" unshare --user "--$n" true 2>/dev/null; then fail "seccomp allows the namespace $n"; fi
@@ -83,6 +89,9 @@ echo "$logs" | grep -m1 'address not allowed' || fail "refused addresses are not
 browser=$(compose ps -q agent-browser)
 two=$(docker exec "$browser" sh -c 'grep -E "^(CapEff|CapBnd|NoNewPrivs|Seccomp):" /proc/1/status' | tr -s '\t\n' ' ')
 grep -q 'CapEff: 0000000000000000 CapBnd: 0000000000000000 NoNewPrivs: 1 Seccomp: 2' <<<"$two" || fail "privileges: $two"
+docker exec "$id" grep -q '^tmpfs /run/vaultwarden-mcp tmpfs' /proc/mounts || fail "the shared directory is not in memory"
+docker exec "$browser" sh -c '! ls -d /run/vaultwarden-mcp 2>/dev/null' || fail "the agent's browser has the shared directory"
+echo "$logs" | grep -m1 '"result":"signed"' || fail "signatures are not logged"
 compose logs agent-browser 2>&1 | grep -m1 host_refused || fail "refused hosts of the agent's browser are not logged"
 for s in $(grep -oP '(?<=const MASTER: &str = ")[^"]*' crates/vaultwarden-mcp/tests/common/mod.rs) test-token-0123456789; do
   if { echo "$logs"; docker inspect "$id"; docker history --no-trunc "$name"; } | grep -qF -- "$s"; then fail "a secret shows"; fi

@@ -1,6 +1,7 @@
 # Vaultwarden MCP design
 
-Status: sign-in with password, one-time code and passkey works and is tested with fake data, over stdio, HTTP and in a container.
+Status: sign-in with password, one-time code and passkey, the SSH agent and the TLS export work and are tested with fake data, over
+stdio, HTTP and in a container.
 No security audit has been done.
 
 Vaultwarden MCP lets an AI agent (Claude Code, Codex, Orca and others) use credentials from a Vaultwarden vault without
@@ -570,6 +571,7 @@ chosen by the caller, so it is not logged. The caller of the protocol only learn
   key of its own for the agent, and limit it on the server (deploy key, `restrict,command=...`).
 - `max_uses` starts anew with each run.
 - A listed server sees everything done in the session.
+- A client that asks for the keys opens a locked vault, as a call of a tool does.
 
 `ssh-agent-lib` was the plan and was not taken: the version that fits our crates is a release candidate, reads messages without a limit of
 their size, and writes them to a log. Three kinds of message are enough, on top of `ssh-key` for keys and signatures.
@@ -609,7 +611,7 @@ its certificate once, at its start, is not disturbed. One that reads it again ne
 ### The shared directory
 
 `[share] directory` is the one place where Vaultwarden MCP leaves something for other programs. Without this section there is none, and a rule with
-`ssh_sign` or `tls_export` is refused at start. In it, each run makes a directory of its own with a random name and mode 0700, so two runs do not meet. The tools
+`ssh_sign` or `tls_export` is refused at start. It is made with mode 0700 if it is missing. In it, each run makes a directory of its own with a random name and mode 0700, so two runs do not meet. The tools
 give the paths. At the start, directories of runs that were killed are removed, recognised as described in section 6.
 
 After it is made, the directory of the run is only used through an open handle. Somebody who can write to `directory` can put
@@ -620,8 +622,8 @@ another one in its place. That misleads the agent, but not Vaultwarden MCP.
 The directory has to be on a volume that both containers mount at the same path, and the agent has to run with the same numeric user, because of the modes.
 **This is off in the examples.** It is the first thing the two share, and it is worth it only for these two features.
 
-- **Docker Compose:** a volume on `tmpfs` between Vaultwarden MCP and the agent. The browser of the agent does not get it. The commented lines in
-  `deploy/compose.yaml` do this.
+- **Docker Compose:** a volume on `tmpfs` between Vaultwarden MCP and the agent. The browser of the agent does not get it. `deploy/compose.share.yaml`
+  does this.
 - **Kubernetes:** a socket and a volume in memory work only inside one pod. So the agent would have to be a container of the Vaultwarden MCP pod. It
   then shares the loopback interface and the network policy of that pod: it reaches the DevTools of its own browser without the token, and the vault where the
   policy lets the pod go there. It still cannot read the master password or the configuration, which are not mounted for it. The
@@ -671,15 +673,24 @@ looks for the key in its own browser.
 `tests/http.rs` starts the daemon and checks the token, `Host`, `Origin`, a missing or weak token, the idle lock, and DevTools
 passed on to a real browser. By hand, on 2026-12-24: the MCP SDK for TypeScript 1.32.3 and Playwright 1.66.1 worked with it.
 
+`tests/share.rs` checks the SSH agent and the TLS export. With messages made by hand: no binding, a wrong, forwarded or second one, servers and keys
+that are not listed, the id of another session, data that is no sign-in or a changed one, SHA-1, expired and used-up rules, messages of any
+other kind, and one log line for each. With a temporary `sshd`: `ssh` and `git` sign in with Ed25519 and RSA, not at a server that is not listed, a
+forwarded agent shows no key, and `ssh-keygen` gets no signature for a file. With a temporary server that asks for a certificate: `curl` gets in with exported
+files, and not with those of another issuer. The files have mode 0600 and go away when the rule expires, on `TERM`, `INT` and `HUP`, and after
+`kill -9` at the next start. That links are not followed and nothing is overwritten is tested in `share.rs` itself.
+
 `scripts/container.sh` builds the image and runs `deploy/compose.yaml` with a fake shop, an attacker and a throwaway Vaultwarden.
 The login page sends out what is typed through WebTransport, WebRTC over TCP and name lookups, by name and by address. With the
 filter the sign-in works and the attacker gets nothing. **A second Vaultwarden MCP without the filter signs in at the same page, and all
 three arrive.** The script also checks that a script from `load_from` loads, that Chrome's sandbox is on, that agents
 reach no other port, that a client that hangs up ends its sign-in, that the process has no capability and cannot write to its
-root file system, that no process and no profile is left, that no secret is in log, environment or image, and that nothing starts
-with Docker's own seccomp profile.
+root file system, that no process and no profile is left, that no secret is in log, environment or image, that nothing starts
+with Docker's own seccomp profile, that an agent in another container gets a signature and an exported file through the shared volume, which
+the agent's browser does not have, and the readiness probe and the IPv6 listener of the Kubernetes example.
 
-Not tested: a real cluster (the manifest is only checked against the schemas), arm64 (the image is for amd64), and user
+Not tested: SSH keys and notes made by a real Bitwarden client (the tests store them in the format of the API), other SSH servers than
+OpenSSH 9.6, the hour after which files are removed (only an earlier end by the rule), a real cluster (the manifest is only checked against the schemas), arm64 (the image is for amd64), and user
 namespaces on desktop systems.
 
 `tests/memory.rs` searches the memory of its own process for a secret after use. The gate, the check at the moment of filling
@@ -698,5 +709,5 @@ The leak check for MCP output uses the same encoder list as the scrubber, so an 
    license checks. Next: a try on a real cluster; codes split over several boxes; login forms in frames.
    Also to do: more tests of response headers, links and popups as ways past the gate; a
    directory whose `lock.new` has no mark, because the process was killed between making and marking the file, is never removed.
-3. SSH agent; TLS files; attachments; approval by a person for chosen items.
+3. **Done:** SSH agent; TLS files. Next: attachments; approval by a person for chosen items.
 4. HTTP API and command line; Windows and macOS builds; outside security review before a stable release.

@@ -36,12 +36,19 @@ cdp_endpoint = "http://127.0.0.1:9222"
 # url = "https://vaultwarden-mcp.example.com"
 # idle_lock_minutes = 15
 
+# Only for the actions ssh_sign and tls_export: where the socket of the SSH agent and exported files go, on a file system in
+# memory if possible. It is made if it is missing. Each run makes a private directory of its own in it.
+# [share]
+# directory = "/run/user/1000/vaultwarden-mcp"
+
 # Everything is denied unless a rule allows it. The id is in the address of the item in the web vault.
 [[allow]]
 item = "00000000-0000-4000-8000-000000000001"
-# How web_login signs in with this item. Exactly one of:
-#   "web_login"      password, and the one-time code if the site asks
-#   "passkey_login"  the passkey stored in the item; the password is never used
+# What may be done with this item. Exactly one of:
+#   "web_login"      sign in to its web site with the password, and the one-time code if the site asks
+#   "passkey_login"  sign in with the passkey stored in the item; the password is never used
+#   "ssh_sign"       sign in to the servers in host_keys with the SSH key in the item
+#   "tls_export"     write the certificate and private key in the notes of the item to files. Who can read the files has the key
 actions = ["web_login"]
 # Optional: keep only some of the addresses stored in the item.
 # origins = ["https://login.example.com"]
@@ -50,4 +57,15 @@ actions = ["web_login"]
 # Optional, only with confine_network: hosts on private addresses, which are refused otherwise.
 # internal = ["intranet.example.com=10.1.2.3"]    # port 443; else intranet.example.com:8443=, and a range: =10.1.2.0/24
 # expires = "2027-06-30T00:00:00Z"
-# max_uses = 20    # per run of the server
+# max_uses = 20    # per run of the server; for ssh_sign, each signature
+
+# [[allow]]
+# item = "00000000-0000-4000-8000-000000000002"    # an item of the type "SSH key"
+# actions = ["ssh_sign"]
+# # The public keys of the servers, all kinds that ssh may be shown. Take them from a known_hosts file that you trust; ssh-keyscan shows
+# # what the network says, so compare it with what the operator of the server publishes.
+# host_keys = ["ssh-ed25519 AAAA... git.example.com"]
+
+# [[allow]]
+# item = "00000000-0000-4000-8000-000000000003"    # a secure note: certificate, chain and key as PEM in its notes
+# actions = ["tls_export"]
