@@ -296,7 +296,8 @@ Rules for the requests:
 - The passkey is signed in this process, for the relying party of the key and the origin of the item only, with the same flags and the
   counter 0 as in section 8. The key never leaves it.
 
-**DevTools.** As above: a new window of its own that ends with Vaultwarden MCP. The cookie is `HttpOnly`, for this host only, and `Secure` on https.
+**DevTools.** As above: a new window of its own that ends with Vaultwarden MCP. The cookie is `HttpOnly`, for this host only. As with Orca below, the tab asks Odoo who is signed in
+before it goes on, and the answer sets the cookie again the way Odoo does it: with `HttpOnly`, without `Secure`.
 
 **Orca** (`browser.orca`). The browser that is built into Orca has no DevTools port, so the `orca` program is used. Two things pull in opposite
 directions there: `orca cookie set` keeps `HttpOnly`, but takes the value on its command line, which every user of the machine can read; `cookies

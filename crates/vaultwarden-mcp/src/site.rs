@@ -7,6 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use reqwest::Method;
 use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderValue, LOCATION, SET_COOKIE};
+use serde_json::json;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -23,6 +24,39 @@ const MAX_COOKIE: usize = 4096;
 struct Cookie {
     name: String,
     value: Zeroizing<String>,
+}
+
+/// A session that was made here, for a browser.
+pub struct Session<'a> {
+    /// Name and value of the session cookie. Both are plain: letters, digits, `-` and `_`.
+    pub cookie: (&'a str, &'a str),
+    /// A page of the site without scripts.
+    pub quiet: &'a Url,
+    /// An address of the site that takes an empty JSON-RPC call, tells who is signed in as `result.uid`, and sets the cookie again.
+    pub renew: &'a Url,
+    /// Where the tab goes then.
+    pub home: &'a Url,
+}
+
+/// What [`Session::question`] gives when the session works and no script can read its cookie.
+pub const GOOD: &str = "ok";
+
+impl Session<'_> {
+    /// A function, to be run on the page `quiet` in the browser that got the cookie. It asks the site who is signed in. The answer is a fixed
+    /// word.
+    #[must_use]
+    pub fn question(&self) -> String {
+        format!(
+            "async()=>{{if(location.href!=={})return 'elsewhere';\
+             const r=await fetch({},{{method:'POST',headers:{{'Content-Type':'application/json'}},\
+             body:'{{\"jsonrpc\":\"2.0\",\"method\":\"call\",\"params\":{{}}}}'}});const j=await r.json();\
+             if(!(j.result&&j.result.uid))return 'signed out';\
+             return document.cookie.split('; ').some(c=>c.startsWith({}))?'readable':'{GOOD}'}}",
+            json!(self.quiet.as_str()),
+            json!(self.renew.path()),
+            json!(format!("{}=", self.cookie.0)),
+        )
+    }
 }
 
 /// A client that speaks to one origin only and keeps its cookies. Each request has a connection of its own and is sent once:

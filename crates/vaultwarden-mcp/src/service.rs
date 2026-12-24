@@ -21,7 +21,7 @@ use crate::gate::Gate;
 use crate::guard::Guard;
 use crate::login::Login;
 use crate::odoo;
-use crate::orca::{self, Orca};
+use crate::orca::Orca;
 use crate::origin::Binding;
 use crate::passkey::{self, Authenticator};
 use crate::share::{self, Share};
@@ -488,23 +488,17 @@ impl Service {
         let session = tokio::time::timeout(self.cfg.browser.timeout(), login.run())
             .await
             .unwrap_or(Err(AgentError::Timeout))?;
+        let s = site::Session {
+            cookie: (odoo::COOKIE, &session),
+            quiet: &quiet,
+            renew: &renew,
+            home: &home,
+        };
         let end = match to {
-            Target::DevTools(cdp) => {
-                let cookie = json!({
-                    "name": odoo::COOKIE, "value": *session, "url": start.join("/").map_err(|_| AgentError::BadArguments)?.as_str(),
-                    "path": "/", "secure": start.scheme() == "https", "httpOnly": true, "sameSite": "Lax",
-                });
-                browser::open(vec![cookie], cdp, &home, &at("/web/login")?, binding)
-                    .await
-                    .map(|tab| self.opened(&tab, &home))
-            }
+            Target::DevTools(cdp) => browser::open(cdp, &s)
+                .await
+                .map(|tab| self.opened(&tab, &home)),
             Target::Orca(orca, profile, label) => {
-                let s = orca::Session {
-                    cookie: (odoo::COOKIE, &session),
-                    quiet: &quiet,
-                    renew: &renew,
-                    home: &home,
-                };
                 orca.open(&profile, &s).await.map(|tab| json!({
                     "status": "signed_in",
                     "session_in": "orca",

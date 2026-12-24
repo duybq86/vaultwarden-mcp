@@ -17,6 +17,7 @@ use crate::guard::Guard;
 use crate::login::still_signed_out;
 use crate::origin::Binding;
 use crate::owndir::Kind;
+use crate::site::{GOOD, Session};
 
 /// Checks the configured endpoint. The connection is not encrypted and carries sessions, so it must be a loopback address,
 /// written as a number: a name could resolve to another machine. Nothing but host and port is accepted, since agents get to
@@ -404,27 +405,7 @@ pub async fn hand_over(
             json!({"browserContextId": private.context}),
         )
         .await?;
-    open(
-        session_cookies(&all, binding, guard),
-        to,
-        at,
-        start,
-        binding,
-    )
-    .await
-}
-
-/// Puts these cookies into the agent's browser, with everything that [`hand_over`] promises.
-///
-/// # Errors
-/// See [`hand_over`].
-pub async fn open(
-    cookies: Vec<Value>,
-    to: Cdp,
-    at: &Url,
-    start: &Url,
-    binding: &Binding,
-) -> Result<String> {
+    let cookies = session_cookies(&all, binding, guard);
     if cookies.is_empty() {
         return Err(AgentError::SessionNotTransferred);
     }
@@ -440,6 +421,35 @@ pub async fn open(
     if still_signed_out(&page, binding, start).await? {
         return Err(AgentError::SessionNotTransferred);
     }
+    page.detach().await;
+    let target = page.target;
+    tokio::spawn(keep(to, context));
+    Ok(target)
+}
+
+/// Opens a session that was made without a browser. The same as [`hand_over`] otherwise, but the site itself is asked whether the
+/// session works.
+///
+/// # Errors
+/// See [`hand_over`].
+pub async fn open(to: Cdp, s: &Session<'_>) -> Result<String> {
+    let (name, value) = s.cookie;
+    let cookie = json!({"name": name, "value": value, "url": s.quiet.as_str(), "path": "/",
+        "secure": s.quiet.scheme() == "https", "httpOnly": true, "sameSite": "Lax"});
+    let context = new_context(&to).await?;
+    to.call(
+        None,
+        "Storage.setCookies",
+        json!({"cookies": [cookie], "browserContextId": context}),
+    )
+    .await?;
+    let page = Page::open(&to, Some(&context)).await?;
+    page.navigate(s.quiet.as_str()).await?;
+    if page.run(&s.question(), &[]).await? != GOOD {
+        return Err(AgentError::SessionNotTransferred);
+    }
+    // The session works. How long the site takes to show its first page does not matter.
+    let _ = page.navigate(s.home.as_str()).await;
     page.detach().await;
     let target = page.target;
     tokio::spawn(keep(to, context));

@@ -17,21 +17,10 @@ use tokio::process::Command;
 use url::Url;
 
 use crate::error::{AgentError, Result};
+use crate::site::Session;
 
 const COMMAND: Duration = Duration::from_secs(30);
 const MAX_OUTPUT: u64 = 4 << 20;
-
-/// What goes where.
-pub struct Session<'a> {
-    /// Name and value of the session cookie. Both are plain: letters, digits, `-` and `_`.
-    pub cookie: (&'a str, &'a str),
-    /// A page of the site without scripts.
-    pub quiet: &'a Url,
-    /// An address of the site that takes an empty JSON-RPC call, tells who is signed in as `result.uid`, and sets the cookie again.
-    pub renew: &'a Url,
-    /// Where the tab goes then.
-    pub home: &'a Url,
-}
 
 /// The `orca` program.
 pub struct Orca<'a>(pub &'a Path);
@@ -178,22 +167,17 @@ impl Orca<'_> {
             self.run(&["exec", "--page", page, "--command", &command])
                 .await?;
         } // the file is gone
-        let script = format!(
-            "(async()=>{{const r=await fetch({},{{method:'POST',headers:{{'Content-Type':'application/json'}},\
-             body:'{{\"jsonrpc\":\"2.0\",\"method\":\"call\",\"params\":{{}}}}'}});const j=await r.json();\
-             return [!!(j.result&&j.result.uid),document.cookie.split('; ').some(c=>c.startsWith({}))].join()}})()",
-            json!(s.renew.path()),
-            json!(format!("{name}="))
-        );
+        let ask = format!("({})()", s.question());
         let r = self
-            .run(&["eval", "--page", page, "--expression", &script])
+            .run(&["eval", "--page", page, "--expression", &ask])
             .await?;
-        // signed in, and no script can read the cookie any more
-        if r["result"] != "true,false" {
+        if r["result"] != crate::site::GOOD {
             return Err(AgentError::SessionNotTransferred);
         }
-        self.run(&["goto", "--page", page, "--url", s.home.as_str()])
-            .await?;
+        // The session works. How long the site takes to show its first page does not matter.
+        let _ = self
+            .run(&["goto", "--page", page, "--url", s.home.as_str()])
+            .await;
         Ok(())
     }
 

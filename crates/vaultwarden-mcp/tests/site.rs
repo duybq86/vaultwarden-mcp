@@ -150,7 +150,7 @@ case "$*" in
   "tab profile list"*) ok '{{"profiles":[{{"id":"default","scope":"default","label":"Default"}}]}}';;
   "tab profile create"*) ok '{{"profile":{{"id":"p-1","scope":"isolated"}}}}';;
   *--headless*|"tab create"*) echo "$*" | sed 's/.*--url \([^ ]*\).*/\1/' >'{dir}/url'; ok '{{"browserPageId":"t-1"}}';;
-  *location.href*) ok "{{\"result\":\"$(cat '{dir}/url')\"}}";;
+  *"--expression location.href "*) ok "{{\"result\":\"$(cat '{dir}/url')\"}}";;
   *"cookies set --curl"*) f=$(echo "$*" | sed 's/.*--curl \([^ ]*\).*/\1/'); echo "FILE $(stat -c %a "$f") $(cat "$f")" >&9; ok '{{"set":true}}';;
   eval*) ok '{{"result":"{answer}"}}';;
   *) ok '{{}}';;
@@ -258,7 +258,7 @@ impl World {
             "web_login"
         };
         let rules = rule(&self.vault.ids[item], action, "");
-        self.server_with("true,false", &rules).await
+        self.server_with("ok", &rules).await
     }
     async fn login(&self, s: &mut Server, item: usize) -> Result<Value, String> {
         s.tool("web_login", json!({"item_id": self.vault.ids[item]}))
@@ -500,7 +500,7 @@ async fn a_session_that_is_none_opens_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_that_orca_does_not_keep_safe_is_taken_back() {
     // signed out, or a script can still read the cookie
-    for answer in ["false,false", "true,true"] {
+    for answer in ["signed out", "readable"] {
         let w = world("").await;
         let rules = rule(&w.vault.ids[0], "web_login", "");
         let mut s = w.server_with(answer, &rules).await;
@@ -524,10 +524,7 @@ async fn a_session_that_orca_does_not_keep_safe_is_taken_back() {
 async fn rules_still_count_and_private_addresses_are_closed() {
     let w = world("refuse").await;
     let mut s = w
-        .server_with(
-            "true,false",
-            &rule(&w.vault.ids[0], "web_login", "max_uses = 1"),
-        )
+        .server_with("ok", &rule(&w.vault.ids[0], "web_login", "max_uses = 1"))
         .await;
     assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "password_rejected");
     assert_eq!(w.login(&mut s, 0).await.unwrap_err(), "no_uses_left");
@@ -588,7 +585,7 @@ async fn the_certificate_has_to_be_vouched_for() {
             format!("ca_file = {f:?}")
         });
         let mut s = w
-            .server_with("true,false", &rule(&w.vault.ids[0], "web_login", &more))
+            .server_with("ok", &rule(&w.vault.ids[0], "web_login", &more))
             .await;
         let r = w.login(&mut s, 0).await;
         let keys = s.config_file().with_file_name("tls-keys");

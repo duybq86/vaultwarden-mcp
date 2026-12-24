@@ -62,4 +62,4 @@ if [ "${1:-}" = keep ]; then
   exit
 fi
 VAULTWARDEN_MCP_TEST_ODOO_SERVERS="$work/servers" timeout 300 \
-  cargo test --quiet -p vaultwarden-mcp --test odoo -- --include-ignored --test-threads=4
+  cargo test --quiet -p vaultwarden-mcp --test odoo -- --include-ignored --nocapture --test-threads=4

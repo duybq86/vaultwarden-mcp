@@ -424,6 +424,7 @@ impl<'a> Page<'a> {
                     "executionContextId": w["executionContextId"],
                     "arguments": args,
                     "returnByValue": true,
+                    "awaitPromise": true,
                 }),
             )
             .await?;

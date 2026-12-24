@@ -119,7 +119,8 @@ impl AgentBrowser {
             .await
             .expect("tab");
         let s = s["sessionId"].as_str().unwrap().to_owned();
-        for _ in 0..50 {
+        // a new Odoo makes its scripts and styles when the first page is opened
+        for _ in 0..400 {
             let r = self
                 .cdp
                 .call(
