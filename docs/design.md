@@ -75,14 +75,14 @@ Licenses were read in the repositories on 2026-12-23.
 |---|---|---|---|
 | jonasasx/VaultwardenMCPBroker | MIT OR Apache-2.0 | Crate `vwclient` (login, KDF, sync, decryption, TOTP, test kit) and the scrubber, as code | Small, no unsafe code, good tests. Its own tests pass here, and its live tests pass against Vaultwarden 1.38.0 |
 | same | same | Not taken: daemon, approval window, placeholders, `exec`, MCP wrapping | Built around Windows and around HTTP requests, not browser sign-in. Placeholders for `exec` give an agent many ways to print a value |
-| doy/rbw | MIT | Nothing yet; its SSH agent is the model for phase 3 | Uses `ssh-agent-lib`, which we can use directly |
+| doy/rbw | MIT | Nothing | Its SSH agent was looked at as a model; ours is limited to listed servers (section 9) |
 | icoretech/warden-mcp | MIT | Ideas: tests against a real Vaultwarden container, layout of the threat model | TypeScript around `bw`; can reveal values |
 | metodex-tech/vaultwarden-mcp | MIT | Ideas: deny by default, `max_uses`, `expires` | TypeScript around `bw` |
 | bitwarden/agent-access | Apache-2.0 | Nothing | Early preview. It hands a credential to the remote side, which is what we avoid. Worth another look as a source for single items |
 | bitwarden/clients, vaultwarden, Bitwarden SDK | GPL / AGPL / SDK license | No code; read to learn data formats | License. Two test vectors that upstream had taken from the SDK were replaced by our own |
 
 Written new: page binding, policy, DevTools client, network gate, private browser and hand-over, sign-in logic, MCP
-server, passkey conversion.
+server, passkey conversion, SSH agent, TLS export.
 
 Two parts are small on purpose instead of using a library. The DevTools client (`cdp.rs`) carries passwords, and general
 libraries log or keep messages. The MCP layer (`mcp.rs`) needs four methods, and one exit for all output is easier to
@@ -95,8 +95,9 @@ check. HTTP needed only one more file (`http.rs`), so the official Rust MCP SDK 
 | `status` | 1 | Version, locked or not, browser endpoint, number of rules |
 | `find_items(query?)` | 1 | Id, name, origins, which sign-in methods exist. Only items with a rule |
 | `web_login(item_id, url?)`, with password or passkey | 1, 2 | `signed_in`, tab id, root address of the site, browser endpoint |
-| `ssh_identities`, `ssh_agent_info` | 3 | Public keys and the socket path |
-| `tls_export(item_id)` | 3 | Paths of the written files, never their content |
+| `ssh_identities` | 3 | Item id, public key and fingerprint of each key with a rule, or a code why it cannot be used |
+| `ssh_agent_info` | 3 | The path of the socket |
+| `tls_export(item_id)` | 3 | Paths of the written files and when they are removed, never their content |
 
 Rules for every tool:
 
@@ -104,13 +105,15 @@ Rules for every tool:
 - **Arguments are never echoed.** Scrubbing an echoed argument would tell the caller whether a guess equals a secret.
 - An item without a rule gives the same answer as an item that does not exist.
 - User names are not returned, but they are not treated as secret: the agent can see them on the page.
+- An item with a rule for one action gives `not_allowed` for every other.
 - Only items with a rule are decrypted, and without any rule the vault is not opened at all.
 
 ## 5. Policy
 
 One TOML file, read at start (`config.example.toml`). It must belong to the user or root, and nobody else may be able to
 change it. The file is opened once and the open file is checked, so it cannot be swapped in between. It refuses unknown fields, so a misspelt rule is an error and not a
-silent gap. A rule names one item id, how to sign in (`web_login` or `passkey_login`, section 8), and optionally `origins`, `expires` and `max_uses` (default 20 per run).
+silent gap. A rule names one item id, exactly one action, and optionally `expires` and `max_uses` (default 20 per run). The actions are `web_login` and
+`passkey_login` (section 8), `ssh_sign` (section 9) and `tls_export` (section 10). Settings that belong to another action are refused.
 A restart resets the count, so `max_uses` limits runaway loops and is not a hard quota.
 
 Page binding (`origin.rs`):
@@ -252,6 +255,7 @@ query is refused, since it could hold a credential and agents see the endpoint.
 | Caller check | None needed | Token, `Host` and `Origin` | The same |
 | Master password from | Command (OS keyring) or private file | The same | Mounted secret file |
 | Unlocked key | Memory of the process | Memory; locked after idle time | The same |
+| SSH agent and TLS files | Off unless `[share]` is set | The same; they need the same user as the agent | Off; need a shared volume (section 10) |
 | Separation from the agent | None (same user) | By the operating system, when run as another user | By the container: no shared volume or process namespace. Not from whoever may control containers |
 | Network filter around the private browser | **Off** unless `confine_network` is set and the system allows it | The same | On |
 | Agent's browser | Local, network not limited | The same | Container of the same pod with a filter of its own, reached through Vaultwarden MCP |
@@ -514,20 +518,114 @@ not part of the test suite. Not tried: passkeys made by the mobile or desktop cl
   of the login page.
 - Keys of other kinds, such as ML-DSA, are refused.
 
-## 9. SSH keys (phase 3)
+## 9. SSH keys
 
-An SSH agent on a Unix socket (mode 0600) offers only keys that have a rule. The private key stays in the process; the
-agent program gets signatures. Plan: `ssh-agent-lib`, a use count, an audit line for each signature, and support for the
-OpenSSH `session-bind` extension to limit a key to known hosts. Limit: whoever can reach the socket can sign with the key
-while it is offered.
+Vaultwarden MCP is an SSH agent for `ssh`, `git` and other programs of OpenSSH. They ask it for signatures over a Unix socket. The
+private key stays in the process, and no message of the protocol that would hand it out is supported.
 
-## 10. TLS certificates (phase 3)
+### Rule
 
-Certificate and key are written to files because servers and tools expect files. Files are created with mode 0600 in a
-directory named in the rule, never at a path chosen by the agent, without following symbolic links, and replaced
-atomically. Where possible the directory is on `tmpfs`. The tool returns paths only. Limit: an agent with a shell and the
-same user can read the file, so the target directory should belong to the service user. Keys stored as attachments need
-attachment support in the client.
+```toml
+[share]
+directory = "/run/user/1000/vaultwarden-mcp"
+
+[[allow]]
+item = "..."
+actions = ["ssh_sign"]
+host_keys = ["ssh-ed25519 AAAA... git.example.com"]
+```
+
+- `ssh_sign` needs `host_keys`, the public keys of the servers the key may be used at. There is no way to leave them out: a rule
+  without them is refused at start. `expires` and `max_uses` work as for a sign-in; **each signature is one use**, and a refused
+  request is none.
+- The socket exists only when a rule says `ssh_sign`.
+
+### Which keys
+
+Items of the type "SSH key": the private key in OpenSSH format, without a passphrase, Ed25519 or RSA with 2048 to 8192 bits. Others
+(ECDSA, DSA, security keys, certificates) are listed with the code `unsupported_ssh_key` and never used. The public key is worked out from the private
+one; the copy in the item is not trusted. RSA signs with SHA-256 or SHA-512, and a request for SHA-1 is refused.
+
+### What is signed
+
+The agent signs one thing only: the sign-in of an SSH session at a listed server. It has to be shown, in this order, on one connection:
+
+1. **`session-bind@openssh.com`**, which `ssh` sends by itself since OpenSSH 8.9: the key of the server, the id of the session, and the server's
+   signature of that id. The signature has to be valid. A second binding, a binding for forwarding, or one that fails makes the connection useless.
+2. **A sign request** whose data is a public key sign-in (RFC 4252) with the id of that session, the same key, an algorithm that fits the
+   request, and for `publickey-hostbound-v00@openssh.com` the same server key. The server key has to be in the rule.
+
+So a program with access to the socket cannot sign a file, a Git commit or a sign-in at another server. A hostile server
+cannot pass the request on to a listed one, because the session id differs. Agent forwarding (`ssh -A`) does not work, and neither do programs
+that send no binding: OpenSSH before 8.9 and most SSH libraries. Servers that show a host certificate are not supported.
+
+Every sign request writes one log line with item, fingerprint of the server key, algorithm and result. The user name in the request is text
+chosen by the caller, so it is not logged. The caller of the protocol only learns that it failed.
+
+### Limits of the SSH agent
+
+- **Whoever can open the socket can sign in at the listed servers while the program runs**, as any account there that accepts the key. The socket has
+  mode 0600 in a directory with mode 0700: that keeps other users out, and no program of the same user.
+- The binding proves which server key is used, not which address or account. What the key may do on the server is decided there. Use a
+  key of its own for the agent, and limit it on the server (deploy key, `restrict,command=...`).
+- `max_uses` starts anew with each run.
+- A listed server sees everything done in the session.
+
+`ssh-agent-lib` was the plan and was not taken: the version that fits our crates is a release candidate, reads messages without a limit of
+their size, and writes them to a log. Three kinds of message are enough, on top of `ssh-key` for keys and signatures.
+
+## 10. TLS certificates
+
+Servers and tools expect certificate and key as files. `tls_export(item_id)` writes them and returns their paths, never their content.
+
+### How to store them
+
+**A secure note, with everything in its notes field, as PEM: the certificate, then the intermediate certificates, then the private key.** For example
+the output of `cat fullchain.pem privkey.pem`. The rule says `actions = ["tls_export"]`.
+
+- Exactly one private key, without a passphrase (PKCS#8, PKCS#1 or SEC1), which has to belong to the first certificate. Anything else gives
+  `bad_tls_item`, and nothing is written. Text outside the PEM blocks is not written to the files.
+- **Not custom fields:** the clients keep them on one line, which breaks PEM. **Not attachments:** the vault client here does not read them yet.
+- Vaultwarden takes notes up to 10,000 characters after encryption, which is about 7,400 before. ECDSA keys and chains fit easily; an RSA key with 4096 bits
+  and a chain may not.
+
+### Where the files go
+
+Into a new directory with a random name for each call, inside the directory of this run (below), as `cert.pem` and `key.pem`, mode 0600. The agent
+cannot choose a path. A file that exists is never opened, let alone overwritten, and no symbolic link is followed: files and directories are made
+new, relative to an open directory.
+
+They are removed **after one hour**, or when the rule expires if that comes first, or when the program ends. The answer says when (`removed_at`). A program that reads
+its certificate once, at its start, is not disturbed. One that reads it again needs a new export.
+
+### Limits of the TLS export
+
+- **Whoever can read the files has the private key**, also after they are gone. An agent with a shell and the same user can read them. This is weaker than
+  everything else here: use it only for certificates made for the agent, with a short life, and never for the key of a public server.
+- After `kill -9` the files stay until the next start. On `tmpfs` they are gone after a restart of the machine at the latest. Removing a file does
+  not overwrite the disk, so the directory should be on `tmpfs`.
+- Copies made by others are not found.
+
+### The shared directory
+
+`[share] directory` is the one place where Vaultwarden MCP leaves something for other programs. Without this section there is none, and a rule with
+`ssh_sign` or `tls_export` is refused at start. In it, each run makes a directory of its own with a random name and mode 0700, so two runs do not meet. The tools
+give the paths. At the start, directories of runs that were killed are removed, recognised as described in section 6.
+
+After it is made, the directory of the run is only used through an open handle. Somebody who can write to `directory` can put
+another one in its place. That misleads the agent, but not Vaultwarden MCP.
+
+### In a container
+
+The directory has to be on a volume that both containers mount at the same path, and the agent has to run with the same numeric user, because of the modes.
+**This is off in the examples.** It is the first thing the two share, and it is worth it only for these two features.
+
+- **Docker Compose:** a volume on `tmpfs` between Vaultwarden MCP and the agent. The browser of the agent does not get it. The commented lines in
+  `deploy/compose.yaml` do this.
+- **Kubernetes:** a socket and a volume in memory work only inside one pod. So the agent would have to be a container of the Vaultwarden MCP pod. It
+  then shares the loopback interface and the network policy of that pod: it reaches the DevTools of its own browser without the token, and the vault where the
+  policy lets the pod go there. It still cannot read the master password or the configuration, which are not mounted for it. The
+  example does not do this and says so.
 
 ## 11. Logs
 
