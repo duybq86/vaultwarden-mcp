@@ -34,7 +34,7 @@ transcript, MCP results, error texts or logs.
 | An injected agent uses its browser tools to steal the password | Yes, if it has no shell of the same user (limit 1) |
 | A look-alike site | Yes |
 | The login form or a redirect of the real site sends the password to another host | Yes, by the network gate |
-| Third-party scripts on the login page copy the input to another host | In part: the requests the network gate sees, WebSockets and WebRTC over UDP are blocked; WebTransport, WebRTC over TCP and its name lookups are not, and there may be other ways (section 6) |
+| Third-party scripts on the login page copy the input to another host | In part: the requests the network gate sees, WebSockets and WebRTC over UDP are blocked; WebTransport, WebRTC over TCP and its name lookups are not, and there may be other ways (section 6). With the network filter: yes, except to the site itself (section 7) |
 | An injected agent misuses the signed-in session | **No** |
 | The real site is compromised, or puts the secret into its own pages or cookies | **No** |
 | A hostile process of the same operating system user | **No** |
@@ -85,7 +85,7 @@ server, passkey conversion.
 
 Two parts are small on purpose instead of using a library. The DevTools client (`cdp.rs`) carries passwords, and general
 libraries log or keep messages. The MCP layer (`mcp.rs`) needs four methods, and one exit for all output is easier to
-check. The official Rust MCP SDK should be considered again for HTTP in phase 2.
+check. HTTP needed only one more file (`http.rs`), so the official Rust MCP SDK was not taken for it either.
 
 ## 4. MCP tools
 
@@ -166,8 +166,8 @@ it. Anything else stays. They are removed by `serve` and before a sign-in; `chec
 
 The gate lowers the risk. **It is not a network boundary**: it stops what DevTools shows it, and Chrome has ways to the network
 that DevTools does not show. The list below holds those we know. There may be more, and a new version of Chrome can add some. The
-real boundary is a network filter outside the browser that lets only the item's hosts through; it is planned with the container
-(phase 2). Until then, add rules only for sites whose login pages and their scripts you trust.
+real boundary is the network filter outside the browser (section 7), which is on in the container and off by default on the
+desktop. Without it, add rules only for sites whose login pages and their scripts you trust.
 
 Checking the form is not enough: a server can answer the POST with a 307 or 308 redirect, and the browser then sends the
 password on. So the browser holds back the requests that DevTools `Fetch` covers until Vaultusher has judged them (enabled on the
@@ -187,15 +187,15 @@ log:
 |---|---|
 | WebRTC over UDP (STUN, peers) | Off, by `--webrtc-ip-handling-policy=disable_non_proxied_udp` |
 | `dns-prefetch`, `preconnect` | Off; Chrome ignores them in an in-memory context |
-| Pages fetched ahead of time (speculation rules) | Off, by the preference `network_prediction_options`. A policy of the machine can override it, so the value in effect is read at each start of the browser; if it is not "never", or cannot be read, the call fails with `unsafe_browser` |
+| Pages fetched ahead of time (speculation rules) | Off, by the preference `network_prediction_options`. A policy of the machine can override it, so the value in effect is read once at each start of the browser, and not again during the sign-in; if it is not "never", or cannot be read, the call fails with `unsafe_browser` |
 | Fetches named by an answer "103 Early Hints" | Off, by `--disable-http2`: Chrome uses such answers with HTTP/2 and HTTP/3 only. HTTP/3 is turned off as well (`--disable-quic`), but was not tested. The preference above has no effect here |
-| WebTransport | **Open.** Its UDP packets reached a server of another origin, also with `--disable-quic`, and we found no flag that turns it off |
-| WebRTC to a TURN server over TCP, and the name lookup for it | **Open.** No flag or policy we found turns it off |
+| WebTransport | **Open.** Its UDP packets reached a server of another origin, also with `--disable-quic`, and we found no flag that turns it off. Closed by the network filter |
+| WebRTC to a TURN server over TCP, and the name lookup for it | **Open.** No flag or policy we found turns it off. Closed by the network filter |
 
 The old `<link rel=prerender>` ignores the preference too. Its page and what that page loads did pass the gate; it is turned off
 anyway (`NoStatePrefetchHoldback`).
 
-A hostile script on the login page can use the open ways to send out what is typed.
+A hostile script on the login page can use the open ways to send out what is typed, unless the network filter is on.
 
 That a policy overrides the preference, and that the check sees it, was tried by hand with a policy file in a container. The test
 suite changes the preference instead, since a policy needs root.
@@ -244,15 +244,16 @@ query is refused, since it could hold a credential and agents see the endpoint.
 
 ## 7. Ways to run, unlock, and where the key lives
 
-| | Desktop, stdio | Daemon (phase 2) | Container or Kubernetes (phase 2) |
+| | Desktop, stdio | Daemon | Container or Kubernetes |
 |---|---|---|---|
-| Transport | Child process of the agent | Unix socket or loopback HTTP, with a small stdio bridge | HTTP |
-| Caller check | None needed | Socket owner; token for HTTP | **Required**: bearer token at least, mTLS or OIDC in front. No token, no start |
-| Listens on | Nothing | Loopback | Loopback by default; another address needs an explicit setting |
-| Master password from | Command (OS keyring) or private file | Prompt at start, OS keyring, or systemd credential | Mounted secret file |
-| Unlocked key | Memory of the process | Memory; locked after idle time | Memory of the pod |
+| Command | `vaultusher serve` | `vaultusher daemon` | `vaultusher daemon` |
+| Transport | Child process of the agent | Streamable HTTP on loopback | Streamable HTTP |
+| Caller check | None needed | Token, `Host` and `Origin` | The same |
+| Master password from | Command (OS keyring) or private file | The same | Mounted secret file |
+| Unlocked key | Memory of the process | Memory; locked after idle time | The same |
 | Separation from the agent | None (same user) | Good when run as another user | Good: other container, no shared volume or process namespace |
-| Browser | Local | Local | Browser container in the same pod, reached over loopback |
+| Network filter around the private browser | **Off** unless `confine_network` is set and the system allows it | The same | On |
+| Agent's browser | Local | Local | Container of the same pod, reached through Vaultusher |
 
 Notes:
 
@@ -262,8 +263,104 @@ Notes:
 - An account with two-factor login needs its personal API key (`client_id`, `client_secret_*`).
 - A refused master password is not tried again until restart.
 - The connection to the vault never uses a proxy, whatever the environment says.
-- HTTP mode must also check the `Origin` and `Host` headers against DNS rebinding, and keep `max_uses` per caller.
 - For the desktop, the recommended target is the daemon under its own user. Stdio is the quick start.
+
+### HTTP
+
+`daemon` speaks MCP over one address, `POST /mcp`, and answers with plain JSON. There are no sessions and no event stream, since
+no tool needs them. When the client hangs up, a running sign-in is cancelled.
+
+- **Token.** Read from `token_file`, at least 32 characters. Without it the program does not start. The hashes of the two tokens
+  are compared in constant time. There is one token, so all callers share rules and `max_uses`; run one Vaultusher per agent.
+- **`Host`** must be the address it listens on, or the configured `address`. **A request with an `Origin` is refused**, whatever
+  it says: no web page has a reason to call. Together they stop DNS rebinding.
+- It listens on `127.0.0.1` by default. Any other address needs `listen` and `address` in the configuration.
+- It does not speak TLS. Over a network, the token and the traffic of the agent's browser are readable for whoever can listen in.
+  Inside one Docker network or an encrypted cluster network that may be fine; anywhere else, put a TLS proxy in front.
+
+### Idle lock
+
+After `idle_lock_minutes` (default 15) without a call, the daemon forgets the vault key and the items. The next call unlocks again.
+This shortens the time in which the key is in memory. It does not help against someone who can read the master password file.
+
+### Containers: who can reach what
+
+One pod for each agent, or the same with Docker Compose. The containers of a pod share the loopback interface and nothing else.
+
+```
+ agent (other pod or container)
+   |  HTTP with token: /mcp, and DevTools of the agent's browser
+   v
+ +-- pod ------------------------------------------------------+
+ |  vaultusher  --127.0.0.1:9222-->  agent browser --> internet |
+ |     |  pipes, and a filtering proxy                          |
+ |     v                                                        |
+ |  private browser: network namespace of its own, no way out   |
+ +--------------------------------------------------------------+
+```
+
+**The hand-over between containers.** A browser's DevTools port has no password: who reaches it owns the browser and every session
+in it. Chrome opens it on loopback only, and that stays so. Vaultusher reaches it because both are in one pod. The agent reaches it
+through Vaultusher, which passes DevTools on at its own address, behind the same token. So nothing without a password is on the
+network. DevTools clients have to send the header; Playwright can (`connectOverCDP` with `headers`).
+
+Two other ways were left out. Opening the DevTools port to the network with a network policy in front makes the policy the only
+lock, and many clusters do not enforce one. Putting the agent into the pod works too, and needs nothing from us, but then the agent
+shares a loopback with the pod.
+
+| The agent must not reach | What stops it |
+|---|---|
+| The private browser | It is controlled through pipes. It has no port, and it is in a network namespace of its own |
+| Master password, token of others, vault key | Other container: no shared volume, no shared processes. The image runs without root and without capabilities |
+| The DevTools port without a token | It listens on the loopback of the pod |
+| The vault with the account of Vaultusher | It has no credentials for it. A network policy should keep it away from the vault all the same |
+
+The agent's browser belongs to the agent. The agent can make it open any address the pod can reach, also inside the cluster. The
+sample network policy therefore lets the pod out to public addresses and the vault only.
+
+### Network filter
+
+This is the boundary that the gate of section 6 is not. With `confine_network = true`:
+
+1. The private browser starts in a **new network namespace**. It holds a loopback interface and nothing else: no route, no name
+   server. Whatever Chrome tries, with UDP, TCP or name lookups, ends there. The kernel enforces this, not Chrome.
+2. A small proxy (SOCKS 5) is the only way out. Its socket is made inside the namespace and handed to Vaultusher, which accepts
+   connections from it and dials from outside. Host names go to the proxy as text; Vaultusher looks up only those it lets through.
+3. The proxy lets through **host and port of the item's origins**. If a login page needs scripts from elsewhere, the operator lists those
+   origins in the rule (`load_from`). They are open only until the first secret goes in; then their connections are cut before the
+   secret is written. Hosts refused before that moment are logged, so that the operator can see what a page lacks.
+
+If the namespace cannot be made, Vaultusher does not start. There is no fallback.
+
+What it does not stop: a script can still send what it reads to the site itself, for instance into a public comment. The
+filter judges host and port, not content; the gate still judges addresses. Before the secret goes in, a page can reach the
+`load_from` hosts.
+
+**What it costs.** Making a namespace without root needs unprivileged user namespaces, exactly what Chrome's own sandbox needs.
+The default seccomp profile of Docker and Kubernetes forbids them. `deploy/seccomp.json` is the profile of Docker plus three
+calls without conditions: `clone`, `unshare` and `chroot`. The container needs no capability, no root and no privileged mode.
+The price is that a hostile process in the container can reach more kernel code, which has had bugs. The gain is that Chrome keeps
+its sandbox: without the profile it would have to run with `--no-sandbox`, and a single bug in the page renderer would then reach the
+passwords. We judge that worse. In Kubernetes the profile has to be on the node (`localhostProfile`), which takes an administrator.
+
+Other ways we looked at:
+
+| Way | Why not |
+|---|---|
+| Firewall rules in the container | Needs `NET_ADMIN`, and applies to all of the pod |
+| `NetworkPolicy` | Judges pods, not the one process; knows addresses and not names; not enforced everywhere |
+| Private browser in a pod of its own behind a proxy | DevTools with the password in it would have to go over the network |
+| Proxy setting alone | Chrome uses it for requests only. WebTransport and name lookups went past it |
+
+**On the desktop** the filter is off by default. Some systems forbid user namespaces for programs without a profile of their own
+(Ubuntu since 24.04). There the gate of section 6 is all there is, with the open ways listed there.
+
+### Image
+
+- Runs as a numeric user without root. The root file system can be read-only; `/tmp` and `/dev/shm` have to be writable and in memory.
+- Holds no secret and takes none from the environment. Configuration and secrets are mounted files.
+- Has Google Chrome, because the Chromium of Debian was three versions behind when we looked. Google's terms do not
+  allow handing Chrome on, so **an image built from this file is for your own use**. Publishing one needs another browser.
 
 ## 8. Passkeys
 
@@ -292,7 +389,7 @@ refused with `bad_vault_data`; the official browser extension stores a counter o
 
 `find_items` tells whether an item has a passkey (`has_passkey`), and nothing about it.
 
-### Steps
+### Steps of a passkey sign-in
 
 1. The private browser gets an empty authenticator, since many sites offer passkeys only when there is one. The page loads.
 2. If there is a passkey button, the user name is filled in where asked, and the button is pressed. If the page wants only a user
@@ -338,7 +435,7 @@ site and stored it in a new item. Vaultusher signed in with it twice. The site s
 as in a signature made by the extension itself, and the extension could still sign in afterwards. This was done by hand and is
 not part of the test suite. Not tried: passkeys made by the mobile or desktop clients, and real web sites.
 
-### Limits
+### Limits of passkeys
 
 - **The number of signatures has no hard limit.** The authenticator signs whatever the page asks until the key is out, so a
   quick page can hold several signatures. What is limited are the requests the gate sees: it lets them go when Chrome reported one

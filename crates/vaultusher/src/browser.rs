@@ -352,14 +352,18 @@ impl Private {
     }
 }
 
+/// How long the question of [`never_fetches_ahead`] may take in all.
+const ASK: Duration = Duration::from_secs(15);
+
 /// Asks the browser whether the preference of [`make_profile`] is in effect. Only its settings pages can tell the value that
-/// counts after policies; this one is the smallest. No answer counts as a no.
+/// counts after policies; this one is the smallest. No answer in time counts as a no. This looks once, at the start: a policy
+/// that arrives later is not seen.
 async fn never_fetches_ahead(cdp: &Cdp) -> bool {
     let ask = async {
         let page = Page::open(cdp, None).await?;
         page.navigate("chrome://settings/strings.m.js").await?;
         let mut value = Value::Null;
-        for _ in 0..200 {
+        while value.is_null() {
             let r = page
                 .call(
                     "Runtime.evaluate",
@@ -369,16 +373,17 @@ async fn never_fetches_ahead(cdp: &Cdp) -> bool {
                 .await;
             // fails, or gives nothing, while the page is still on its way
             value = r.map_or(Value::Null, |r| r["result"]["value"].clone());
-            if !value.is_null() {
-                break;
+            if value.is_null() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         cdp.call(None, "Target.closeTarget", json!({"targetId": page.target}))
             .await?;
         Ok::<_, AgentError>(value == json!(2))
     };
-    ask.await.unwrap_or(false)
+    tokio::time::timeout(ASK, ask)
+        .await
+        .is_ok_and(|r| r.unwrap_or(false))
 }
 
 /// The user agent string of a browser.

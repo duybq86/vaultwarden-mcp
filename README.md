@@ -38,7 +38,7 @@ Vaultusher aims to keep secrets out of an agent's context, transcripts and logs.
 
 - **Same user:** any process of the same operating system user can get at the secrets, and so can an agent with an unrestricted shell. For a real boundary, run Vaultusher as another user or on another machine than the agent. Phase 1 only offers stdio, so you have to arrange that yourself.
 - **The site:** the site and every script on its login page see the password. They can send it out in ways Vaultusher does not see (WebTransport, WebRTC over TCP, name lookups, and maybe others we do not know), or put a changed copy of it into a cookie or a page the agent then sees.
-- **Passkeys:** only P-256 keys without a use counter, which is what Bitwarden clients create today. The site has to show a passkey button, ask for the user name first, or ask by itself when the page loads.
+- **Passkeys:** only P-256 keys without a use counter, which is what Bitwarden clients create today. The site has to show a passkey button, ask for the user name first, or ask by itself when the page loads. Two limits to know: [frames that the page fills itself](docs/design.md#steps-of-a-passkey-sign-in) can ask for the passkey too, and [the number of signatures has no hard limit](docs/design.md#limits-of-passkeys).
 - **The session:** an agent can do everything the signed-in account can do.
 
 Before you use it:
