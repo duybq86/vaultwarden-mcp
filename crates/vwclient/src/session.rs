@@ -1,4 +1,4 @@
-// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules and passkeys in the sync answer.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules, passkeys and SSH keys in the sync answer.
 
 //! In-memory session: keys, tokens and the encrypted vault cache.
 
@@ -69,6 +69,13 @@ pub(crate) struct ApiFido2 {
 
 /// A cipher as the server sent it: names and values are still encrypted.
 #[derive(Deserialize)]
+pub(crate) struct ApiSshKey {
+    #[serde(default, rename = "privateKey")]
+    pub private_key: Option<String>,
+}
+
+/// A cipher as the server sent it: names and values are still encrypted.
+#[derive(Deserialize)]
 pub(crate) struct ApiCipher {
     pub id: String,
     #[serde(rename = "organizationId")]
@@ -84,6 +91,8 @@ pub(crate) struct ApiCipher {
     pub deleted_date: Option<String>,
     pub fields: Option<Vec<ApiField>>,
     pub login: Option<ApiLogin>,
+    #[serde(default, rename = "sshKey")]
+    pub ssh_key: Option<ApiSshKey>,
 }
 
 pub(crate) struct VaultData {

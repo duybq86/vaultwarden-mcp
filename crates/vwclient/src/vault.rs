@@ -1,4 +1,4 @@
-// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules and passkeys.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules, passkeys and SSH keys.
 
 //! Sync, exact-name lookup and lazy decryption of item fields.
 
@@ -453,6 +453,30 @@ impl Client {
     pub fn resolve(&self, item: &ItemRef, field: &str) -> Result<Secret> {
         let s = self.session()?;
         resolve_in(&s, item, field)
+    }
+
+    /// Decrypts the private key of an SSH key item, as the client stored it: OpenSSH format.
+    ///
+    /// # Errors
+    /// [`Error::Locked`], [`Error::NotSynced`], [`Error::NotFound`] (no item or no key), [`Error::Decrypt`].
+    pub fn ssh_private_key(&self, item: &ItemRef) -> Result<Secret> {
+        let s = self.session()?;
+        let d = s.data();
+        if d.dead {
+            return Err(Error::Locked);
+        }
+        if !d.synced {
+            return Err(Error::NotSynced);
+        }
+        let ci = by_id(&d, &item.id).ok_or(Error::NotFound)?;
+        let container = container_key(&d, ci)?;
+        let item_key = ItemKey::open(&container, ci)?;
+        let enc = ci.ssh_key.as_ref().and_then(|k| k.private_key.as_deref());
+        let v = decrypt_opt(item_key.bytes(), enc)?.unwrap_or_default();
+        if v.is_empty() {
+            return Err(Error::NotFound);
+        }
+        Ok(Secret::from(v))
     }
 
     /// Decrypts the passkeys of a login item.

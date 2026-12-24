@@ -1,4 +1,4 @@
-// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules and passkeys in test items; the query of a request.
+// Changed for Vaultwarden MCP in 2026 (see NOTICE): URI match rules, passkeys and SSH keys in test items; the query of a request.
 
 //! Test kit: client-side crypto for building accounts and items (what a Bitwarden client does when it registers
 //! and saves items), a small in-process fake of the server endpoints the client uses, and helpers to drive a
@@ -136,7 +136,7 @@ pub fn field(name: &str, value: &str, kind: i64) -> Field {
 
 #[derive(Clone, Default)]
 pub struct Item {
-    /// 1 login (default), 2 note
+    /// 1 login (default), 2 note, 5 SSH key
     pub kind: i64,
     pub name: String,
     pub notes: String,
@@ -148,6 +148,8 @@ pub struct Item {
     pub uri_match: Option<i64>,
     /// passkeys: plain values by API field name, encrypted by [`Item::json`]
     pub passkeys: Vec<Vec<(&'static str, String)>>,
+    /// SSH key: private key, public key, fingerprint
+    pub ssh_key: [String; 3],
     pub fields: Vec<Field>,
     /// encrypt with a per-item key stored in "key"
     pub item_key: bool,
@@ -213,6 +215,9 @@ impl Item {
                     .collect();
                 m["login"]["fido2Credentials"] = json!(list);
             }
+        } else if kind == 5 {
+            let [private, public, fingerprint] = &self.ssh_key;
+            m["sshKey"] = json!({"privateKey": e(private), "publicKey": e(public), "keyFingerprint": e(fingerprint)});
         } else {
             m["secureNote"] = json!({"type": 0});
         }

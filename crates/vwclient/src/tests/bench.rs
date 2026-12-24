@@ -118,6 +118,7 @@ fn vault_with(n: usize) -> (Client, crate::ItemRef) {
                 key: sv(&m["key"]),
                 deleted_date: None,
                 fields: Some(fields),
+                ssh_key: None,
                 login: Some(ApiLogin {
                     fido2: None,
                     username: None,
