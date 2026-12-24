@@ -13,7 +13,7 @@ use crate::guard::Guard;
 use crate::odoo;
 use crate::site::Site;
 
-/// Sessions at the same time, also those that were kept a moment ago.
+/// Sessions at the same time that nobody has kept yet.
 const MAX: u32 = 16;
 /// For signing one out.
 const LEAVE: Duration = Duration::from_secs(10);
@@ -25,6 +25,8 @@ type Held = Arc<Mutex<HashMap<String, mpsc::Sender<Order>>>>;
 pub struct Handovers {
     held: Held,
     room: Arc<Semaphore>,
+    /// How many tasks look after a session, also after a kept one.
+    tasks: watch::Sender<usize>,
     stopping: watch::Receiver<bool>,
     limit: Duration,
 }
@@ -36,6 +38,7 @@ impl Handovers {
         Handovers {
             held: Held::default(),
             room: Arc::new(Semaphore::new(MAX as usize)),
+            tasks: watch::Sender::new(0),
             stopping,
             limit,
         }
@@ -70,7 +73,8 @@ impl Handovers {
             ticket: ticket.clone(),
             item: item.to_owned(),
             site,
-            _place: place,
+            place: Some(place),
+            _task: Task::new(&self.tasks),
         };
         tokio::spawn(one.wait(rx, self.stopping.clone(), self.limit));
         made.map(|()| ticket).map_err(|_| AgentError::Stopped)
@@ -94,9 +98,26 @@ impl Handovers {
         wait.await.map_err(|_| over)
     }
 
-    /// Waits until no session is held any more.
+    /// Waits until no session is held any more, and none is being signed out.
     pub async fn finished(&self) {
         let _ = self.room.acquire_many(MAX).await;
+        let _ = self.tasks.subscribe().wait_for(|n| *n == 0).await;
+    }
+}
+
+/// Counts for as long as it exists.
+struct Task(watch::Sender<usize>);
+
+impl Task {
+    fn new(count: &watch::Sender<usize>) -> Self {
+        count.send_modify(|n| *n += 1);
+        Task(count.clone())
+    }
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
     }
 }
 
@@ -106,7 +127,9 @@ struct One {
     ticket: String,
     item: String,
     site: Site,
-    _place: OwnedSemaphorePermit,
+    /// Given back as soon as the session is kept.
+    place: Option<OwnedSemaphorePermit>,
+    _task: Task,
 }
 
 impl One {
@@ -130,6 +153,7 @@ impl One {
                             self.log("kept");
                         }
                         kept = true;
+                        self.place = None;
                         let _ = done.send(());
                     }
                     Some((false, done)) => {
@@ -232,6 +256,16 @@ mod tests {
         assert_eq!(w.h.settle(&t, true).await, Ok(()));
         assert_eq!(w.h.settle(&t, false).await, Ok(()));
         assert_eq!(w.left().await, 2);
+        // a kept one takes no place, and is still ended when it is given back
+        let w = World::new().await;
+        let mut kept = String::new();
+        for _ in 0..=MAX {
+            kept = tokio::time::timeout(LIMIT / 2, w.hold()).await.unwrap();
+            assert_eq!(w.h.settle(&kept, true).await, Ok(()));
+        }
+        assert_eq!(w.h.room.available_permits(), MAX as usize);
+        let (r, left) = tokio::join!(w.h.settle(&kept, false), w.left());
+        assert_eq!((r, left), (Ok(()), 1));
         // the program ends, with one kept and one not
         let w = World::new().await;
         let (t, _) = (w.hold().await, w.hold().await);
