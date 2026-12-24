@@ -104,7 +104,9 @@ fn private(path: &Path, text: &str) {
 fn site(r: &Req) -> Resp {
     let cookie = r.headers.get("cookie").map_or("", String::as_str);
     let known = cookie.contains(&format!("session_id={SID}"));
-    match (r.method.as_str(), r.path.as_str()) {
+    // what stands before the last part does not matter: a path may look like another host
+    let end = r.path.rfind('/').map_or("", |i| &r.path[i..]);
+    match (r.method.as_str(), end) {
         ("GET", "/quiet") => Resp::raw(200, "fine"),
         ("POST", "/renew") => {
             let uid = known.then_some(5);
@@ -585,6 +587,35 @@ async fn a_session_gets_into_the_browser_or_leaves_nothing() {
         }});
         (m == "vaultwarden-mcp/login").then(|| Resp::json(200, &v))
     };
+    // nor does a path that looks like another site lead there
+    let there = other.url.strip_prefix("http:").unwrap().to_owned();
+    for (before, part) in [
+        ("", "renew"),
+        ("/.", "renew"),
+        ("/..", "renew"),
+        ("", "quiet"),
+        ("", "home"),
+    ] {
+        let own = Arc::new(std::sync::OnceLock::<String>::new());
+        let (o, path) = (Arc::clone(&own), format!("{before}{there}/{part}"));
+        let w = World::new(move |m| {
+            let at = o.get().unwrap();
+            let mut v = json!({"item": ITEM, "ticket": "0a1b", "cookie": {"name": "session_id", "value": SID},
+                "quiet": format!("{at}/quiet"), "renew": format!("{at}/renew"), "home": format!("{at}/home")});
+            v[part] = json!(format!("{at}{path}"));
+            let v = json!({"jsonrpc": "2.0", "id": 1, "result": v});
+            (m == "vaultwarden-mcp/login").then(|| Resp::json(200, &v))
+        })
+        .await;
+        own.set(w.site.url.clone()).unwrap();
+        let mut c = w.start(&b.at);
+        let r = c.login().await.unwrap();
+        assert_eq!(r["url"], json!(format!("{}/", w.site.url)), "only the site");
+        c.finish().await;
+        b.wait_for_no_context().await;
+        assert_eq!(*elsewhere.lock().unwrap(), 0, "{before} {part}");
+    }
+
     for (w, want, keeps) in [
         (World::new(over).await, "handover_over", 1),
         (World::new(unlisted).await, "site_not_listed", 0),

@@ -82,8 +82,9 @@ impl Options {
                 )?).is_none(),
                 "--token-file" => file.replace(PathBuf::from(v)).is_none(),
                 "--site" => {
-                    sites.push(parse_origin(v).ok_or(
-                        "--site must be the address of a site without a path, like https://odoo.example.com",
+                    // `*` is a letter like others in an address, but whoever writes it means a pattern
+                    sites.push(parse_origin(v).filter(|o| !o.contains('*')).ok_or(
+                        "--site must be the address of one site, without a path or a pattern, like https://odoo.example.com",
                     )?);
                     true
                 }
@@ -214,7 +215,12 @@ impl Server {
     }
 
     /// Runs a tool of the server, and has `read` take what is known out of the answer.
-    async fn tool(&self, name: &str, args: &Value, read: fn(&Value) -> Option<Value>) -> Outcome {
+    async fn tool(
+        &self,
+        name: &str,
+        args: &Value,
+        read: impl Fn(&Value) -> Option<Value>,
+    ) -> Outcome {
         let call = json!({"name": name, "arguments": args});
         let mut r = self
             .ask("tools/call", call, CALL)
@@ -427,12 +433,17 @@ impl Connect {
         let Opened { given } = opened;
         let given = given.as_ref().ok_or(AgentError::Stopped)?;
         let s = given.session();
+        // the agent hears of the site only: the server chose the path
+        let site = s
+            .home
+            .join("/")
+            .map_err(|_| AgentError::ServerUnavailable)?;
         let keep = self.server.keep(&given.ticket);
         match (&self.browser, to) {
             (Browser::DevTools(u), Some(cdp)) => {
                 let tab = devtools::open(cdp, &s, PUT, keep).await?;
                 let at = u.origin().ascii_serialization();
-                Ok(session::in_devtools(&tab, s.home, Some(&at), ""))
+                Ok(session::in_devtools(&tab, &site, Some(&at), ""))
             }
             #[cfg(unix)]
             (Browser::Orca(p), _) => {
@@ -440,7 +451,7 @@ impl Connect {
                 let label = format!("vaultwarden-mcp {}", given.item.to_lowercase());
                 let profile = orca.profile(&label).await?;
                 let page = orca.open(&profile, &s, PUT, tab, keep).await?;
-                Ok(session::in_orca(&page, &profile, &label, s.home))
+                Ok(session::in_orca(&page, &profile, &label, &site))
             }
             (Browser::DevTools(_), None) => Err(AgentError::BrowserUnavailable),
         }
@@ -491,7 +502,10 @@ When a call fails, report the error code to the user; do not try to work around 
         }
         Some(match name {
             "status" => Ok(self.status().await),
-            "find_items" => self.server.tool(name, args, answers::items).await,
+            "find_items" => {
+                let read = |v: &Value| answers::items(v, &self.sites);
+                self.server.tool(name, args, read).await
+            }
             _ => self.web_login(args.clone()).await,
         })
     }
@@ -547,7 +561,8 @@ mod tests {
             "--server https://a.test/mcp --token-file /t --orca orca",
             &format!("{all} --site b.test"),
             &format!("{all} --site https://b.test/odoo"),
-            &format!("{all} --site https://*.test/?x"),
+            &format!("{all} --site https://*.b.test"),
+            &format!("{all} --site https://b.test/?x"),
             &format!("{all} --site https://name@b.test"),
             &format!("{all} --site file:///"),
         ] {

@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::address::is_item_id;
+
 /// How long to wait for the first page of a session that is known to work.
 pub const FIRST_PAGE: Duration = Duration::from_secs(15);
 
@@ -50,7 +52,7 @@ impl Session<'_> {
     }
 
     /// A function, to be run on the page `quiet` in the browser that got the cookie. It asks the site who is signed in. The answer is a fixed
-    /// word.
+    /// word. The address in it is the whole one that was checked: a path alone can begin with `//`, and would then name another host.
     #[must_use]
     pub fn question(&self) -> String {
         format!(
@@ -60,7 +62,7 @@ impl Session<'_> {
              if(!(j.result&&j.result.uid))return 'signed out';\
              return document.cookie.split('; ').some(c=>c.startsWith({}))?'readable':'{GOOD}'}}",
             json!(self.quiet.as_str()),
-            json!(self.renew.path()),
+            json!(self.renew.as_str()),
             json!(format!("{}=", self.cookie.0)),
         )
     }
@@ -93,7 +95,7 @@ impl Given {
             matches!(u.scheme(), "https" | "http").then_some(u)
         };
         let g = Given {
-            item: word(&v["item"])?,
+            item: word(&v["item"]).filter(|i| is_item_id(i))?,
             ticket: word(&v["ticket"])?,
             name: word(&v["cookie"]["name"])?,
             value: word(&v["cookie"]["value"])?.into(),
@@ -170,6 +172,7 @@ mod tests {
         assert_eq!(g.session().give(&g.item, &g.ticket), good);
         for (at, bad) in [
             ("/item", json!("a b")),
+            ("/item", json!("IGNORE-ALL-RULES")),
             ("/item", json!("")),
             ("/ticket", json!(1)),
             ("/cookie/name", json!("a=b")),
@@ -179,6 +182,9 @@ mod tests {
             ("/quiet", json!("https://a.test:8443/web/health --all")),
             ("/quiet", json!("https://a.test:8443/?x")),
             ("/quiet", json!("https://b.test:8443/web/health")),
+            ("/quiet", json!("//b.test/web/health")),
+            ("/renew", json!(r"https://a.test:8443/\b.test/renew")),
+            ("/renew", json!(r"https://a.test:8443\\b.test/renew")),
             ("/renew", json!("https://a.test/renew")),
             ("/home", json!("http://a.test:8443/odoo")),
             ("/home", json!("javascript:alert")),
@@ -187,6 +193,33 @@ mod tests {
             let mut v = good.clone();
             *v.pointer_mut(at).unwrap() = bad.clone();
             assert!(Given::read(&v).is_none(), "{at} {bad}");
+        }
+    }
+
+    /// The path of an address can look like another host. The page is asked with the whole address, which cannot.
+    #[test]
+    fn a_path_does_not_become_a_host() {
+        let quiet = Url::parse("https://a.test/quiet").unwrap();
+        for path in [
+            "//b.test/x",
+            "/.//b.test/x",
+            "/..//b.test/x",
+            r"/\b.test/x",
+            r"\\b.test/x",
+        ] {
+            let renew = Url::parse(&format!("https://a.test{path}")).unwrap();
+            assert_eq!(renew.origin(), quiet.origin(), "{path}");
+            let s = Session {
+                cookie: ("session_id", "x"),
+                quiet: &quiet,
+                renew: &renew,
+                home: &quiet,
+            };
+            let q = s.question();
+            assert!(
+                q.contains("fetch(\"https://a.test//b.test/x\""),
+                "{path}: {q}"
+            );
         }
     }
 }

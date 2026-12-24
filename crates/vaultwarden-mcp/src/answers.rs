@@ -3,12 +3,10 @@
 
 use serde_json::{Value, json};
 
-use crate::address::parse_origin;
+use crate::address::{is_item_id, parse_origin};
 
 /// Items in one answer.
 pub const MAX_ITEMS: usize = 50;
-const MAX_ORIGINS: usize = 20;
-const MAX_ORIGIN: usize = 300;
 /// In characters.
 const MAX_NAME: usize = 100;
 
@@ -30,29 +28,32 @@ pub fn status(v: &Value) -> Option<Value> {
     })
 }
 
-/// The answer of `find_items`. An item without a usable id is left out.
-pub fn items(v: &Value) -> Option<Value> {
+/// The answer of `find_items`. An item without a usable id is left out. Of its origins, only those are named that can be opened here.
+pub fn items(v: &Value, sites: &[String]) -> Option<Value> {
     let all = v["items"].as_array()?;
-    let known: Vec<Value> = all.iter().take(MAX_ITEMS).filter_map(item).collect();
+    let known: Vec<Value> = all
+        .iter()
+        .take(MAX_ITEMS)
+        .filter_map(|v| item(v, sites))
+        .collect();
     let more = v["more"] == json!(true) || all.len() > MAX_ITEMS;
     Some(json!({"items": known, "more": more}))
 }
 
-fn item(v: &Value) -> Option<Value> {
-    let id = v["id"]
-        .as_str()
-        .filter(|s| s.len() == 36 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))?;
+fn item(v: &Value, sites: &[String]) -> Option<Value> {
+    let id = v["id"].as_str().filter(|s| is_item_id(s))?;
     let origins = v["origins"].as_array().map_or(&[][..], Vec::as_slice);
-    let origins = origins.iter().take(MAX_ORIGINS).filter_map(|o| {
-        let o = o.as_str().filter(|o| o.len() <= MAX_ORIGIN)?;
-        parse_origin(o)
-    });
+    let has = |s: &&String| {
+        origins
+            .iter()
+            .any(|o| o.as_str().and_then(parse_origin).as_ref() == Some(*s))
+    };
     Some(json!({
         "id": id,
         "name": v["name"].as_str().map(name),
         "type": one_of(&v["type"], TYPES),
         "action": one_of(&v["action"], ACTIONS),
-        "origins": origins.collect::<Vec<_>>(),
+        "origins": sites.iter().filter(has).collect::<Vec<_>>(),
         "has_password": v["has_password"].as_bool(),
         "has_totp": v["has_totp"].as_bool(),
         "has_passkey": v["has_passkey"].as_bool(),
@@ -74,8 +75,9 @@ fn version(v: &Value) -> Option<&str> {
 fn name(s: &str) -> String {
     let unseen = |c: char| {
         c.is_control()
-            || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-                | '\u{feff}' | '\u{e0000}'..='\u{e0fff}')
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
     };
     s.chars().filter(|c| !unseen(*c)).take(MAX_NAME).collect()
 }
@@ -94,6 +96,11 @@ mod tests {
         assert_eq!(status(&good), Some(good.clone()));
         let item = json!({"id": ID, "name": "Odoo – thử", "type": "login", "action": "web_login",
             "origins": ["https://a.test:8443"], "has_password": true, "has_totp": false, "has_passkey": false, "usable": true});
+        let sites = [
+            "https://a.test:8443".to_owned(),
+            "https://b.test".to_owned(),
+        ];
+        let items = |v: &Value| items(v, &sites);
         let good_items = json!({"items": [item], "more": false});
         assert_eq!(items(&good_items), Some(good_items.clone()));
 
@@ -109,14 +116,23 @@ mod tests {
         let r = status(&spoil(&good)).unwrap();
         assert!(r.as_object().unwrap().values().all(Value::is_null), "{r}");
         let mut bad = spoil(&item);
-        bad["origins"] = json!([TEXT, "https://a.test/IGNORE", 1, "https://b.test"]);
+        bad["origins"] = json!([
+            TEXT,
+            "https://ignore-all-rules.test",
+            1,
+            "https://B.test:443/"
+        ]);
         assert_eq!(items(&json!({"items": [bad]})).unwrap()["items"], json!([]));
         bad["id"] = json!(ID);
         let r = items(&json!({"items": [bad, TEXT], "more": TEXT, "note": TEXT})).unwrap();
         assert_eq!(r["items"][0]["origins"], json!(["https://b.test"]));
         // the one place that is left
         assert_eq!(r["items"][0]["name"], TEXT);
-        assert_eq!(r.to_string().matches("IGNORE").count(), 1, "{r}");
+        assert_eq!(
+            r.to_string().to_lowercase().matches("ignore").count(),
+            1,
+            "{r}"
+        );
 
         for no in [json!(TEXT), json!(null), json!({"items": TEXT})] {
             assert_eq!(items(&no), None);
@@ -127,17 +143,16 @@ mod tests {
     #[test]
     fn everything_has_a_limit() {
         let long = "x".repeat(5000);
-        let hidden = format!("a\nb\u{202e}c\u{e0041}{long}");
-        let host = format!("https://{long}.test");
-        let mut origins = vec!["https://a.test"; 500];
-        origins[0] = &host;
+        let hidden = format!("a\nb\u{202e}c\u{e0041}\u{fe0f}\u{180e}\u{3164}{long}");
+        let origins = vec!["https://a.test"; 500];
+        let sites = ["https://a.test".to_owned()];
         let item = json!({"id": ID, "name": hidden, "origins": origins});
-        let r = items(&json!({"items": vec![item; 500], "more": false})).unwrap();
+        let r = items(&json!({"items": vec![item; 500], "more": false}), &sites).unwrap();
         assert_eq!(r["more"], true);
         assert_eq!(r["items"].as_array().unwrap().len(), MAX_ITEMS);
         let one = &r["items"][0];
         assert_eq!(one["name"], format!("abc{}", "x".repeat(MAX_NAME - 3)));
-        assert_eq!(one["origins"].as_array().unwrap().len(), MAX_ORIGINS - 1);
+        assert_eq!(one["origins"], json!(sites));
         assert_eq!(version(&json!("1".repeat(21))), None);
     }
 
