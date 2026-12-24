@@ -317,6 +317,8 @@ impl Server {
             .env("TMPDIR", dir.path())
             .env("http_proxy", proxy)
             .env("all_proxy", proxy)
+            .env_remove("no_proxy")
+            .env_remove("NO_PROXY")
             .env("SSLKEYLOGFILE", dir.path().join("tls-keys"))
             .env("RUST_LOG", "trace")
             .env("RUST_BACKTRACE", "full")

@@ -807,7 +807,8 @@ the session to the connection, its end with the last tab, the check of the relyi
 passkeys, the counter, the flags, the checks of documents, frames and service workers, the limit of signatures, the block on
 fetching ahead, its check at the start, the block on HTTP/2 and on the old prerender, the allocator and the killing of the browser were each removed once to see that a
 test fails. The same was done with the checks of the SSH agent (binding, session, server, key, algorithm, SHA-1, uses, size of a message), the modes, the removal of
-files, and the checks of a TLS item.
+files, and the checks of a TLS item, and with sixteen checks of the sign-in over HTTP. One of these is not covered: that with `ca_file` the
+authorities of the system no longer count, since a test has no certificate of a public authority.
 
 The leak check for MCP output uses the same encoder list as the scrubber, so an encoding unknown to both would be missed.
 

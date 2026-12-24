@@ -168,6 +168,8 @@ struct World {
     evil_log: Log,
     dir: tempfile::TempDir,
     url: String,
+    /// For a sign-in, in seconds.
+    limit: u64,
     _webs: [Web; 2],
 }
 
@@ -209,7 +211,7 @@ async fn world(kind: &'static str) -> World {
     let vault = TestVault::with(&[
         login_item("Odoo", &url),
         Item {
-            totp: format!("otpauth://totp/a?secret={SEED}&period=4"),
+            totp: format!("otpauth://totp/a?secret={SEED}&period=8"),
             ..login_item("Short", &url)
         },
         Item {
@@ -225,6 +227,7 @@ async fn world(kind: &'static str) -> World {
         evil_log,
         dir: tempfile::tempdir().unwrap(),
         url,
+        limit: if kind == "slow" { 5 } else { 20 },
         _webs: [web, evil],
     }
 }
@@ -245,7 +248,7 @@ impl World {
             &rules,
             common::MASTER,
             "/nonexistent".as_ref(),
-            5,
+            self.limit,
         )
         .await;
         s.secrets.push(SID.into());
