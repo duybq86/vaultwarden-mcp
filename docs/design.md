@@ -391,9 +391,35 @@ Notes:
   client configuration files. Secret files must belong to the user or root, and
   only the owner and group may read them. In Kubernetes set `defaultMode: 0440` with `fsGroup`.
 - An account with two-factor login needs its personal API key (`client_id`, `client_secret_*`).
-- A refused master password is not tried again until restart.
+- When the vault cannot be opened for a reason that stays, it is not tried again until restart. The [codes](../README.md#when-the-vault-does-not-open) tell the reasons apart, and the log gets one line with the code.
 - The connection to the vault never uses a proxy, whatever the environment says.
 - For the desktop, the recommended target is the daemon under its own user. Stdio is the quick start.
+
+### Versions of the encryption
+
+Bitwarden has a second version of its encryption, and the web vault of Vaultwarden 1.38.0 makes only accounts of that version. The server lets a client sign in to them only if it says that it is from 2026.10.1 or later. `vwclient` says 2026.11.0 since it can read both versions.
+
+What is different in version 2, as far as it matters here:
+
+| Part | Version 1 | Version 2 |
+|---|---|---|
+| User key | AES-256-CBC with HMAC, 64 bytes | A `COSE_Key` for XAES-256-GCM. Accounts from before have one for XChaCha20-Poly1305 |
+| Private key, folder names, keys of the own items | Encrypted with it, type 2 | Encrypted with it, type 7: a `COSE_Encrypt0` that also says what its content is |
+| Own items | Each field encrypted for itself | One encrypted value, CBOR, with a key of its own (AES-256-GCM) |
+| Organizations and their items | Version 1 | Still version 1. A key of version 2 would work too |
+| Signatures | None | A signing key (ML-DSA-44) of the account signs its public key and its security state |
+
+The server stores all of this and could change it. So before anything is opened, these have to hold, else the sign-in ends with `vault_keys_refused`:
+
+- Every key is there. The signing key and the private key can be opened with the user key, which the master password opens
+- The verifying key that the server sends belongs to that signing key
+- The security state is signed with it, for this purpose, and names the version that the server names. Any version but 2 gives `vault_format_unsupported`
+- The public key is signed with it, for this purpose, and belongs to the private key
+- An account whose user key is of version 1 has no security state
+
+An encrypted value says which cipher and key it is for, and what is in it. All of that has to be what the place needs: the server cannot give out a signing key as a private key, or a text as a key. A header or a cipher that is not known is refused. In an item, the type inside has to be the type the server names. What is not detected: an older state of an item or of the whole vault, or an item that the server leaves out.
+
+The format is in Bitwarden's documentation and in the source of its SDK. That source was read to learn the format, and none of it is here. The ciphers and signatures come from RustCrypto (`aes-gcm`, `chacha20poly1305`, `ml-dsa`; MIT or Apache-2.0). `ml-dsa` has not had an independent audit. It is used for these signatures only, and no secret can get out if it accepts a wrong one: a server could then present an own public key for the account, which this client never uses, or another security state. Written here are the reader for CBOR and COSE (`cbor.rs`, `cose.rs`), so that a secret in an item is not copied by a library, and the derivation of the key in XAES-256-GCM, a few lines, checked with the vectors of its specification.
 
 ### HTTP
 
@@ -902,7 +928,12 @@ The end-to-end tests check that:
 - in the same cases no process of the private browser is left. Its directory is gone at once in
   the first case, and at the next start in the second.
 
-`tests/passkey.rs` does the same for passkeys, with a site that checks challenge, origin, relying party, flags, counter, user and
+`tests/webvault.rs` makes its accounts in the web vault of Vaultwarden 1.38.0, with Chrome: one makes an organization with two collections, imports items and invites the other, which may look
+at one of the collections. That one is read then: names, passwords, seeds, passkeys, SSH keys, notes and fields, those of the organization and its own. Items of the other collection are not there. The
+other suites make their accounts themselves, of version 2 or, in a part of them, of version 1. `vwclient` has the answers about such an account of the web vault as a file, and tries every
+change of the keys that a server could make, and a change of every byte of a message.
+
+`tests/passkey.rs` does the same as the first for passkeys, with a site that checks challenge, origin, relying party, flags, counter, user and
 signature: pages with a button, with the user name first, and that ask by themselves; keys that must be refused before a
 browser starts; a password rule on a passkey page and the reverse; a site that refuses; a site that wants more signatures; a
 script that sends the signature elsewhere; frames that ask, and those that are known to get a signature; pages outside an "exact" rule, reached by a button, by a navigation
@@ -930,7 +961,7 @@ root file system, that no process and no profile is left, that no secret is in l
 with Docker's own seccomp profile, that an agent in another container gets a signature and an exported file through the shared volume, which
 the agent's browser does not have, and the readiness probe and the IPv6 listener of the Kubernetes example.
 
-Not tested: Odoo behind a proxy or with extra modules on its login page; Orca on a desktop, and tabs that a desktop shows for a server; SSH keys and notes made by a real Bitwarden client (the tests store them in the format of the API), other SSH servers than
+Not tested: Odoo behind a proxy or with extra modules on its login page; Orca on a desktop, and tabs that a desktop shows for a server; other SSH servers than
 OpenSSH 9.6, the hour after which files are removed (only an earlier end by the rule), a real cluster (the manifest is only checked against the schemas), arm64 (the image is for amd64), and user
 namespaces on desktop systems.
 

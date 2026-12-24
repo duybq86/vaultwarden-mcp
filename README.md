@@ -154,6 +154,23 @@ Both proxies refuse private addresses. A site on one has to be listed with host,
 
 It was called Vaultusher until December 2026, and nothing carries over by itself. Stop the old program, register the MCP server again as `vaultwarden-mcp`, and rename your files and paths. In `[daemon]`, `address = "host:port"` is now `url = "http://host:port"`. After a crash the old program may have left directories `/tmp/vaultusher-*`; the new one does not know their marker and leaves them alone, so delete them once the old one is stopped. In Vaultwarden the program shows up as a new device, and you can remove the old one.
 
+## When the vault does not open
+
+The call gives one of these codes, and the log of Vaultwarden MCP has a line with it, `{"data":{"result":"<code>"},"event":"vault",...}`:
+
+| Code | What it means | What to do |
+|---|---|---|
+| `vault_login_refused` | The server did not accept the email address with the master password or the API key, or the account is disabled | Correct them |
+| `vault_client_too_old` | The server wants a newer client for this account | Update Vaultwarden MCP |
+| `vault_two_step` | The server asks for a code or for the confirmation of a new device | Put the personal API key of the account into `client_id` and `client_secret_file` |
+| `vault_format_unsupported` | The account uses an encryption that this version does not know | Look for a newer version of Vaultwarden MCP |
+| `vault_keys_refused` | The keys of the account do not fit together or have a wrong signature. Nothing was opened with them | Find out who changed them: the account itself, or the server |
+| `unlock_failed` | The master password or the API key could not be read, or the server announces a weak key derivation | Check the files and commands in the configuration, and the settings of the account |
+| `vault_unavailable` | The server did not answer, or not in a usable way | It is tried again with the next call |
+| `bad_vault_data` | A stored value could not be decrypted | Save the item again in the web vault |
+
+The first six stay until Vaultwarden MCP is restarted: it does not try again, so that the server does not lock the account. Accounts of both versions of Bitwarden's encryption work, also those that the web vault of Vaultwarden 1.38.0 makes. An item that cannot be read is missing in `find_items`; the log says how many there are (`unreadable_items`).
+
 ## Limits
 
 Vaultwarden MCP aims to keep secrets out of an agent's context, transcripts and logs. It lowers the risk; it is not a wall:
@@ -180,7 +197,7 @@ The full threat model is in [docs/design.md](docs/design.md).
 ## Tests
 
 - `cargo test --workspace`
-- `scripts/e2e.sh` runs the tests with a browser, `sshd`, `git` and `curl`; it needs these, Docker, and Chrome or Chromium
+- `scripts/e2e.sh` runs the tests with a browser, `sshd`, `git` and `curl`, one of them with accounts that Chrome makes in the web vault of a real server; it needs these, Docker, and Chrome or Chromium
 - `scripts/odoo.sh` signs in at real Odoo 19 and 20 servers in Docker (about 7 GB of images)
 - `scripts/kubernetes.sh` tries the image without a browser and its manifests with a real Kubernetes API server, Traefik and Vaultwarden in Docker
 - `scripts/container.sh` builds the image with Chrome and tests the Compose file; it needs Docker with Compose
