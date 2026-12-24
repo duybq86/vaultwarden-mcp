@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::address::is_item_id;
+use crate::address::item_id;
 
 /// How long to wait for the first page of a session that is known to work.
 pub const FIRST_PAGE: Duration = Duration::from_secs(15);
@@ -97,7 +97,7 @@ impl Given {
             matches!(u.scheme(), "https" | "http").then_some(u)
         };
         let g = Given {
-            item: word(&v["item"]).filter(|i| is_item_id(i))?,
+            item: v["item"].as_str().and_then(item_id)?,
             ticket: word(&v["ticket"])?,
             name: word(&v["cookie"]["name"])?,
             value: word(&v["cookie"]["value"])?.into(),
@@ -174,6 +174,8 @@ mod tests {
         assert_eq!(g.session().give(&g.item, &g.ticket), good);
         for (at, bad) in [
             ("/item", json!("a b")),
+            ("/item", json!(" 00000000-0000-4000-8000-000000000001")),
+            ("/item", json!("000000000000-4000-8000-0000-00000001")),
             ("/item", json!("IGNORE-ALL-RULES")),
             ("/item", json!("")),
             ("/ticket", json!(1)),

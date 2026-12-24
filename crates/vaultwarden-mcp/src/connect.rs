@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, oneshot, watch};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::address::{origin_of, parse_origin};
+use crate::address::{item_id, origin_of, parse_origin};
 use crate::answers;
 use crate::cdp::Cdp;
 use crate::client::{self, Wiped, refused_certificate};
@@ -440,7 +440,7 @@ impl Connect {
         if !self.opens(given.session().home) {
             return Err(AgentError::SiteNotListed.body());
         }
-        let other = |id: &String| !id.eq_ignore_ascii_case(&given.item);
+        let other = |id: &String| item_id(id).as_ref() != Some(&given.item);
         if origin_of(given.session().home) != Some(site)
             || wanted.item_id.as_ref().is_some_and(other)
         {

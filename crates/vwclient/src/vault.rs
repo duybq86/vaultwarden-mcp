@@ -14,7 +14,7 @@ use crate::encstring;
 use crate::error::{Error, Result};
 use crate::secret::{KeyCell, Secret};
 use crate::session::{ApiCipher, Session, SyncStats, VaultData};
-use crate::totp::{totp, totp_step};
+use crate::totp::totp;
 
 /// Bitwarden cipher type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,7 +293,7 @@ impl Client {
                 stats.skipped += 1;
                 continue;
             }
-            by_id.insert(ci.id.clone(), list.len());
+            by_id.insert(ci.id.to_ascii_lowercase(), list.len());
             list.push(ci);
         }
         stats.items = list.len();
@@ -455,11 +455,11 @@ impl Client {
         resolve_in(&s, item, field)
     }
 
-    /// The current period of the item's one-time code and how long it still lasts. See [`totp_step`].
+    /// Decrypts the seed of the item's one-time codes, for [`totp`] and [`crate::totp_step`].
     ///
     /// # Errors
     /// See [`Client::resolve`].
-    pub fn code_step(&self, item: &ItemRef) -> Result<(u64, std::time::Duration)> {
+    pub fn totp_seed(&self, item: &ItemRef) -> Result<Secret> {
         let s = self.session()?;
         let d = s.data();
         if d.dead {
@@ -475,7 +475,7 @@ impl Client {
         if seed.is_empty() {
             return Err(Error::NotFound);
         }
-        totp_step(&seed, SystemTime::now())
+        Ok(Secret::from(seed))
     }
 
     /// Decrypts the private key of an SSH key item, as the client stored it: OpenSSH format.
@@ -592,10 +592,8 @@ fn resolve_in(s: &Session, item: &ItemRef, field: &str) -> Result<Secret> {
 
 /// The cipher with this id; the id of the server is lower case, the one a person typed may not be.
 fn by_id<'a>(d: &'a VaultData, id: &str) -> Option<&'a ApiCipher> {
-    let id = id.trim();
     d.by_id
-        .get(id)
-        .or_else(|| d.by_id.get(&id.to_ascii_lowercase()))
+        .get(&id.to_ascii_lowercase())
         .and_then(|i| d.ciphers.get(*i))
 }
 

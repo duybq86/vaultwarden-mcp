@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use url::Url;
-use vwclient::{ItemRef, Passkey};
+use vwclient::Passkey;
 use zeroize::Zeroizing;
 
 use crate::error::{AgentError, Result};
@@ -18,7 +18,7 @@ use crate::guard::Guard;
 use crate::origin::Binding;
 use crate::passkey;
 use crate::site::{Answer, Form, Site, forms};
-use crate::vault::Vault;
+use crate::vault::{self, Account};
 
 const LOGIN: &str = "/web/login";
 const CODE: &str = "/web/login/totp";
@@ -44,13 +44,13 @@ pub struct Codes(Mutex<HashMap<String, u64>>);
 
 impl Codes {
     /// Waits for a period whose code was not sent yet and that lasts long enough, and marks it as used.
-    async fn next(&self, vault: &Vault, item: &ItemRef) -> Result<()> {
+    async fn next(&self, item: &str, codes: &vault::Codes) -> Result<()> {
         loop {
-            let (step, left) = vault.code_step(item)?;
+            let (step, left) = codes.step()?;
             {
                 let mut used = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-                if left >= MARGIN && used.get(&item.id).is_none_or(|u| *u != step) {
-                    used.insert(item.id.clone(), step);
+                if left >= MARGIN && used.get(item).is_none_or(|u| *u != step) {
+                    used.insert(item.to_owned(), step);
                     return Ok(());
                 }
             }
@@ -67,8 +67,7 @@ pub struct Login<'a> {
 
 /// What a sign-in may use.
 pub struct Means<'a> {
-    pub vault: &'a Vault,
-    pub item: &'a ItemRef,
+    pub account: &'a Account,
     pub binding: &'a Binding,
     pub guard: &'a Guard,
     pub codes: &'a Codes,
@@ -152,11 +151,8 @@ impl Login<'_> {
                 self.step(&a, AgentError::PasskeyRejected)?
             }
             None => {
-                let user = self.with.vault.username(self.with.item)?;
-                let password =
-                    self.with
-                        .vault
-                        .secret(self.with.item, "password", self.with.guard)?;
+                let user = self.with.account.username()?;
+                let password = self.with.account.password(self.with.guard)?;
                 let fields: [(&str, &[u8]); 4] = [
                     ("csrf_token", token),
                     ("login", user.expose()),
@@ -164,6 +160,7 @@ impl Login<'_> {
                     ("type", b"password"),
                 ];
                 let a = self.site.post_form(LOGIN, &fields).await?;
+                drop(password);
                 self.step(&a, AgentError::PasswordRejected)?
             }
         };
@@ -237,14 +234,9 @@ impl Login<'_> {
         }
         let page = self.site.get(CODE).await?;
         let (_, token) = form_with(&page, &["totp_token"]).ok_or(AgentError::SiteUnsupported)?;
-        self.with
-            .codes
-            .next(self.with.vault, self.with.item)
-            .await?;
-        let code = self
-            .with
-            .vault
-            .secret(self.with.item, "totp", self.with.guard)?;
+        let codes = self.with.account.codes(self.with.guard)?;
+        self.with.codes.next(&self.with.account.id, &codes).await?;
+        let code = codes.now(self.with.guard)?;
         let fields: [(&str, &[u8]); 2] = [
             ("csrf_token", token.as_bytes()),
             ("totp_token", code.expose()),

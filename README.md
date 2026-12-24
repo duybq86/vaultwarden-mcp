@@ -49,14 +49,14 @@ site = "odoo"
 - Nothing else is needed: no Chrome, and no `executable`. The item needs the address of the site, like `https://odoo.example.com`
 - For Orca, register the MCP server over stdio, so that it runs in the workspace of the agent. The answer of `web_login` has the id of the tab, for `orca snapshot --page <id>`
 - Every item gets a profile of its own in Orca, `vaultwarden-mcp <item id>`. **The session stays there until you sign out or delete the profile** (`orca tab profile list`, `orca tab profile delete --profile <id>`); with DevTools it ends with the MCP server
-- A page that is not the login page of Odoo 19 or 20 gives `site_unsupported`, and no password is sent. So do captchas, a choice between databases, and the versions in between
+- A page that is not the login page of Odoo 19 or 20 gives `site_unsupported`, and no password is sent. So do captchas, a choice between databases, and the versions in between. The same error for the page of the one-time code comes after the site has taken the password; then no code is sent, and the session is ended
 - To try it with a made-up Odoo: `scripts/odoo.sh keep` starts two and says how to sign in and how to remove them
 
 [The design](docs/design.md#sign-in-over-http) says how it works and what is left open.
 
 ### All items of the account
 
-Instead of a rule for each item, the agent can use every Odoo item that the account of Vaultwarden MCP sees. You then share and take away items in the web vault, and a change counts within a minute, without a restart.
+Instead of a rule for each item, the agent can use every Odoo item that the account of Vaultwarden MCP sees. You then share and take away items in the web vault, and a change counts for sign-ins that begin a minute later, without a restart.
 
 ```toml
 [all_items]
@@ -67,6 +67,7 @@ site = "odoo"
 - **Whoever has the token gets into every one of these accounts.** Whoever can edit an item there can change its address, and so where the password goes
 - So give Vaultwarden MCP an account of its own that is in one collection only, made for it and read only for it. Its personal vault counts too: leave it empty. `find_items` shows all it can see
 - A rule for an item comes first, also when it has expired. SSH keys and TLS certificates always need one
+- A sign-in that is under way goes on with the item as it was when it began, and sends the old password to the old address only
 - An item with a passkey is signed in with that, else with the password. Prefer passkeys: they cannot be sent to a wrong site
 - Taking an item away does not end sessions that exist. Sign them out in Odoo
 
@@ -147,7 +148,7 @@ The server and `connect` have to be of the same version. After an update of one,
 
 Both need [deploy/seccomp.json](deploy/seccomp.json), which allows three more kernel calls than Docker does, two of them only in part. [The design](docs/design.md#network-filter) explains why, and what it costs. The Compose file uses HTTP, which is not encrypted, on a network inside one machine. If it leaves the machine, put a TLS proxy in front, as the Kubernetes example does, and set `url` in `[daemon]` to its `https://` address. Otherwise the answers lead clients back to HTTP, and they send the token there. The proxy has to pass the `Host` header on.
 
-Both proxies refuse private addresses. A site on one has to be listed with host, port (443 if none is given) and address: `internal` in the rule, and `--internal` for the agent's browser. Loopback, link-local and metadata addresses stay closed, and for the agent's browser every address of the vault. So a site that shares its address with the vault, for example behind the same ingress, cannot be used in the agent's browser.
+Both proxies refuse private addresses. A site on one has to be listed with host, port (443 if none is given) and address: `internal` in the rule, and `--internal` for the agent's browser. Loopback, link-local and metadata addresses stay closed, and for the agent's browser every address of the vault. The one exception is a site that is itself `localhost` with `site = "odoo"`: `[all_items]` needs it in `internal`, and where it is listed only the addresses listed are used. So a site that shares its address with the vault, for example behind the same ingress, cannot be used in the agent's browser.
 
 ### If you tried it under its old name
 

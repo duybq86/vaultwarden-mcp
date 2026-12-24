@@ -85,13 +85,11 @@ impl Internal {
         })
     }
 
-    /// Whether it opens this machine itself for the host and port of this address.
+    /// Whether it is for the host and port of this address.
     #[must_use]
-    pub fn opens_loopback(&self, u: &url::Url) -> bool {
+    pub fn is_for(&self, u: &url::Url) -> bool {
         let host = u.host_str().unwrap_or("").trim_matches(['[', ']']);
-        self.net.is_loopback()
-            && self.place.0 == host
-            && Some(self.place.1) == u.port_or_known_default()
+        self.place.0 == host && Some(self.place.1) == u.port_or_known_default()
     }
 
     fn covers(&self, ip: IpAddr) -> bool {
@@ -248,8 +246,17 @@ impl Reach {
     }
 }
 
+/// Those of the addresses that are loopback, and when `internal` lists the host and port of the site, only those it lists.
+fn on_this_machine(found: Vec<IpAddr>, site: &url::Url, internal: &[Internal]) -> Vec<IpAddr> {
+    let listed: Vec<_> = internal.iter().filter(|i| i.is_for(site)).collect();
+    let fine = |ip: &IpAddr| listed.is_empty() || listed.iter().any(|i| i.covers(*ip));
+    (found.into_iter())
+        .filter(|ip| ip.is_loopback() && fine(ip))
+        .collect()
+}
+
 /// The addresses of a site that this process itself signs in to, looked up once. A name that is loopback by itself (`localhost`) leads
-/// there and nowhere else. Any other name leads to public addresses and to those that `internal` lists for it.
+/// there and nowhere else, and when `internal` lists its host and port, only to the addresses listed. Any other name leads to public addresses and to those that `internal` lists for it.
 ///
 /// # Errors
 /// [`AgentError::NavigationFailed`] for a name without an address, [`AgentError::AddressRefused`].
@@ -258,8 +265,7 @@ pub async fn site_addresses(site: &url::Url, internal: Vec<Internal>) -> Result<
     let reach = Reach::sign_in(&origin, &[], internal);
     let place = reach.item.iter().next().ok_or(AgentError::BadArguments)?;
     if is_loopback(site) {
-        let mut found = system_lookup(place.0.clone()).await;
-        found.retain(IpAddr::is_loopback);
+        let found = on_this_machine(system_lookup(place.0.clone()).await, site, &reach.internal);
         return if found.is_empty() {
             Err(AgentError::AddressRefused)
         } else {
@@ -631,6 +637,29 @@ pub fn possible() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_this_machine_only_the_listed_addresses_count() {
+        let site = "http://localhost:8069/".parse().unwrap();
+        let all = ["127.0.0.1", "127.0.0.2", "::1", "10.0.0.1"].map(|a| a.parse().unwrap());
+        for (internal, want) in [
+            (&[][..], &["127.0.0.1", "127.0.0.2", "::1"][..]),
+            (&["localhost:8069=127.0.0.1"], &["127.0.0.1"]),
+            (&["localhost:8069=::1"], &["::1"]),
+            (&["localhost:8069=127.0.0.0/8"], &["127.0.0.1", "127.0.0.2"]),
+            (&["localhost:8069=10.0.0.0/8"], &[]),
+            // for another port, so this one has none
+            (&["localhost:80=::1"], &["127.0.0.1", "127.0.0.2", "::1"]),
+        ] {
+            let list: Vec<_> = internal
+                .iter()
+                .map(|i| Internal::parse(i).unwrap())
+                .collect();
+            let got = on_this_machine(all.to_vec(), &site, &list);
+            let got: Vec<_> = got.iter().map(ToString::to_string).collect();
+            assert_eq!(got, want, "{internal:?}");
+        }
+    }
 
     async fn ask(proxy: &str, host: &str, port: u16) -> (u8, TcpStream) {
         let mut c = TcpStream::connect(proxy).await.unwrap();

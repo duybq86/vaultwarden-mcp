@@ -133,19 +133,20 @@ In the private browser the sign-in starts at `url` when it names a page where th
 
 One TOML file, read at start (`config.example.toml`). It must belong to the user or root, and nobody else may be able to
 change it. The file is opened once and the open file is checked, so it cannot be swapped in between. It refuses unknown fields, so a misspelt rule is an error and not a
-silent gap. A rule names one item id, exactly one action, and optionally `expires` and `max_uses` (default 20 per run). The actions are `web_login` and
+silent gap. A rule names one item by its id, exactly one action, and optionally `expires` and `max_uses` (default 20 per run). The actions are `web_login` and
 `passkey_login` (section 8), `ssh_sign` (section 9) and `tls_export` (section 10). Settings that belong to another action are refused. For web sites, `site` says what kind of site it is; without it the private browser is used.
+The id is a UUID with its hyphens and nothing around it; any other text is refused at start. It is kept in lower case, and rules, the count of uses, `web_login` and `connect` all compare this one form.
 A restart resets the count, so `max_uses` limits runaway loops and is not a hard quota.
 
 ### All items of the account
 
 With the table `[all_items]` an agent may use every item that the account of the server can see. Then the vault says what is allowed: whoever shares an item with that account, or takes it away, does what a rule in the file did before. It is off when the table is missing.
 
-- It is for web sign-ins only, and only for the kind of site that `site` names, for now Odoo. An item with a passkey is used with that, else with its password. Any other site gives `site_unsupported`, and no password is sent. SSH keys and TLS certificates still need a rule.
+- It is for web sign-ins only, and only for the kind of site that `site` names, for now Odoo. An item with a passkey is used with that, else with its password. Any other site gives `site_unsupported` at its login page, and no password is sent. SSH keys and TLS certificates still need a rule.
 - **A rule that names an item comes first, whatever it says.** When it has expired, is used up or is for something else, the table does not help. The table lends it nothing either, neither `internal` nor `ca_file`.
 - `expires` and `max_uses` have the same meaning as in a rule. Uses are counted for each item, by its id in the vault, and the log names that id.
-- `internal` opens private addresses as in a rule. An item for `localhost` has to be listed too, unlike in a rule: else an item could lead the server to its own machine.
-- The copy of the vault is at most 60 seconds old when it is used. So an item that was shared, changed or taken away can go unnoticed for a minute, and no restart is needed. When the vault cannot be asked, the call fails; an older copy is not used. **A session that was made before stays**: to end it, sign it out at the site or change the password there.
+- `internal` opens private addresses as in a rule. An item for `localhost` has to be listed too, unlike in a rule: else an item could lead the server to its own machine. In both cases, when the host and port are listed, only the addresses listed are used.
+- A sign-in begins with a copy of the vault that was fetched at most 60 seconds before, counted from the end of that fetch. So an item that was shared, changed or taken away can go unnoticed for a minute, and no restart is needed. A sign-in that has begun does not look again (see below). When the vault cannot be asked, the call fails; an older copy is not used. **A session that was made before stays**: to end it, sign it out at the site or change the password there.
 
 **What it costs.** Two groups get more than with rules:
 
@@ -153,6 +154,14 @@ With the table `[all_items]` an agent may use every item that the account of the
 - Whoever can edit an item in the collection can change its address, and the password goes there at the next sign-in, if that place looks like the login page of Odoo. A passkey does not have this problem: its signature is for one site only. With a rule, `origins` can hold the address; here nothing does.
 
 So the account of the server should be one of its own, a member of one collection that is made for it, read only, and few should be able to edit that collection. Its personal vault counts too and should be empty. `find_items` without arguments lists all it sees, so it is the way to check.
+
+### One state of the vault for each sign-in
+
+Only one sign-in runs at a time. When its turn comes, it takes everything from one state of the vault: which item is meant and that the user name is the only one of its kind, the rule, the addresses, the kind of sign-in, and the user name with the password and the seed of the codes, or the passkey (`vault::View`, `vault::Account`). No new copy can come in between. After that it does not read the vault again.
+
+- **An old password goes to the old address only.** When the item gets another address, name or password meanwhile, or is taken away, the sign-in that runs ends as it began, and the next one sees the change. Never does a password of one state go to an address of another.
+- What was looked at before the turn came only serves to refuse early. It is thrown away.
+- The price: password and seed are in memory from the start of the sign-in until they are used, and not only at the moment of use. Each is handed out once and wiped after that, or at the end of the sign-in. Taking an item away does not stop a sign-in that runs; stopping the server does.
 
 Page binding (`origin.rs`):
 
@@ -293,14 +302,14 @@ that nothing but the session is handed over.
 
 **The kind of site is in the rule and is never guessed.** Before a secret is used, the site has to show that it is what the rule says: one form of
 the class and target that Odoo uses, with a token of its format; an answer that names version 19 or 20; for a passkey the field for it; and no
-key of a captcha. Anything else is `site_unsupported`, and no secret was sent. This keeps passwords away from pages that we do not
+key of a captcha. Anything else is `site_unsupported`, and no secret was sent. The page for the one-time code is checked in the same way. When it is not known, the error is the same, but the site has already accepted the password: no code is sent, and the session is ended. This keeps passwords away from pages that we do not
 understand. It is no proof that the site is honest: what makes the site the right one is its address and certificate.
 
 Steps:
 
 1. Look for the agent's browser. Without it there is no reason to use a secret.
 2. Look up the name of the site once. Public addresses are used, private ones only when `internal` in the rule lists them for this host and
-   port, and `localhost` only when the item itself says `localhost`. No other address is ever connected to. Loopback, link-local and metadata
+   port, and `localhost` only when the item itself says `localhost`; when `internal` lists that host and port, only the addresses it lists. No other address is ever connected to. Loopback, link-local and metadata
    addresses stay closed for every other name, as in the network filter (section 7).
 3. Get the login page and check it, as above.
 4. Send user name and password, or a signature of the passkey, to `/web/login`. The target is fixed here; what the form says does not count,
@@ -639,7 +648,7 @@ operator can tell from the rule what a site will get. A rule written before pass
 | The page is allowed by the rules, including "exact" and "starts with", and **its own** host is the relying party id or below it | Vaultwarden MCP | Before the key goes in, and before any document loads in the tab while it is in |
 | The relying party id is not a public suffix such as `co.uk`, and fits the origin that asks | Chrome | At each request of a page |
 | Related origins (a site lets other domains use its passkeys) | Never reached | The second check refuses such pages, although Chrome would allow them |
-| Key: PKCS#8, elliptic curve P-256, parsed as a whole; counter 0; one fitting passkey in the item | Vaultwarden MCP | Before a browser starts (`unsupported_passkey`) |
+| Key: PKCS#8, elliptic curve P-256, parsed as a whole; counter 0; one fitting passkey in the item for the site where the sign-in starts, or in the private browser, when that site has none, one for its other addresses | Vaultwarden MCP | Before a browser starts (`unsupported_passkey`) |
 
 A counter above 0 would have to be written back to the vault, which is read only here. A missing or unreadable counter is
 refused with `bad_vault_data`; the official browser extension stores a counter of 0. An item without a passkey gives `no_passkey`.
@@ -886,6 +895,8 @@ The end-to-end tests check that:
   Vaultwarden MCP prepares the form, gets nothing;
 - the private browser gets no environment variable outside the list, sends no WebRTC packet over UDP and looks up no name for
   STUN, `dns-prefetch` or `preconnect`;
+- when the item gets another address, name, password or seed, or is taken away while the browser loads the login page or the page for the code, the sign-in ends as
+  it began, and the new address gets nothing;
 - a refused password is sent once, and uses are counted;
 - after a client hangs up, and after `kill -9`, also in the middle of the hand-over, no session is left in the agent's browser;
 - in the same cases no process of the private browser is left. Its directory is gone at once in

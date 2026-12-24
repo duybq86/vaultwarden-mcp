@@ -14,6 +14,8 @@ use common::remote::{Remote, TOKEN, pass_on, tls_site};
 use common::{PASSWORD, SEED, Server, TestVault, USER, login_item, stand_in};
 use p256::pkcs8::EncodePrivateKey as _;
 use serde_json::{Value, json};
+use vaultwarden_mcp::mcp::{Search, Wanted};
+use vaultwarden_mcp::service::Service;
 use vwclient::testkit::{Item, Req, Resp, Server as Web};
 
 const CSRF: &str = "0123456789abcdef0123456789abcdef01234567o1800000000";
@@ -106,7 +108,7 @@ fn odoo(kind: &str, r: &Req, evil: &str) -> Resp {
             if !has("csrf_token", CSRF) || !(password || passkey) || kind == "refuse" {
                 return login_page("<p class='alert alert-danger'>Wrong login/password</p>");
             }
-            if kind == "code" { to(303, "/web/login/totp") } else { to(303, "/odoo") }
+            if kind == "code" || (kind == "code after password" && password) { to(303, "/web/login/totp") } else { to(303, "/odoo") }
         }
         ("GET", "/web/login/totp") => html(&format!(
             "<form method='POST' action=''><input type='hidden' name='csrf_token' value='{CSRF}'/><input name='totp_token'/></form>
@@ -1363,4 +1365,247 @@ async fn many_items_come_in_pages() {
         assert_eq!(r["error"], "bad_arguments");
     }
     s.finish().await;
+}
+
+/// A made-up Odoo that waits before it answers the request in `at`, for as long as something is there.
+struct Held {
+    w: World,
+    at: Arc<Mutex<&'static str>>,
+}
+
+type SignIn = tokio::task::JoinHandle<Result<Value, Value>>;
+
+impl Held {
+    /// Items: 0 the account, 1 another one, both of the same site.
+    async fn new() -> Self {
+        let w = world("").await;
+        let at = Arc::new(Mutex::new(""));
+        let (l, a) = (Arc::clone(&w.log), Arc::clone(&at));
+        let web = Web::start(move |r| {
+            let r = keep(&l, r);
+            let line = format!("{} {}", r.method, r.path);
+            while *a.lock().unwrap() == line {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            odoo("code after password", &r, "")
+        })
+        .await;
+        let url = web.url.replace("127.0.0.1", "localhost");
+        let vault = TestVault::with(&[
+            login_item("Account", &url),
+            Item {
+                user: "b@example.test".into(),
+                ..login_item("Other", &url)
+            },
+        ])
+        .await;
+        let [_, evil] = w._webs;
+        let _webs = [web, evil];
+        let w = World {
+            vault,
+            url,
+            _webs,
+            ..w
+        };
+        Held { w, at }
+    }
+
+    /// The same account by the rule of its own and by the one for all items.
+    fn rules(&self) -> [String; 2] {
+        let port = self.w.url.rsplit(':').next().unwrap();
+        let all = format!("[all_items]\nsite = 'odoo'\ninternal = ['localhost:{port}=127.0.0.1']");
+        [
+            (self.w.vault.ids.iter())
+                .map(|i| rule(i, "web_login", ""))
+                .collect(),
+            all,
+        ]
+    }
+
+    fn service(&self, rules: &str) -> Arc<Service> {
+        self.w.log.lock().unwrap().clear();
+        self.w.vault.service(self.w.dir.path(), rules)
+    }
+
+    fn sign_in(&self, s: &Arc<Service>, item: Option<usize>, user: Option<&str>) -> SignIn {
+        let wanted = Wanted {
+            url: Some(self.w.url.parse().unwrap()),
+            item_id: item.map(|i| self.w.vault.ids[i].clone()),
+            username: user.map(Into::into),
+        };
+        let s = Arc::clone(s);
+        tokio::spawn(async move { s.login_for_connect(wanted).await })
+    }
+
+    /// Changes the vault, and lets the service see it, while the site keeps a sign-in waiting. Then lets that go on.
+    async fn change(&self, s: &Service, change: impl FnOnce(&TestVault)) {
+        change(&self.w.vault);
+        s.lock();
+        let now = s.find_items(&Search::default()).await;
+        now.expect("a new copy of the vault");
+        *self.at.lock().unwrap() = "";
+    }
+
+    fn account(&self) -> Item {
+        login_item("Account", &self.w.url)
+    }
+
+    /// What was sent in the field of all forms.
+    fn sent(&self, field: &str) -> Vec<String> {
+        let log = self.w.log.lock().unwrap();
+        let posts = log.iter().filter(|(_, r)| r.method == "POST");
+        posts.filter_map(|(_, r)| r.form().remove(field)).collect()
+    }
+}
+
+/// Password, name, code and address of a sign-in belong together: all of them are as they were when it began, whatever happens to the item.
+async fn keeps_to_the_item_as_it_was(rules: usize) {
+    let h = Held::new().await;
+    let rules = &h.rules()[rules];
+    let evil = h.w._webs[1].url.replace("127.0.0.1", "localhost");
+    let changes = [
+        (
+            "address",
+            Some(login_item("Account", &evil)),
+            "origin_mismatch",
+        ),
+        (
+            "name",
+            Some(Item {
+                user: "a@example.test".into(),
+                ..h.account()
+            }),
+            "account_unknown",
+        ),
+        (
+            "secrets",
+            Some(Item {
+                pass: "Fake-New-Pass-5521".into(),
+                totp: "JBSWY3DPEHPK3PXP".into(),
+                ..h.account()
+            }),
+            "password_rejected",
+        ),
+        ("gone", None, "not_allowed"),
+    ];
+    for at in ["GET /web/login", "GET /web/login/totp"] {
+        for (what, to, afterwards) in &changes {
+            h.w.vault.change(0, Some(&h.account()));
+            let s = h.service(rules);
+            *h.at.lock().unwrap() = at;
+            let first = h.sign_in(&s, Some(0), Some(USER));
+            h.w.wait_for(at).await;
+            h.change(&s, |v| v.change(0, to.as_ref())).await;
+            let v = first.await.unwrap();
+            let case = format!("{what} at {at} with {rules}");
+            let v = v.unwrap_or_else(|e| panic!("{e} {case}"));
+            assert_eq!(v["username"], USER, "{case}");
+            assert_eq!(h.sent("login"), [USER], "{case}");
+            assert_eq!(h.sent("password"), [PASSWORD], "{case}");
+            let code = h.sent("totp_token");
+            assert!(
+                code.len() == 1 && (-1..=0).any(|o| common::code_at(o) == code[0]),
+                "{case}"
+            );
+
+            // the next one sees the change
+            let r = h.sign_in(&s, Some(0), Some(USER)).await.unwrap();
+            assert_eq!(r.unwrap_err()["error"], *afterwards, "{case}");
+            assert_eq!(
+                h.sent("password").len(),
+                1 + usize::from(*what == "secrets"),
+                "{case}"
+            );
+        }
+    }
+    assert!(h.w.evil_log.lock().unwrap().is_empty());
+}
+
+/// A sign-in that has to wait for another one begins only after that: what was true when it was asked for does not count.
+async fn looks_at_the_vault_again(rules: usize) {
+    let h = Held::new().await;
+    let rules = &h.rules()[rules];
+    let far = login_item("Account", FAR);
+    let twin = Item {
+        user: USER.into(),
+        ..login_item("Other", &h.w.url)
+    };
+    let renamed = Item {
+        user: "a@example.test".into(),
+        ..h.account()
+    };
+    let other = Item {
+        user: "b@example.test".into(),
+        ..login_item("Other", &h.w.url)
+    };
+    // the item that changes, what it becomes, and what the waiting sign-in by the user name and by the id gets
+    let changes = [
+        (0, Some(&far), "account_unknown", "origin_mismatch"),
+        (0, Some(&renamed), "account_unknown", ""),
+        (0, None, "account_unknown", "not_allowed"),
+        (1, Some(&twin), "account_ambiguous", ""),
+    ];
+    for (item, to, by_name, by_id) in changes {
+        for (id, name, error) in [(None, Some(USER), by_name), (Some(0), None, by_id)] {
+            h.w.vault.change(0, Some(&h.account()));
+            h.w.vault.change(1, Some(&other));
+            let s = h.service(rules);
+            *h.at.lock().unwrap() = "GET /web/login";
+            let first = h.sign_in(&s, Some(1), None);
+            h.w.wait_for("GET /web/login").await;
+            let second = h.sign_in(&s, id, name);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            h.change(&s, |v| v.change(item, to)).await;
+            first.await.unwrap().unwrap();
+            let second = second.await.unwrap();
+            let case = format!("{id:?} {name:?} {error:?} with {rules}");
+            if error.is_empty() {
+                let user = second.unwrap()["username"].clone();
+                assert_eq!(h.sent("login"), ["b@example.test", user.as_str().unwrap()]);
+            } else {
+                assert_eq!(second.unwrap_err()["error"], error, "{case}");
+                assert_eq!(h.sent("login"), ["b@example.test"], "{case}");
+            }
+        }
+    }
+}
+
+/// An item that got a passkey is used with that, and its password stays here.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_that_got_a_passkey_meanwhile() {
+    let h = Held::new().await;
+    let [_, all] = h.rules();
+    let mut keyed = passkey_item(&h.w.url, "localhost");
+    keyed.user = USER.into();
+    let s = h.service(&all);
+    *h.at.lock().unwrap() = "GET /web/login";
+    let first = h.sign_in(&s, Some(1), None);
+    h.w.wait_for("GET /web/login").await;
+    let second = h.sign_in(&s, Some(0), None);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.change(&s, |v| v.change(0, Some(&keyed))).await;
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    assert_eq!(h.sent("type"), ["password", "webauthn"]);
+    assert_eq!(h.sent("password"), [PASSWORD, ""]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_keeps_to_the_item_by_its_own_rule() {
+    keeps_to_the_item_as_it_was(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_keeps_to_the_item_by_the_rule_for_all() {
+    keeps_to_the_item_as_it_was(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_that_waited_looks_again_by_its_own_rule() {
+    looks_at_the_vault_again(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_that_waited_looks_again_by_the_rule_for_all() {
+    looks_at_the_vault_again(1).await;
 }

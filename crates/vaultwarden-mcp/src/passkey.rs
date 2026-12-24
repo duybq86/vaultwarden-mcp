@@ -51,14 +51,27 @@ pub(crate) fn private_key(p: &Passkey) -> Result<Zeroizing<Vec<u8>>> {
     from_b64url(p.key_value.expose())
 }
 
-/// The passkey of an item that may be used at its addresses.
+/// The passkey of an item for a sign-in that starts at `start`. Only with `elsewhere` one for another address of the item may be taken, when
+/// there is none for this one.
 ///
 /// # Errors
 /// [`AgentError::PasskeyMismatch`] when none belongs to one of the addresses. [`AgentError::UnsupportedPasskey`] for
 /// another kind of key, for one that counts its uses (the new count would have to go back into the vault, which is read
 /// only here), and when it is not clear which one to use.
-pub fn choose(keys: Vec<Passkey>, binding: &Binding) -> Result<Passkey> {
-    let mut keys = keys.into_iter().filter(|k| binding.matches_rp(&k.rp_id));
+pub fn choose(
+    keys: Vec<Passkey>,
+    binding: &Binding,
+    start: &Url,
+    elsewhere: bool,
+) -> Result<Passkey> {
+    let (here, others): (Vec<_>, Vec<_>) =
+        (keys.into_iter()).partition(|k| binding.allows_passkey(start, &k.rp_id));
+    let keys = if here.is_empty() && elsewhere {
+        others
+    } else {
+        here
+    };
+    let mut keys = (keys.into_iter()).filter(|k| binding.matches_rp(&k.rp_id));
     let key = keys.next().ok_or(AgentError::PasskeyMismatch)?;
     if keys.next().is_some()
         || key.key_algorithm != "ECDSA"
@@ -360,7 +373,8 @@ mod tests {
             match_type: vwclient::UriMatch::Default,
         };
         let b = Binding::new(&[uri], &[]);
-        let pick = |k: Vec<Passkey>| choose(k, &b).map(|k| k.rp_id);
+        let start = "https://login.a.test/".parse().unwrap();
+        let pick = |k: Vec<Passkey>| choose(k, &b, &start, false).map(|k| k.rp_id);
         assert_eq!(pick(vec![key("b.test"), key("a.test")]).unwrap(), "a.test");
         assert_eq!(
             pick(vec![key("b.test")]).unwrap_err(),
@@ -389,6 +403,39 @@ mod tests {
         ] {
             assert_eq!(pick(bad).unwrap_err(), AgentError::UnsupportedPasskey);
         }
+    }
+
+    /// An item for several sites, with a key for each.
+    #[test]
+    fn chooses_the_key_of_the_site_where_it_starts() {
+        let uris =
+            ["https://a.test", "https://b.test", "https://c.test"].map(|u| vwclient::ItemUri {
+                uri: u.into(),
+                match_type: vwclient::UriMatch::Default,
+            });
+        let b = Binding::new(&uris, &[]);
+        let pick = |start: &str, elsewhere| {
+            let keys = vec![key("a.test"), key("b.test")];
+            choose(keys, &b, &start.parse().unwrap(), elsewhere).map(|k| k.rp_id)
+        };
+        for elsewhere in [false, true] {
+            assert_eq!(pick("https://a.test/", elsewhere).unwrap(), "a.test");
+            assert_eq!(pick("https://b.test/", elsewhere).unwrap(), "b.test");
+        }
+        let c = |elsewhere| pick("https://c.test/", elsewhere).unwrap_err();
+        assert_eq!(c(false), AgentError::PasskeyMismatch);
+        assert_eq!(
+            c(true),
+            AgentError::UnsupportedPasskey,
+            "two to choose from"
+        );
+        let one = choose(
+            vec![key("a.test")],
+            &b,
+            &"https://c.test/".parse().unwrap(),
+            true,
+        );
+        assert_eq!(one.unwrap().rp_id, "a.test");
     }
 
     #[test]

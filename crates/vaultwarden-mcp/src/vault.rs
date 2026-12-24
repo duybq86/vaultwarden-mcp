@@ -1,9 +1,10 @@
 //! Lazy unlock and sync on top of `vwclient`.
 
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::MutexGuard;
 use vwclient::{
     Client, Config as ClientConfig, Credentials, Error, ItemInfo, ItemRef, Passkey, Secret,
 };
@@ -26,7 +27,7 @@ struct State {
 pub struct Vault {
     cfg: VaultConfig,
     client: Client,
-    state: Mutex<State>,
+    state: tokio::sync::Mutex<State>,
 }
 
 /// A stable device id, so that the server does not see a new device at every start.
@@ -73,7 +74,7 @@ impl Vault {
         Ok(Vault {
             cfg,
             client,
-            state: Mutex::new(State::default()),
+            state: tokio::sync::Mutex::new(State::default()),
         })
     }
 
@@ -112,7 +113,7 @@ impl Vault {
     ///
     /// # Errors
     /// [`AgentError::UnlockFailed`], [`AgentError::VaultUnavailable`].
-    pub async fn ready(&self) -> Result<()> {
+    async fn ready(&self) -> Result<MutexGuard<'_, State>> {
         let mut st = self.state.lock().await;
         if st.refused {
             return Err(AgentError::UnlockFailed);
@@ -135,28 +136,19 @@ impl Vault {
             }
             st.synced = Some(Instant::now());
         }
-        Ok(())
+        Ok(st)
     }
 
-    /// Metadata of the items with these ids. Other items are not decrypted, not even their names.
+    /// The vault as it is now, for as long as the view is kept: it is synced only through here, one at a time. Everything that belongs
+    /// together has to come from one view.
     ///
     /// # Errors
     /// See [`Vault::ready`].
-    pub async fn items(&self, ids: impl Iterator<Item = &str>) -> Result<Vec<ItemInfo>> {
-        self.ready().await?;
-        Ok(ids
-            .filter_map(|id| self.client.find_by_id(id).ok())
-            .filter_map(|r| self.client.item_info(&r).ok())
-            .collect())
-    }
-
-    /// Metadata of all items the account can see, except those in the trash.
-    ///
-    /// # Errors
-    /// See [`Vault::ready`].
-    pub async fn all_items(&self) -> Result<Vec<ItemInfo>> {
-        self.ready().await?;
-        self.client.list_items().map_err(map)
+    pub async fn view(&self) -> Result<View<'_>> {
+        Ok(View {
+            client: &self.client,
+            _still: self.ready().await?,
+        })
     }
 
     /// Makes the copy of the vault look this much older.
@@ -165,13 +157,35 @@ impl Vault {
         let mut st = self.state.lock().await;
         st.synced = st.synced.and_then(|t| t.checked_sub(by));
     }
+}
+
+/// One state of the vault. No other can take its place while this exists, so do not wait for a site or a browser with it.
+pub struct View<'a> {
+    client: &'a Client,
+    _still: MutexGuard<'a, State>,
+}
+
+impl View<'_> {
+    /// Metadata of the items with these ids. Other items are not decrypted, not even their names.
+    pub fn items<'i>(&self, ids: impl Iterator<Item = &'i str>) -> Vec<ItemInfo> {
+        ids.filter_map(|id| self.client.find_by_id(id).ok())
+            .filter_map(|r| self.client.item_info(&r).ok())
+            .collect()
+    }
+
+    /// Metadata of all items the account can see, except those in the trash.
+    ///
+    /// # Errors
+    /// [`AgentError::VaultUnavailable`].
+    pub fn all_items(&self) -> Result<Vec<ItemInfo>> {
+        self.client.list_items().map_err(map)
+    }
 
     /// One item by id; `None` when it does not exist.
     ///
     /// # Errors
-    /// See [`Vault::ready`].
-    pub async fn item(&self, id: &str) -> Result<Option<ItemRef>> {
-        self.ready().await?;
+    /// [`AgentError::BadVaultData`].
+    pub fn item(&self, id: &str) -> Result<Option<ItemRef>> {
         match self.client.find_by_id(id) {
             Ok(r) => Ok(Some(r)),
             Err(Error::NotFound) => Ok(None),
@@ -179,30 +193,49 @@ impl Vault {
         }
     }
 
-    /// Decrypts a field and registers it with the guard before returning it. `totp` gives the current code.
-    ///
-    /// # Errors
-    /// [`AgentError::MissingField`], [`AgentError::BadVaultData`].
-    pub fn secret(&self, item: &ItemRef, field: &str, guard: &Guard) -> Result<Secret> {
-        let v = self.client.resolve(item, field).map_err(map)?;
-        guard.protect(v.expose(), &format!("{}:{field}", item.id));
-        Ok(v)
+    /// The user name of an item, if it has one that can be read.
+    #[must_use]
+    pub fn username_of(&self, id: &str) -> Option<String> {
+        let item = self.client.find_by_id(id).ok()?;
+        let name = self.client.resolve(&item, "username").ok()?;
+        Some(String::from_utf8_lossy(name.expose()).into_owned())
     }
 
-    /// The current period of the item's one-time code and how long it still lasts.
+    /// What a sign-in with this item needs, for use after the view is gone. With `by_passkey` the password and the codes are left out,
+    /// else the passkeys.
+    ///
+    /// # Errors
+    /// [`AgentError::NotAllowed`] when the item does not exist, [`AgentError::BadVaultData`].
+    pub fn account(&self, id: &str, by_passkey: bool) -> Result<Account> {
+        let item = self.item(id)?.ok_or(AgentError::NotAllowed)?;
+        let hold = |get: &dyn Fn() -> vwclient::Result<Secret>| {
+            Mutex::new((!by_passkey).then(|| get().map_err(map)))
+        };
+        Ok(Account {
+            username: self.client.resolve(&item, "username").map_err(map),
+            password: hold(&|| self.client.resolve(&item, "password")),
+            seed: hold(&|| self.client.totp_seed(&item)),
+            id: item.id,
+        })
+    }
+
+    /// Decrypts the notes of an item and registers them with the guard before returning them.
     ///
     /// # Errors
     /// [`AgentError::MissingField`], [`AgentError::BadVaultData`].
-    pub fn code_step(&self, item: &ItemRef) -> Result<(u64, Duration)> {
-        self.client.code_step(item).map_err(map)
+    pub fn notes(&self, item: &ItemRef, guard: &Guard) -> Result<Secret> {
+        let v = self.client.resolve(item, "notes").map_err(map)?;
+        guard.protect(v.expose(), &format!("{}:notes", item.id));
+        Ok(v)
     }
 
     /// Decrypts the passkeys and registers the private keys with the guard before returning them.
     ///
     /// # Errors
     /// [`AgentError::NoPasskey`], [`AgentError::BadVaultData`].
-    pub fn passkeys(&self, item: &ItemRef, guard: &Guard) -> Result<Vec<Passkey>> {
-        let keys = self.client.passkeys(item).map_err(|e| match e {
+    pub fn passkeys(&self, id: &str, guard: &Guard) -> Result<Vec<Passkey>> {
+        let item = self.item(id)?.ok_or(AgentError::NotAllowed)?;
+        let keys = self.client.passkeys(&item).map_err(|e| match e {
             Error::NotFound => AgentError::NoPasskey,
             e => map(e),
         })?;
@@ -227,20 +260,72 @@ impl Vault {
             e => map(e),
         })
     }
+}
 
-    /// The user name of an item, if it has one that can be read.
-    #[must_use]
-    pub fn username_of(&self, id: &str) -> Option<String> {
-        let item = self.client.find_by_id(id).ok()?;
-        let name = self.username(&item).ok()?;
-        Some(String::from_utf8_lossy(name.expose()).into_owned())
-    }
+type Once = Mutex<Option<Result<Secret>>>;
 
+/// User name, password and seed of the codes of one item, all from the same [`View`] as the rule and the addresses they are used with. A
+/// sign-in never reads the vault again: what changes there meanwhile counts for the next one. Password and seed are given out once, and
+/// wiped when whoever took them is done, or with this.
+pub struct Account {
+    pub id: String,
+    username: Result<Secret>,
+    password: Once,
+    seed: Once,
+}
+
+impl Account {
     /// The user name: filled into the form, but not treated as a secret.
     ///
     /// # Errors
     /// [`AgentError::MissingField`], [`AgentError::BadVaultData`].
-    pub fn username(&self, item: &ItemRef) -> Result<Secret> {
-        self.client.resolve(item, "username").map_err(map)
+    pub fn username(&self) -> Result<&Secret> {
+        self.username.as_ref().map_err(|e| *e)
+    }
+
+    fn take(&self, from: &Once, what: &str, guard: &Guard) -> Result<Secret> {
+        let held = from.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let v = held.unwrap_or(Err(AgentError::MissingField))?;
+        guard.protect(v.expose(), &format!("{}:{what}", self.id));
+        Ok(v)
+    }
+
+    /// The password, once. The guard knows it before this returns.
+    ///
+    /// # Errors
+    /// [`AgentError::MissingField`], [`AgentError::BadVaultData`].
+    pub fn password(&self, guard: &Guard) -> Result<Secret> {
+        self.take(&self.password, "password", guard)
+    }
+
+    /// The source of the one-time codes, once.
+    ///
+    /// # Errors
+    /// [`AgentError::MissingField`], [`AgentError::BadVaultData`].
+    pub fn codes(&self, guard: &Guard) -> Result<Codes> {
+        self.take(&self.seed, "totp", guard).map(Codes)
+    }
+}
+
+/// Makes the one-time codes of an item.
+pub struct Codes(Secret);
+
+impl Codes {
+    /// The current period and how long it still lasts.
+    ///
+    /// # Errors
+    /// [`AgentError::MissingField`], [`AgentError::BadVaultData`].
+    pub fn step(&self) -> Result<(u64, Duration)> {
+        vwclient::totp_step(self.0.expose(), SystemTime::now()).map_err(map)
+    }
+
+    /// The code of now. The guard knows it before this returns.
+    ///
+    /// # Errors
+    /// [`AgentError::MissingField`], [`AgentError::BadVaultData`].
+    pub fn now(&self, guard: &Guard) -> Result<Secret> {
+        let code = vwclient::totp(self.0.expose(), SystemTime::now()).map_err(map)?;
+        guard.protect(code.expose(), "code");
+        Ok(code)
     }
 }

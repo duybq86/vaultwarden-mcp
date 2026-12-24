@@ -172,7 +172,7 @@ pub enum SiteKind {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllowRule {
-    /// Item id (UUID).
+    /// Item id (UUID). After reading always in lower case.
     pub item: String,
     /// Exactly one.
     pub actions: Vec<Action>,
@@ -281,7 +281,7 @@ impl Config {
     /// # Errors
     /// See [`ConfigError`].
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let c: Config = toml::from_str(text).map_err(|e| {
+        let mut c: Config = toml::from_str(text).map_err(|e| {
             let at = e.span().map_or(0, |s| s.start).min(text.len());
             ConfigError::Parse(
                 text.as_bytes()[..at]
@@ -291,6 +291,11 @@ impl Config {
                     + 1,
             )
         })?;
+        for r in &mut c.allow {
+            r.item = crate::address::item_id(&r.item).ok_or(ConfigError::Invalid(
+                "item must be the id of one item and nothing else, like 00000000-0000-4000-8000-000000000001",
+            ))?;
+        }
         c.check()?;
         Ok(c)
     }
@@ -426,7 +431,7 @@ impl Config {
                 "share.directory must be an absolute path with at most 87 characters",
             ));
         }
-        let mut ids: Vec<String> = self.allow.iter().map(|r| r.item.to_lowercase()).collect();
+        let mut ids: Vec<&str> = self.allow.iter().map(|r| r.item.as_str()).collect();
         ids.sort();
         if ids.windows(2).any(|w| w[0] == w[1]) {
             return Err(ConfigError::Invalid("an item has more than one rule"));
@@ -443,9 +448,8 @@ impl Config {
     /// The rule that names an item, if there is one.
     #[must_use]
     pub fn rule(&self, item: &str) -> Option<&AllowRule> {
-        self.allow
-            .iter()
-            .find(|r| r.item.eq_ignore_ascii_case(item))
+        let id = crate::address::item_id(item)?;
+        self.allow.iter().find(|r| r.item == id)
     }
 }
 
@@ -518,6 +522,36 @@ mod tests {
     const BASE: &str = "[vault]\nurl='https://v.test'\nemail='a@v.test'\nmaster_password_file='/x'\n[browser]\nexecutable='/b'\n";
 
     #[test]
+    fn an_item_is_named_by_its_id_in_one_form() {
+        const ID: &str = "abcdef01-0000-4000-8000-00000000000a";
+        let rule = |id: &str| format!("[[allow]]\nitem={id:?}\nactions=['web_login']\n");
+        for id in [ID.to_owned(), ID.to_uppercase()] {
+            let c = Config::parse(&format!("{BASE}{}", rule(&id))).unwrap();
+            assert_eq!(c.allow[0].item, ID);
+            for asked in [ID.to_owned(), ID.to_uppercase()] {
+                assert!(c.rule(&asked).is_some());
+            }
+            let twice = format!("{BASE}{}{}", rule(ID), rule(&id));
+            assert!(Config::parse(&twice).is_err());
+        }
+        for id in [
+            format!(" {ID}"),
+            format!("{ID} "),
+            format!("{ID}\n"),
+            format!("{{{ID}}}"),
+            ID.replace('-', ""),
+            ID.replace('-', "_"),
+            ID.replace('a', "g"),
+            "abcdef010-000-4000-8000-00000000000a".into(),
+            "*".into(),
+            String::new(),
+        ] {
+            let r = Config::parse(&format!("{BASE}{}", rule(&id)));
+            assert!(r.is_err(), "{id:?}");
+        }
+    }
+
+    #[test]
     fn denies_everything_by_default() {
         let c = Config::parse(BASE).unwrap();
         assert!(c.allow.is_empty());
@@ -544,14 +578,19 @@ mod tests {
 
     #[test]
     fn rejects_bad_rules() {
-        let rule = "[[allow]]\nitem='a'\nactions=['web_login']\n";
+        let rule =
+            "[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=['web_login']\n";
         for bad in [
             format!("{BASE}{rule}{rule}"),
             format!("{BASE}{rule}expires='tomorrow'\n"),
             format!("{BASE}{rule}origins=['https://a.test/path']\n"),
-            format!("{BASE}[[allow]]\nitem='a'\nactions=['reveal']\n"),
-            format!("{BASE}[[allow]]\nitem='a'\nactions=['web_login', 'passkey_login']\n"),
-            format!("{BASE}[[allow]]\nitem='a'\nactions=[]\n"),
+            format!(
+                "{BASE}[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=['reveal']\n"
+            ),
+            format!(
+                "{BASE}[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=['web_login', 'passkey_login']\n"
+            ),
+            format!("{BASE}[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=[]\n"),
             BASE.replace("master_password_file='/x'\n", ""),
             // choices that no longer exist must not pass silently
             format!("{BASE}[daemon]\n"),
@@ -578,7 +617,7 @@ mod tests {
 
     #[test]
     fn accepts_public_urls_and_internal_addresses() {
-        let rule = "[[allow]]\nitem='a'\nactions=['web_login']\ninternal=['a.test=10.0.0.1']\n";
+        let rule = "[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=['web_login']\ninternal=['a.test=10.0.0.1']\n";
         for url in ["https://a.test", "https://a.test:8443", "http://a:8787"] {
             let daemon = format!("[daemon]\ntoken_file='/t'\nlisten='0.0.0.0:8787'\nurl='{url}'\n");
             let text = format!("{BASE}confine_network=true\n{daemon}{rule}");
@@ -589,7 +628,7 @@ mod tests {
     #[test]
     fn rules_with_a_site_need_no_browser_program() {
         let base = BASE.replace("[browser]\nexecutable='/b'\n", "");
-        let web = "[[allow]]\nitem='a'\nactions=['web_login']\n";
+        let web = "[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=['web_login']\n";
         let odoo = format!("{web}site='odoo'\n");
         let orca = "[browser]\norca='/bin/orca'\n";
         let ok = |t: &str| Config::parse(&format!("{base}{t}")).is_ok();
@@ -605,7 +644,7 @@ mod tests {
             format!("[browser]\nexecutable='/b'\norca='/bin/orca'\n{web}"),
             format!("[browser]\norca='orca'\n{odoo}"),
             format!("{orca}[daemon]\ntoken_file='/t'\n{odoo}"),
-            "[share]\ndirectory='/run/x'\n[[allow]]\nitem='a'\nactions=['tls_export']\nsite='odoo'\n".into(),
+            "[share]\ndirectory='/run/x'\n[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=['tls_export']\nsite='odoo'\n".into(),
         ] {
             assert!(!ok(&bad), "{bad}");
         }
@@ -615,19 +654,30 @@ mod tests {
     fn ssh_and_tls_rules() {
         const HOST: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti git.test";
         let share = "[share]\ndirectory='/run/x'\n";
-        let ssh = format!("[[allow]]\nitem='a'\nactions=['ssh_sign']\nhost_keys=['{HOST}']\n");
-        let tls = "[[allow]]\nitem='b'\nactions=['tls_export']\n";
+        let ssh = format!(
+            "[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=['ssh_sign']\nhost_keys=['{HOST}']\n"
+        );
+        let tls =
+            "[[allow]]\nitem='00000000-0000-4000-8000-00000000000b'\nactions=['tls_export']\n";
         let ok = |t: &str| Config::parse(&format!("{BASE}{t}")).is_ok();
         assert!(ok(&format!("{share}{ssh}{tls}")));
         for bad in [
             ssh.clone(),
             tls.to_owned(),
-            format!("{share}[[allow]]\nitem='a'\nactions=['ssh_sign']\n"),
-            format!("{share}[[allow]]\nitem='a'\nactions=['ssh_sign']\nhost_keys=[]\n"),
-            format!("{share}[[allow]]\nitem='a'\nactions=['ssh_sign']\nhost_keys=['git.test']\n"),
+            format!(
+                "{share}[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=['ssh_sign']\n"
+            ),
+            format!(
+                "{share}[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=['ssh_sign']\nhost_keys=[]\n"
+            ),
+            format!(
+                "{share}[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=['ssh_sign']\nhost_keys=['git.test']\n"
+            ),
             format!("{share}{tls}host_keys=['{HOST}']\n"),
             format!("{share}{tls}origins=['https://a.test']\n"),
-            format!("{share}[[allow]]\nitem='a'\nactions=['web_login']\nhost_keys=['{HOST}']\n"),
+            format!(
+                "{share}[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=['web_login']\nhost_keys=['{HOST}']\n"
+            ),
             format!("[share]\ndirectory='x'\n{tls}"),
             format!("[share]\ndirectory='/{}'\n{tls}", "x".repeat(87)),
         ] {
@@ -661,7 +711,7 @@ mod tests {
     #[test]
     fn expiry() {
         let c = Config::parse(&format!(
-            "{BASE}[[allow]]\nitem='a'\nactions=['web_login']\nexpires='2030-01-01T00:00:00Z'\n"
+            "{BASE}[[allow]]\nitem='00000000-0000-4000-8000-00000000000a'\nactions=['web_login']\nexpires='2030-01-01T00:00:00Z'\n"
         ))
         .unwrap();
         let at = |s| OffsetDateTime::parse(s, &Rfc3339).unwrap();

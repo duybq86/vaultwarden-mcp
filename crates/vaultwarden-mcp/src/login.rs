@@ -6,7 +6,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 use url::Url;
-use vwclient::ItemRef;
 
 use crate::cdp::Page;
 use crate::error::{AgentError, Result};
@@ -14,7 +13,7 @@ use crate::gate::Gate;
 use crate::guard::Guard;
 use crate::origin::Binding;
 use crate::passkey::Authenticator;
-use crate::vault::Vault;
+use crate::vault::Account;
 
 const PAGE_JS: &str = include_str!("page.js");
 const POLL: Duration = Duration::from_millis(200);
@@ -54,8 +53,7 @@ impl Seen {
 
 pub(crate) struct Login<'a> {
     pub page: &'a Page<'a>,
-    pub vault: &'a Vault,
-    pub item: &'a ItemRef,
+    pub account: &'a Account,
     pub binding: &'a Binding,
     pub guard: &'a Guard,
     pub gate: &'a Gate<'a>,
@@ -133,10 +131,16 @@ impl Login<'_> {
             .await
     }
 
-    /// Decrypts a secret for the page. From here on the browser may talk to the item's origins only.
-    async fn secret(&self, field: &str) -> Result<vwclient::Secret> {
+    /// The password for the page. From here on the browser may talk to the item's origins only.
+    async fn password(&self) -> Result<vwclient::Secret> {
         self.gate.arm().await;
-        self.vault.secret(self.item, field, self.guard)
+        self.account.password(self.guard)
+    }
+
+    /// The same for the one-time code.
+    async fn code(&self) -> Result<vwclient::Secret> {
+        self.gate.arm().await;
+        self.account.codes(self.guard)?.now(self.guard)
     }
 
     fn verdict(v: &Value) -> Result<()> {
@@ -276,8 +280,8 @@ impl Login<'_> {
                 }
             }
             if name {
-                match self.vault.username(self.item) {
-                    Ok(v) => self.fill("username", &v).await?,
+                match self.account.username() {
+                    Ok(v) => self.fill("username", v).await?,
                     // a button works without it; a page that wants only the name does not
                     Err(AgentError::MissingField) if press => {}
                     Err(e) => return Err(e),
@@ -325,7 +329,7 @@ impl Login<'_> {
                     return Err(AgentError::AmbiguousForm); // one box per digit is not supported yet
                 }
                 code_margin().await;
-                let code = self.secret("totp").await?;
+                let code = self.code().await?;
                 self.fill("otp", &code).await?;
                 self.submit("otp").await?;
                 sent_otp = true;
@@ -337,15 +341,14 @@ impl Login<'_> {
                 if s.passwords > 1 {
                     return Err(AgentError::AmbiguousForm);
                 }
-                let password = self.secret("password").await?;
+                let password = self.password().await?;
                 if s.user && !sent_user {
-                    self.fill("username", &self.vault.username(self.item)?)
-                        .await?;
+                    self.fill("username", self.account.username()?).await?;
                 }
                 self.fill("password", &password).await?;
                 if s.otps == 1 {
                     code_margin().await;
-                    let code = self.secret("totp").await?;
+                    let code = self.code().await?;
                     self.fill("otp", &code).await?;
                     sent_otp = true;
                 }
@@ -356,8 +359,7 @@ impl Login<'_> {
                 continue;
             }
             if here && s.user && s.passwords == 0 && !sent_user && !sent_pass {
-                self.fill("username", &self.vault.username(self.item)?)
-                    .await?;
+                self.fill("username", self.account.username()?).await?;
                 self.submit("username").await?;
                 sent_user = true;
                 since = Instant::now();

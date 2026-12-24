@@ -60,7 +60,7 @@ pub enum AgentError {
     #[error("the page shows more than one password field; nothing was filled in")]
     AmbiguousForm,
     #[error(
-        "this is not the login page of the kind of site that the rule names, in a version that is known, or it wants something that cannot be done here, such as a captcha or the choice of a database; no password, code or passkey was used"
+        "this is not the login page of the kind of site that the rule names, in a version that is known, or it wants something that cannot be done here, such as a captcha or the choice of a database; no password or passkey was used, unless it is the page for the one-time code that is not known: then the site has accepted the password, and no code was sent"
     )]
     SiteUnsupported,
     #[error(

@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use crate::address::{is_item_id, parse_origin};
+use crate::address::{item_id, parse_origin};
 
 /// Items in one answer.
 pub const MAX_ITEMS: usize = 50;
@@ -56,7 +56,7 @@ pub fn username(v: &Value) -> Option<String> {
 }
 
 fn item(v: &Value, sites: &[String]) -> Option<Value> {
-    let id = v["id"].as_str().filter(|s| is_item_id(s))?;
+    let id = v["id"].as_str().and_then(item_id)?;
     let origins = v["origins"].as_array().map_or(&[][..], Vec::as_slice);
     let has = |s: &&String| {
         origins

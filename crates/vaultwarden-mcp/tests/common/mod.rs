@@ -16,6 +16,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use url::Url;
 use vaultwarden_mcp::browser::Reaper;
 use vaultwarden_mcp::cdp::Cdp;
+use vaultwarden_mcp::config::Config;
+use vaultwarden_mcp::service::Service;
 use vwclient::testkit::{Account, Fake, Item, rand_email, real_server};
 use vwclient::{KdfParams, KdfType};
 
@@ -199,7 +201,7 @@ pub struct TestVault {
     pub ids: Vec<String>,
     /// The first address of each item, or nothing.
     pub uris: Vec<String>,
-    _fake: Option<Fake>,
+    fake: Option<Fake>,
 }
 
 impl TestVault {
@@ -226,7 +228,7 @@ impl TestVault {
                 email,
                 ids,
                 uris,
-                _fake: None,
+                fake: None,
             };
         }
         let fake = Fake::start(acct).await;
@@ -238,12 +240,44 @@ impl TestVault {
             email,
             ids,
             uris,
-            _fake: Some(fake),
+            fake: Some(fake),
         }
     }
 }
 
 impl TestVault {
+    /// Whether a test can change it.
+    pub fn is_made_up(&self) -> bool {
+        self.fake.is_some()
+    }
+
+    /// Puts something else in the place of an item, under the same id, or removes it. Only for the made-up vault.
+    pub fn change(&self, item: usize, to: Option<&Item>) {
+        let fake = self.fake.as_ref().expect("a made-up vault");
+        let id = json!(self.ids[item]);
+        let new = to.map(|i| {
+            fake.add_item(i);
+            let mut new = fake.st().ciphers.pop().unwrap();
+            new["id"] = id.clone();
+            new
+        });
+        let mut st = fake.st();
+        st.ciphers.retain(|c| c["id"] != id);
+        st.ciphers.extend(new);
+    }
+
+    /// A service in this process, whose copy of the vault a test can renew.
+    pub fn service(&self, dir: &std::path::Path, rules: &str) -> std::sync::Arc<Service> {
+        let file = dir.join("master");
+        std::fs::write(&file, MASTER).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let text = format!(
+            "[vault]\nurl = {:?}\nemail = {:?}\nmaster_password_file = {file:?}\n{rules}",
+            self.url, self.email
+        );
+        std::sync::Arc::new(Service::new(Config::parse(&text).unwrap()).unwrap())
+    }
+
     /// The arguments of `web_login` for an item, at its own address.
     pub fn ask(&self, item: usize) -> Value {
         json!({"item_id": self.ids[item], "url": self.uris[item]})

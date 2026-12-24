@@ -6,12 +6,14 @@ use serde_json::{Value, json};
 use url::Url;
 use vwclient::{ItemInfo, ItemType};
 
+use crate::address::item_id;
 use crate::answers::MAX_ITEMS;
 use crate::config::{Action, AllowRule, Config};
 use crate::error::{AgentError, Result};
 use crate::mcp::{Search, Wanted};
 use crate::origin::Binding;
 use crate::service::Service;
+use crate::vault::View;
 
 /// One item with what may be done with it.
 struct Entry<'a> {
@@ -20,6 +22,14 @@ struct Entry<'a> {
     rule: Option<Cow<'a, AllowRule>>,
     username: Option<String>,
     binding: Binding,
+}
+
+/// The account that was chosen, with the state of the vault in which this is so.
+pub(crate) struct Chosen<'a> {
+    pub view: View<'a>,
+    pub rule: Cow<'a, AllowRule>,
+    pub binding: Binding,
+    pub username: Option<String>,
 }
 
 /// Why no account was chosen, with the accounts there are, if the site is known.
@@ -64,8 +74,8 @@ fn rule_for<'a>(cfg: &'a Config, item: &ItemInfo) -> Option<Cow<'a, AllowRule>> 
     } else {
         return None;
     };
-    // The id as the vault writes it: uses are counted by it, so another spelling must not begin a new count.
-    Some(Cow::Owned(all.rule(&item.id, action)))
+    // Uses are counted by the id, so another spelling must not begin a new count.
+    Some(Cow::Owned(all.rule(&item_id(&item.id)?, action)))
 }
 
 impl Entry<'_> {
@@ -110,30 +120,32 @@ impl Entry<'_> {
 }
 
 impl Service {
-    fn entry(&self, item: ItemInfo) -> Entry<'_> {
+    fn entry(&self, view: &View<'_>, item: ItemInfo) -> Entry<'_> {
         let rule = rule_for(&self.cfg, &item);
         let origins = rule.as_ref().map_or(&[][..], |r| &r.origins);
         Entry {
             binding: Binding::new(&item.uri_rules, origins),
-            username: self.vault.username_of(&item.id),
+            username: view.username_of(&item.id),
             rule,
             item,
         }
     }
 
     /// The items an agent may know of, always in the same order. Without `all_items` those that no rule names are not even decrypted.
-    async fn entries(&self) -> Result<Vec<Entry<'_>>> {
+    fn entries(&self, view: &View<'_>) -> Result<Vec<Entry<'_>>> {
         let items = if self.cfg.all_items.is_some() {
-            self.vault.all_items().await?
-        } else if self.cfg.allow.is_empty() {
-            return Ok(Vec::new()); // no reason to open the vault
+            view.all_items()?
         } else {
-            let ids = self.cfg.allow.iter().map(|r| r.item.as_str());
-            self.vault.items(ids).await?
+            view.items(self.cfg.allow.iter().map(|r| r.item.as_str()))
         };
-        let mut all: Vec<_> = items.into_iter().map(|i| self.entry(i)).collect();
+        let mut all: Vec<_> = (items.into_iter()).map(|i| self.entry(view, i)).collect();
         all.sort_by_cached_key(|e| (e.item.name.to_lowercase(), e.item.id.clone()));
         Ok(all)
+    }
+
+    /// Whether no item can be used at all, which is no reason to open the vault.
+    fn has_none(&self) -> bool {
+        self.cfg.all_items.is_none() && self.cfg.allow.is_empty()
     }
 
     /// Metadata of the items an agent may know of.
@@ -142,7 +154,11 @@ impl Service {
     /// [`AgentError::NoAccount`] and errors of the vault.
     pub async fn find_items(&self, search: &Search) -> Result<Value> {
         let mut busy = self.busy();
-        let mut found = self.entries().await?;
+        let mut found = if self.has_none() {
+            Vec::new()
+        } else {
+            self.entries(&self.vault.view().await?)?
+        };
         if let Some(page) = &search.url {
             found.retain(|e| e.is_for(page));
             if found.is_empty() {
@@ -163,24 +179,25 @@ impl Service {
         }))
     }
 
-    /// The rule of the account that an agent means. Both the site and the account have to be named, and they have to belong together:
+    /// The account that an agent means. Both the site and the account have to be named, and they have to belong together:
     /// nothing is guessed, not even when there is only one account.
     pub(crate) async fn choose(
         &self,
         wanted: &Wanted,
-    ) -> std::result::Result<Cow<'_, AllowRule>, Unsettled> {
+    ) -> std::result::Result<Chosen<'_>, Unsettled> {
         let page = wanted.url.as_ref().ok_or(AgentError::UrlRequired)?;
         if let Some(id) = &wanted.item_id {
-            let named = self.cfg.rule(id);
+            let id = item_id(id).ok_or(AgentError::NotAllowed)?;
             // no reason to open the vault
-            match named {
+            match self.cfg.rule(&id) {
                 Some(r) if !r.signs_in() => return Err(AgentError::NotAllowed.into()),
                 Some(r) => self.usable(r)?,
                 None if self.cfg.all_items.is_none() => return Err(AgentError::NotAllowed.into()),
                 None => {}
             }
-            let item = self.vault.items([id.as_str()].into_iter()).await?.pop();
-            let e = self.entry(item.ok_or(AgentError::NotAllowed)?);
+            let view = self.vault.view().await?;
+            let item = view.items([id.as_str()].into_iter()).pop();
+            let e = self.entry(&view, item.ok_or(AgentError::NotAllowed)?);
             if e.binding.is_empty() && e.rule.is_some() {
                 return Err(AgentError::NoUsableUri.into());
             }
@@ -192,9 +209,18 @@ impl Service {
             if wanted.username.is_some() && wanted.username != e.username {
                 return Err(AgentError::AccountUnknown.into());
             }
-            return Ok(rule);
+            return Ok(Chosen {
+                view,
+                rule,
+                binding: e.binding,
+                username: e.username,
+            });
         }
-        let mut here = self.entries().await?;
+        if self.has_none() {
+            return Err(AgentError::NoAccount.into());
+        }
+        let view = self.vault.view().await?;
+        let mut here = self.entries(&view)?;
         here.retain(|e| e.is_for(page));
         if here.is_empty() {
             return Err(AgentError::NoAccount.into());
@@ -214,10 +240,17 @@ impl Service {
                 accounts: Some(list(&same)),
             });
         }
-        let rule = same.pop().and_then(|e| e.rule);
-        rule.ok_or_else(|| Unsettled {
+        let unknown = || Unsettled {
             error: AgentError::AccountUnknown,
             accounts: Some(list(&others)),
+        };
+        let e = same.pop().ok_or_else(unknown)?;
+        let rule = e.rule.ok_or(AgentError::NotAllowed)?;
+        Ok(Chosen {
+            view,
+            rule,
+            binding: e.binding,
+            username: e.username,
         })
     }
 }
@@ -278,7 +311,7 @@ mod tests {
             username: None,
         };
         let r = s.choose(&wanted).await.map_err(|e| e.error)?;
-        Ok(r.item.clone())
+        Ok(r.rule.item.clone())
     }
 
     /// What is shared or taken away in the web vault counts after a minute, while the program runs.
@@ -325,11 +358,16 @@ mod tests {
         const ID: &str = "abcdef01-0000-4000-8000-00000000000a";
         let f = Fake::start(account()).await;
         f.add_item(&item("first"));
-        f.st().ciphers[0]["id"] = json!(ID);
         let dir = tempfile::tempdir().unwrap();
-        let s = service(&f.srv.url, &f.acct.email, dir.path());
-        for id in [ID.to_owned(), ID.to_uppercase()] {
-            assert_eq!(choose(&s, &id).await.as_deref(), Ok(ID));
+        for stored in [ID.to_owned(), ID.to_uppercase()] {
+            f.st().ciphers[0]["id"] = json!(stored);
+            let s = service(&f.srv.url, &f.acct.email, dir.path());
+            for id in [ID.to_owned(), ID.to_uppercase()] {
+                assert_eq!(choose(&s, &id).await.as_deref(), Ok(ID));
+            }
+            for id in [format!(" {ID}"), format!("{ID}\n"), ID.replace('-', "")] {
+                assert_eq!(choose(&s, &id).await, Err(AgentError::NotAllowed));
+            }
         }
     }
 

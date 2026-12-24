@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, oneshot, watch};
 use url::Url;
 use vwclient::{ItemType, Secret};
 
-use crate::accounts::Unsettled;
+use crate::accounts::{Chosen, Unsettled};
 use crate::browser;
 use crate::cdp::{Cdp, Page};
 use crate::config::{
@@ -29,7 +29,7 @@ use crate::login::Login;
 use crate::mcp::Wanted;
 use crate::odoo;
 use crate::orca::{Orca, Tab};
-use crate::origin::{Binding, is_loopback};
+use crate::origin::is_loopback;
 use crate::passkey::{self, Authenticator};
 use crate::session::{self, Session as WebSession};
 use crate::share::{self, Share};
@@ -435,27 +435,43 @@ impl Service {
         }
         let page = wanted.url.as_ref().ok_or(AgentError::UrlRequired)?;
         tokio::pin!(stop);
-        let rule = tokio::select! {
+        // What cannot work is refused without waiting for other sign-ins. Nothing else of this choice is used.
+        let first = tokio::select! {
             biased;
             () = &mut stop => Err(AgentError::Stopped.into()),
-            r = self.choose(wanted) => r,
+            r = self.choose_usable(wanted, who, item) => r,
         }?;
-        *item = Some(rule.item.clone());
-        if who == For::Connect && rule.site.is_none() {
-            return Err(AgentError::NoBrowser.into());
-        }
-        self.usable(&rule)?;
+        drop(first);
         let _one = self.sign_in.lock().await;
         let mut opened = Opened::default();
         let end = tokio::select! {
             biased;
-            () = stop => Err(AgentError::Stopped),
-            r = self.sign_in_with(&rule, page, wanted, who, guard, &mut opened) => r,
+            () = stop => Err(AgentError::Stopped.into()),
+            r = async {
+                let now = self.choose_usable(wanted, who, item).await?;
+                Ok(self.sign_in_with(now, page, who, guard, &mut opened).await?)
+            } => r,
         };
         if end.is_err() {
             self.take_back(opened).await;
         }
-        Ok(end?)
+        end
+    }
+
+    /// The account that is meant, if it can be used now. `item` becomes its id.
+    async fn choose_usable(
+        &self,
+        wanted: &Wanted,
+        who: For,
+        item: &mut Option<String>,
+    ) -> std::result::Result<Chosen<'_>, Unsettled> {
+        let chosen = self.choose(wanted).await?;
+        *item = Some(chosen.rule.item.clone());
+        if who == For::Connect && chosen.rule.site.is_none() {
+            return Err(AgentError::NoBrowser.into());
+        }
+        self.usable(&chosen.rule)?;
+        Ok(chosen)
     }
 
     /// Ends the session at the site and removes it from the browser, side by side: either of them may hang.
@@ -476,35 +492,36 @@ impl Service {
         tokio::join!(leave, close);
     }
 
+    /// Rule, addresses, user name and secrets all come from the state of the vault in which the account was chosen. Whatever changes in
+    /// the vault from here on is for the next sign-in: an old password goes to the old address only.
     async fn sign_in_with(
         &self,
-        rule: &AllowRule,
+        chosen: Chosen<'_>,
         page: &Url,
-        wanted: &Wanted,
         who: For,
         guard: &Guard,
         opened: &mut Opened,
     ) -> Result<(Value, Option<String>)> {
-        let id = &rule.item;
+        let Chosen {
+            view,
+            rule,
+            binding,
+            username,
+        } = chosen;
+        let rule = &*rule;
         let by_passkey = rule.allows(Action::PasskeyLogin);
-        self.usable(rule)?;
-        let item = self.vault.item(id).await?.ok_or(AgentError::NotAllowed)?;
-        // Looked at again: the item may have changed since it was chosen.
-        let binding = Binding::new(&item.uri_rules, &rule.origins);
         let start = binding.start(page).ok_or(AgentError::OriginMismatch)?;
-        let username = self.vault.username_of(&item.id);
-        if wanted.username.is_some() && wanted.username != username {
-            return Err(AgentError::AccountUnknown);
-        }
+        let account = view.account(&rule.item, by_passkey)?;
         // Judged before a browser starts: a key that does not belong here never leaves this process.
         let key = if by_passkey {
-            Some(passkey::choose(
-                self.vault.passkeys(&item, guard)?,
-                &binding,
-            )?)
+            // Over HTTP only the first site is asked. In a browser the sign-in may move to another address of the item.
+            let elsewhere = rule.site.is_none();
+            let keys = view.passkeys(&rule.item, guard)?;
+            Some(passkey::choose(keys, &binding, &start, elsewhere)?)
         } else {
             None
         };
+        drop(view);
         if let Some(SiteKind::Odoo) = rule.site {
             let v = self
                 .sign_in_to_odoo(
@@ -512,8 +529,7 @@ impl Service {
                     &start,
                     who,
                     odoo::Means {
-                        vault: &self.vault,
-                        item: &item,
+                        account: &account,
                         binding: &binding,
                         guard,
                         codes: &self.codes,
@@ -547,8 +563,7 @@ impl Service {
         );
         let login = Login {
             page: &page,
-            vault: &self.vault,
-            item: &item,
+            account: &account,
             binding: &binding,
             guard,
             gate: &gate,
@@ -613,7 +628,7 @@ impl Service {
             .filter_map(|i| Internal::parse(i))
             .collect();
         let named = self.cfg.rule(&rule.item).is_some();
-        if !named && is_loopback(start) && !internal.iter().any(|i| i.opens_loopback(start)) {
+        if !named && is_loopback(start) && !internal.iter().any(|i| i.is_for(start)) {
             return Err(AgentError::AddressRefused);
         }
         let ca = if named {
@@ -694,10 +709,17 @@ impl Service {
     /// Each key with a rule for the SSH agent, or why it cannot be used.
     async fn read_ssh_keys(&self) -> Result<Vec<(&AllowRule, Result<Public>)>> {
         let mut out = Vec::new();
-        for rule in self.rules(Action::SshSign) {
-            if let Some(item) = self.vault.item(&rule.item).await? {
-                let key = self.public_key(&rule.item, self.vault.ssh_key(&item)).await;
-                out.push((rule, key));
+        let mut pems = Vec::new();
+        let rules: Vec<_> = self.rules(Action::SshSign).collect();
+        if !rules.is_empty() {
+            let view = self.vault.view().await?;
+            for rule in rules {
+                pems.push((rule, view.item(&rule.item)?.map(|i| view.ssh_key(&i))));
+            }
+        } // else no reason to open the vault
+        for (rule, pem) in pems {
+            if let Some(pem) = pem {
+                out.push((rule, self.public_key(&rule.item, pem).await));
             } else {
                 self.known().keys.remove(&rule.item);
             }
@@ -812,9 +834,11 @@ impl Service {
         line["algorithm"] = json!(algorithm.as_str());
         self.usable(rule)?;
         // Only now the vault has to be open. The key in it may have changed since it was last read.
-        let item = self.vault.item(&rule.item).await?;
-        let item = item.ok_or(Refusal::NotAllowed)?;
-        let pem = self.vault.ssh_key(&item)?;
+        let pem = {
+            let view = self.vault.view().await?;
+            let item = view.item(&rule.item)?.ok_or(Refusal::NotAllowed)?;
+            view.ssh_key(&item)?
+        };
         let copy = Secret::from_slice(pem.expose());
         if self.public_key(&rule.item, Ok(copy)).await?.blob != request.key {
             return Err(Refusal::NotAllowed);
@@ -849,17 +873,17 @@ impl Service {
             return Err(AgentError::NotAllowed);
         }
         self.usable(rule)?;
-        let item = self.vault.item(id).await?.ok_or(AgentError::NotAllowed)?;
-        if item.kind != ItemType::Note {
-            return Err(AgentError::BadTlsItem);
-        }
-        let notes = self
-            .vault
-            .secret(&item, "notes", guard)
-            .map_err(|e| match e {
+        let notes = {
+            let view = self.vault.view().await?;
+            let item = view.item(&rule.item)?.ok_or(AgentError::NotAllowed)?;
+            if item.kind != ItemType::Note {
+                return Err(AgentError::BadTlsItem);
+            }
+            view.notes(&item, guard).map_err(|e| match e {
                 AgentError::MissingField => AgentError::BadTlsItem,
                 e => e,
-            })?;
+            })?
+        };
         let pair = blocking(move || Pair::parse(notes.expose())).await??;
         guard.protect(pair.key.as_bytes(), "tls key");
         let files_of_run = self.share.get().ok_or(AgentError::ExportFailed)?;
@@ -902,7 +926,7 @@ mod tests {
             let text = format!(
                 "[vault]\nurl = 'https://vault.example.test'\nemail = 'a@example.test'\nmaster_password_file = '/nowhere'\n\
                  [browser]\nexecutable = '/bin/false'\ncdp_endpoint = 'http://127.0.0.1:9'\n\
-                 [[allow]]\nitem = 'a'\nactions = ['web_login']\nexpires = {expires:?}\n"
+                 [[allow]]\nitem = '00000000-0000-4000-8000-00000000000a'\nactions = ['web_login']\nexpires = {expires:?}\n"
             );
             let s = Service::new(Config::parse(&text).unwrap()).unwrap();
             assert_eq!(s.take_use(&s.cfg.allow[0]), want);

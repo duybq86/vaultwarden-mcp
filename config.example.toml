@@ -46,12 +46,12 @@ cdp_endpoint = "http://127.0.0.1:9222"
 # directory = "/run/user/1000/vaultwarden-mcp"
 
 # Instead of a rule for each item: opens every item that the account can see, for signing in to Odoo 19 and 20. What is shared with the
-# account or taken away in the web vault counts within a minute. Whoever has the token can then use all of them, and whoever can edit such
+# account or taken away in the web vault counts for sign-ins that begin a minute later. Whoever has the token can then use all of them, and whoever can edit such
 # an item can change where its password goes. So use an account that sees one collection made for this and has an empty personal vault. An item with a rule below
 # keeps to that rule. SSH keys and TLS certificates always need a rule.
 # [all_items]
 # site = "odoo"
-# internal = ["odoo.example.com=10.1.2.3"]    # as in a rule; here an item for localhost has to be listed too
+# internal = ["odoo.example.com=10.1.2.3"]    # as in a rule; here localhost has to be listed too, with its address
 # ca_file = "/etc/ssl/private-ca.pem"
 # expires = "2027-06-30T00:00:00Z"
 # max_uses = 20    # of each item, per run of the server

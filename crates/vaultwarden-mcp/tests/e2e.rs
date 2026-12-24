@@ -11,6 +11,7 @@ use common::{
     AgentBrowser, PASSWORD, SEED, Server, TestVault, USER, allow, assert_clean, code_at, login_item,
 };
 use serde_json::json;
+use vaultwarden_mcp::mcp::{Search, Wanted};
 use vwclient::testkit::{Item, Req, Resp, Server as Web};
 
 /// Every request a fake server got: method, path, query, body.
@@ -250,6 +251,8 @@ struct World {
     evil: Web,
     log: Log,
     evil_log: Log,
+    /// The site does not answer for this path while it is here.
+    held: Arc<Mutex<&'static str>>,
 }
 
 /// Items: 0 the site, 1 another item of the site, 2 bound to exactly `/exact`, 3 to `/focus`, 4 to
@@ -275,7 +278,16 @@ async fn world() -> World {
     .await;
     let log = Log::default();
     let (l, e) = (Arc::clone(&log), evil.url.clone());
-    let web = Web::start(move |r| site(&r, &l, &e)).await;
+    let held = Arc::new(Mutex::new(""));
+    let h = Arc::clone(&held);
+    let web = Web::start(move |r| {
+        let answer = site(&r, &l, &e);
+        while !r.path.is_empty() && *h.lock().unwrap() == r.path {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        answer
+    })
+    .await;
     let exact = |p: &str| Item {
         uri_match: Some(3),
         ..login_item("Exact", &format!("{}{p}", web.url))
@@ -295,6 +307,7 @@ async fn world() -> World {
         evil,
         log,
         evil_log,
+        held,
     }
 }
 
@@ -912,4 +925,71 @@ async fn no_rules_means_the_vault_stays_closed() {
         json!(false)
     );
     s.finish().await;
+}
+
+/// What changes in the vault while the browser is at `path` is for the next sign-in.
+async fn keeps_to_the_item_as_it_was(path: &'static str) {
+    let w = world().await;
+    if !w.vault.is_made_up() {
+        eprintln!("skipped: needs the made-up vault");
+        return;
+    }
+    let account = login_item("Test shop", &format!("{}/login", w.web.url));
+    let far = login_item("Test shop", &format!("{}/login", w.evil.url));
+    let changed = Item {
+        user: "a@example.test".into(),
+        pass: "Fake-New-Pass-5521".into(),
+        totp: "JBSWY3DPEHPK3PXP".into(),
+        ..login_item("Test shop", &format!("{}/login", w.web.url))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let rules = format!(
+        "[browser]\ncdp_endpoint = {:?}\nexecutable = {:?}\nlogin_timeout_seconds = 40\n{}",
+        w.agent.endpoint,
+        common::browser_program(),
+        allow(&w.vault.ids[0])
+    );
+    for to in [Some(&far), Some(&changed), None] {
+        w.vault.change(0, Some(&account));
+        w.log.0.lock().unwrap().clear();
+        let s = w.vault.service(dir.path(), &rules);
+        *w.held.lock().unwrap() = path;
+        let wanted = Wanted {
+            url: Some(format!("{}/login", w.web.url).parse().unwrap()),
+            item_id: Some(w.vault.ids[0].clone()),
+            username: None,
+        };
+        let run = Arc::clone(&s);
+        let sign_in = tokio::spawn(async move { run.web_login(wanted).await });
+        let line = format!("GET {path}");
+        for _ in 0..600 {
+            if w.log.lines().iter().any(|l| l.starts_with(&line)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!sign_in.is_finished(), "{path}");
+        w.vault.change(0, to);
+        s.lock();
+        let now = s.find_items(&Search::default()).await;
+        now.expect("a new copy of the vault");
+        *w.held.lock().unwrap() = "";
+        // the site takes only the old name, the old password and a code of the old seed
+        let v = sign_in.await.unwrap().unwrap();
+        assert_eq!(v["username"], USER, "{path}");
+        assert_eq!(w.log.posts(), ["POST /login", "POST /otp"], "{path}");
+    }
+    assert!(w.evil_log.lines().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser"]
+async fn an_item_that_changes_before_the_password() {
+    keeps_to_the_item_as_it_was("/login").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a browser"]
+async fn an_item_that_changes_before_the_code() {
+    keeps_to_the_item_as_it_was("/otp").await;
 }
