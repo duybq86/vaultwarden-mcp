@@ -147,8 +147,30 @@ pub enum AgentError {
     UnsafeBrowser,
     #[error("the browser refused a command")]
     BrowserCommand,
-    #[error("the vault could not be unlocked; the operator has to check the configuration")]
+    #[error(
+        "the vault could not be unlocked: the master password or the API key could not be read, or the server wants something else that is not possible here; the operator has to check the configuration"
+    )]
     UnlockFailed,
+    #[error(
+        "the vault server did not accept the email address with the master password or the API key; it is not tried again until the operator has corrected the configuration and restarted this server"
+    )]
+    VaultLoginRefused,
+    #[error(
+        "the vault server wants a newer client for this account; the operator has to update Vaultwarden MCP"
+    )]
+    VaultClientTooOld,
+    #[error(
+        "the vault server asks for a second step, a code or the confirmation of a new device, and that is not possible here; the operator has to give Vaultwarden MCP the personal API key of the account"
+    )]
+    VaultTwoStep,
+    #[error(
+        "the account of the vault uses an encryption that this version does not support; the operator has to look for a newer version of Vaultwarden MCP"
+    )]
+    VaultFormatUnsupported,
+    #[error(
+        "the keys of the account that the vault server sent do not fit together or have a wrong signature, so nothing was opened with them; the operator has to look into this"
+    )]
+    VaultKeysRefused,
     #[error("the vault server could not be reached or gave an unusable answer")]
     VaultUnavailable,
     #[error("a stored value could not be decrypted or has an unsupported format")]
@@ -227,6 +249,11 @@ codes! {
     UnsafeBrowser "unsafe_browser"
     BrowserCommand "browser_command"
     UnlockFailed "unlock_failed"
+    VaultLoginRefused "vault_login_refused"
+    VaultClientTooOld "vault_client_too_old"
+    VaultTwoStep "vault_two_step"
+    VaultFormatUnsupported "vault_format_unsupported"
+    VaultKeysRefused "vault_keys_refused"
     VaultUnavailable "vault_unavailable"
     BadVaultData "bad_vault_data"
 }

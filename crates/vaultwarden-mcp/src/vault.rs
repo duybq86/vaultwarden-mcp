@@ -3,6 +3,7 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::MutexGuard;
 use vwclient::{
@@ -19,8 +20,8 @@ const FRESH: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct State {
     synced: Option<Instant>,
-    /// The server refused the credentials: trying again could lock the account.
-    refused: bool,
+    /// The sign-in failed for a reason that stays: trying again would not help, and could lock the account.
+    refused: Option<AgentError>,
 }
 
 /// The vault of the configured account. Read only.
@@ -54,6 +55,18 @@ fn map(e: Error) -> AgentError {
         Error::Decrypt(_) | Error::Unsupported(_) => AgentError::BadVaultData,
         Error::Server(_) | Error::NotSynced => AgentError::VaultUnavailable,
         _ => AgentError::UnlockFailed,
+    }
+}
+
+/// What went wrong with the account as a whole: at the sign-in, or with the keys that open its items.
+fn map_account(e: Error) -> AgentError {
+    match e {
+        Error::AuthFailed => AgentError::VaultLoginRefused,
+        Error::ClientTooOld => AgentError::VaultClientTooOld,
+        Error::TwoFactorRequired { .. } | Error::NewDeviceVerification => AgentError::VaultTwoStep,
+        Error::Unsupported(_) => AgentError::VaultFormatUnsupported,
+        Error::AccountKeys(_) => AgentError::VaultKeysRefused,
+        e => map(e),
     }
 }
 
@@ -106,22 +119,31 @@ impl Vault {
             .ok_or(AgentError::UnlockFailed)?;
             cr = cr.with_api_key(id.clone(), s);
         }
-        self.client.unlock(cr).await.map_err(map)
+        self.client.unlock(cr).await.map_err(map_account)
     }
 
-    /// Unlocks if needed and syncs when the copy is older than a minute.
+    /// Unlocks if needed and syncs when the copy is older than a minute. What goes wrong here is in the log, by its code.
     ///
     /// # Errors
-    /// [`AgentError::UnlockFailed`], [`AgentError::VaultUnavailable`].
+    /// [`AgentError::VaultUnavailable`], [`AgentError::BadVaultData`], and the reasons why the account cannot be used.
     async fn ready(&self) -> Result<MutexGuard<'_, State>> {
         let mut st = self.state.lock().await;
-        if st.refused {
-            return Err(AgentError::UnlockFailed);
+        if let Some(e) = st.refused {
+            return Err(e);
         }
+        if let Err(e) = self.renew(&mut st).await {
+            Guard::new().log("vault", json!({"result": e.code()}));
+            return Err(e);
+        }
+        Ok(st)
+    }
+
+    async fn renew(&self, st: &mut State) -> Result<()> {
         if !self.client.is_unlocked() {
             st.synced = None;
             if let Err(e) = self.unlock().await {
-                st.refused = e == AgentError::UnlockFailed;
+                let passes = matches!(e, AgentError::VaultUnavailable | AgentError::BadVaultData);
+                st.refused = (!passes).then_some(e);
                 return Err(e);
             }
         }
@@ -132,11 +154,11 @@ impl Vault {
                     self.client.lock();
                     return Err(AgentError::VaultUnavailable);
                 }
-                return Err(map(e));
+                return Err(map_account(e));
             }
             st.synced = Some(Instant::now());
         }
-        Ok(st)
+        Ok(())
     }
 
     /// The vault as it is now, for as long as the view is kept: it is synced only through here, one at a time. Everything that belongs
@@ -173,12 +195,19 @@ impl View<'_> {
             .collect()
     }
 
-    /// Metadata of all items the account can see, except those in the trash.
+    /// Metadata of all items the account can see, except those in the trash and those that cannot be read here.
     ///
     /// # Errors
     /// [`AgentError::VaultUnavailable`].
     pub fn all_items(&self) -> Result<Vec<ItemInfo>> {
-        self.client.list_items().map_err(map)
+        let items = self.client.list_items().map_err(map)?;
+        let all = self.client.stats();
+        let unreadable = (all.items + all.skipped).saturating_sub(items.len());
+        if unreadable > 0 {
+            // nobody would notice otherwise that they are missing
+            Guard::new().log("vault", json!({"unreadable_items": unreadable}));
+        }
+        Ok(items)
     }
 
     /// One item by id; `None` when it does not exist.

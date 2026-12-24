@@ -905,9 +905,12 @@ async fn errors_and_echoes_hold_no_secret() {
     let mut s = Server::start_with(&vault, nowhere, &allow(&id), "Wrong-Master-5512").await;
     for _ in 0..2 {
         let r = s.tool("find_items", json!({})).await;
-        assert_eq!(r.unwrap_err(), "unlock_failed");
+        assert_eq!(r.unwrap_err(), "vault_login_refused");
     }
     let log = s.finish().await;
+    let line = r#"{"data":{"result":"vault_login_refused"},"event":"vault""#;
+    assert_eq!(log.matches(line).count(), 1, "{log}");
+    assert!(!log.contains(&vault.email), "{log}");
     assert!(!log.contains("Wrong-Master"), "{log}");
 }
 
