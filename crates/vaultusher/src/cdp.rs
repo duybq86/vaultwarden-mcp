@@ -114,7 +114,7 @@ fn hang_up(pending: &Pending, closed: &AtomicBool, signals: &Signals) {
 }
 
 /// `GET` of a small JSON document from the DevTools endpoint.
-async fn get_json(host: &str, port: u16, path: &str) -> Option<Value> {
+pub(crate) async fn get_json(host: &str, port: u16, path: &str) -> Option<Value> {
     let mut s = TcpStream::connect((host.trim_matches(['[', ']']), port))
         .await
         .ok()?;

@@ -1,11 +1,13 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
-use vaultusher::config::Config;
+use vaultusher::config::{Config, DaemonConfig};
 use vaultusher::guard::{harden_process, quiet_panics};
-use vaultusher::mcp;
+use vaultusher::http::Token;
 use vaultusher::service::Service;
+use vaultusher::{http, mcp};
 
 /// Overwrites every buffer when it is freed: the copies that JSON, TLS and pipes make of a secret end there.
 #[global_allocator]
@@ -14,15 +16,17 @@ static ALLOCATOR: zeroizing_alloc::ZeroAlloc<std::alloc::System> =
 
 const USAGE: &str =
     "usage: vaultusher serve --config <file>    MCP server on standard input and output
+       vaultusher daemon --config <file>   MCP server over HTTP
        vaultusher check --config <file>    check the configuration without contacting anything";
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
     quiet_panics();
     harden_process();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (serve, path) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["serve", "--config", p] => (true, PathBuf::from(p)),
-        ["check", "--config", p] => (false, PathBuf::from(p)),
+    let (mode, path) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["serve", "--config", p] => (Mode::Stdio, PathBuf::from(p)),
+        ["daemon", "--config", p] => (Mode::Http, PathBuf::from(p)),
+        ["check", "--config", p] => (Mode::Check, PathBuf::from(p)),
         ["--version"] => {
             println!("vaultusher {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -32,17 +36,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let made = Config::load(&path)
-        .map_err(|e| e.to_string())
-        .and_then(Service::new);
-    let service = match made {
-        Ok(s) => Arc::new(s),
+    let (service, http) = match prepare(&path, mode) {
+        Ok(s) => s,
         Err(e) => {
             eprintln!("vaultusher: {e}");
             return ExitCode::from(2);
         }
     };
-    if !serve {
+    if mode == Mode::Check {
         println!("configuration ok");
         return ExitCode::SUCCESS;
     }
@@ -50,17 +51,57 @@ fn main() -> ExitCode {
     let Ok(rt) = tokio::runtime::Runtime::new() else {
         return ExitCode::FAILURE;
     };
-    rt.block_on(async {
+    let code = rt.block_on(async {
+        if let Some((token, daemon)) = http {
+            let idle = Duration::from_secs(u64::from(daemon.idle_lock_minutes) * 60);
+            return tokio::select! {
+                r = http::serve(Arc::clone(&service), token, daemon.listen) => {
+                    if r.is_err() {
+                        eprintln!("vaultusher: cannot listen on {}", daemon.listen);
+                    }
+                    ExitCode::FAILURE
+                }
+                () = service.lock_when_idle(idle) => ExitCode::FAILURE,
+                () = stop_signal() => ExitCode::SUCCESS,
+            };
+        }
         let input = tokio::io::BufReader::new(tokio::io::stdin());
         tokio::select! {
             () = mcp::serve(Arc::clone(&service), input, tokio::io::stdout()) => {}
             () = stop_signal() => {}
         }
+        ExitCode::SUCCESS
     });
     // Drops the tasks, which closes a private browser. A thread blocked on standard input is left behind.
     rt.shutdown_timeout(std::time::Duration::from_secs(2));
     service.lock();
-    ExitCode::SUCCESS
+    code
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Stdio,
+    Http,
+    Check,
+}
+
+/// The service, and for HTTP what the daemon needs.
+type Prepared = (Arc<Service>, Option<(Token, DaemonConfig)>);
+
+/// Reads the configuration, and for HTTP the token. Fails when something that protects the secrets is missing.
+fn prepare(path: &Path, mode: Mode) -> Result<Prepared, String> {
+    let mut cfg = Config::load(path).map_err(|e| e.to_string())?;
+    if mode == Mode::Stdio {
+        cfg.daemon = None;
+    }
+    let http = match &cfg.daemon {
+        Some(d) => Some((Token::load(&d.token_file)?, d.clone())),
+        None if mode == Mode::Http => {
+            return Err("the configuration has no [daemon] section".into());
+        }
+        _ => None,
+    };
+    Ok((Arc::new(Service::new(cfg)?), http))
 }
 
 async fn stop_signal() {

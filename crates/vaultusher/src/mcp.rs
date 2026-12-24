@@ -1,4 +1,4 @@
-//! MCP over stdio: newline-delimited JSON-RPC 2.0. Only what a server with tools needs.
+//! The messages of MCP, and its transport over stdio: newline-delimited JSON-RPC 2.0. Only what a server with tools needs.
 
 use std::sync::Arc;
 
@@ -14,6 +14,12 @@ use crate::service::Service;
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE: u64 = 1 << 20;
+
+/// Whether this version of the protocol is supported.
+#[must_use]
+pub fn knows(version: &str) -> bool {
+    VERSIONS.contains(&version)
+}
 
 const INSTRUCTIONS: &str = "Signs in to web sites with credentials from the user's vault. You never see a password or a \
 code and must not ask the user for one. Call find_items, then web_login with the id. After web_login, continue in the \

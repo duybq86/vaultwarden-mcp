@@ -12,6 +12,7 @@ pub mod config;
 pub mod error;
 pub mod gate;
 pub mod guard;
+pub mod http;
 pub mod login;
 pub mod mcp;
 pub mod origin;

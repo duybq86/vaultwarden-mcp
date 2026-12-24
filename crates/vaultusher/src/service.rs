@@ -1,6 +1,8 @@
 //! What the tools do, independent of the transport.
 
 use std::collections::HashMap;
+use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -28,6 +30,24 @@ pub struct Service {
     endpoint: String,
     /// Uses per item in this run. Held during a sign-in: one at a time.
     uses: Mutex<HashMap<String, u32>>,
+    activity: std::sync::Mutex<Activity>,
+}
+
+/// Calls that are running, and the end of the last one.
+struct Activity {
+    running: u32,
+    last: Instant,
+}
+
+/// One running call.
+struct Busy<'a>(&'a Service);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        let mut a = self.0.activity();
+        a.running -= 1;
+        a.last = Instant::now();
+    }
 }
 
 impl Service {
@@ -40,13 +60,56 @@ impl Service {
             .ok_or("browser.cdp_endpoint must be http://, a loopback address and a port, and nothing else, like http://127.0.0.1:9222")?
             .origin()
             .ascii_serialization();
+        let shared = cfg.daemon.as_ref().and_then(|d| d.address.as_ref());
+        let endpoint = shared.map_or(endpoint, |a| format!("http://{a}"));
         let vault = Vault::new(cfg.vault.clone())?;
         Ok(Service {
             cfg,
             vault,
             endpoint,
             uses: Mutex::default(),
+            activity: std::sync::Mutex::new(Activity {
+                running: 0,
+                last: Instant::now(),
+            }),
         })
+    }
+
+    /// The agent's browser and the address it is passed on at, if the configuration asks for that.
+    #[must_use]
+    pub fn shared_browser(&self) -> Option<(Url, String)> {
+        let address = self.cfg.daemon.as_ref()?.address.clone()?;
+        Some((browser::endpoint(&self.cfg.browser)?, address))
+    }
+
+    fn activity(&self) -> std::sync::MutexGuard<'_, Activity> {
+        self.activity.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn busy(&self) -> Busy<'_> {
+        self.activity().running += 1;
+        Busy(self)
+    }
+
+    /// Locks the vault whenever no call ran for this long. Never returns.
+    pub async fn lock_when_idle(&self, limit: Duration) {
+        loop {
+            let wait = {
+                let a = self.activity(); // no call can start while this is held
+                let left = limit.saturating_sub(a.last.elapsed());
+                if a.running == 0 && left.is_zero() {
+                    if self.vault.is_unlocked() {
+                        self.lock();
+                        eprintln!("{{\"event\":\"locked_when_idle\"}}");
+                    }
+                    limit
+                } else {
+                    left
+                }
+            };
+            tokio::time::sleep(wait.clamp(Duration::from_millis(100), Duration::from_secs(5)))
+                .await;
+        }
     }
 
     pub fn lock(&self) {
@@ -73,6 +136,7 @@ impl Service {
     /// # Errors
     /// Errors of the vault.
     pub async fn find_items(&self, query: &str) -> Result<Value> {
+        let _busy = self.busy();
         let q = query.trim().to_lowercase();
         let mut found = Vec::new();
         if self.cfg.allow.is_empty() {
@@ -109,6 +173,7 @@ impl Service {
     /// # Errors
     /// See [`AgentError`].
     pub async fn web_login(&self, id: &str, url: Option<&str>) -> Result<Value> {
+        let _busy = self.busy();
         // Lives as long as this call, and the secrets in it too.
         let guard = Guard::new();
         let r = self
@@ -186,22 +251,28 @@ impl Service {
         };
         // On any failure this returns at once. Dropping `private` kills the browser, and a key that is still in it was only
         // ever in its memory. A command to remove the key first could take longer than the time limit.
-        tokio::select! {
+        let end = tokio::select! {
             r = tokio::time::timeout(self.cfg.browser.timeout(), sign_in) =>
-                r.unwrap_or(Err(AgentError::Timeout))?,
-            () = gate.run(&private.cdp) => return Err(AgentError::BrowserUnavailable),
-        }
+                r.unwrap_or(Err(AgentError::Timeout)),
+            () = gate.run(&private.cdp) => Err(AgentError::BrowserUnavailable),
+        };
+        end?;
         // Not the address the site ended on: it was made after the site knew the secret, and may carry it in a form
         // nobody can recognise.
         let at = start.join("/").map_err(|_| AgentError::BadArguments)?;
         let tab = browser::hand_over(&private, agent, &at, &start, &binding, guard).await?;
+        let token = if self.shared_browser().is_some() {
+            " The endpoint wants the same Authorization header as this server."
+        } else {
+            ""
+        };
         Ok(json!({
             "status": "signed_in",
             "target_id": tab,
             "url": at.as_str(),
             "browser_endpoint": self.endpoint,
-            "next": "The signed-in tab is open in the browser at browser_endpoint, in a private window of its own. \
-                     Continue in that tab: tabs you open yourself do not share its session. The tab closes when this MCP server stops.",
+            "next": format!("The signed-in tab is open in the browser at browser_endpoint, in a private window of its own. \
+                     Continue in that tab: tabs you open yourself do not share its session. The tab closes when this MCP server stops.{token}"),
         }))
     }
 }

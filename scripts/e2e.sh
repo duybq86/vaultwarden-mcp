@@ -46,8 +46,9 @@ run real-e2e env VWCLIENT_TEST_URL="$e2e_url" $t -p vaultusher --test e2e -- --i
 run real-passkey env VWCLIENT_TEST_URL="$passkey_url" $t -p vaultusher --test passkey -- --include-ignored --nocapture & p2=$!
 run real-client env VWCLIENT_TEST_URL="$client_url" $t -p vwclient --lib real & p3=$!
 run fake-e2e $t -p vaultusher --test e2e -- --include-ignored --test-threads=4 & p4=$!
+run http $t -p vaultusher --test http -- --include-ignored & p5=$!
 status=0
-for p in $p1 $p2 $p3 $p4; do wait "$p" || status=1; done
+for p in $p1 $p2 $p3 $p4 $p5; do wait "$p" || status=1; done
 for f in "$logs"/*; do
   echo "== $(basename "$f")"
   cat "$f"

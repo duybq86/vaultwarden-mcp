@@ -1,5 +1,6 @@
 //! Operator configuration: one TOML file, read once at start. Nothing in it can be changed by an agent through MCP.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -16,6 +17,8 @@ use zeroize::Zeroizing;
 pub struct Config {
     pub vault: VaultConfig,
     pub browser: BrowserConfig,
+    /// For `vaultusher daemon`.
+    pub daemon: Option<DaemonConfig>,
     /// Items an agent may use. Empty: everything is denied.
     #[serde(default)]
     pub allow: Vec<AllowRule>,
@@ -53,6 +56,27 @@ pub struct BrowserConfig {
     pub login_timeout_seconds: u64,
 }
 
+/// MCP over HTTP.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonConfig {
+    #[serde(default = "default_listen")]
+    pub listen: SocketAddr,
+    /// Holds the token every caller has to send.
+    pub token_file: PathBuf,
+    /// `host:port` under which agents on other machines or in other containers reach this server. With it, the DevTools of the
+    /// agent's browser are passed on there as well.
+    pub address: Option<String>,
+    #[serde(default = "default_idle")]
+    pub idle_lock_minutes: u32,
+}
+
+fn default_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8787))
+}
+fn default_idle() -> u32 {
+    15
+}
 fn default_endpoint() -> String {
     "http://127.0.0.1:9222".into()
 }
@@ -182,6 +206,23 @@ impl Config {
                 ));
             }
         }
+        if let Some(d) = &self.daemon {
+            if d.address.as_deref().is_some_and(|a| !is_address(a)) {
+                return Err(ConfigError::Invalid(
+                    "daemon.address must be host:port in lower case, without http://",
+                ));
+            }
+            if d.address.is_none() && !d.listen.ip().is_loopback() {
+                return Err(ConfigError::Invalid(
+                    "daemon.listen is not a loopback address, so daemon.address must say how agents reach it",
+                ));
+            }
+            if !(1..=1440).contains(&d.idle_lock_minutes) {
+                return Err(ConfigError::Invalid(
+                    "daemon.idle_lock_minutes must be between 1 and 1440",
+                ));
+            }
+        }
         let mut ids: Vec<String> = self.allow.iter().map(|r| r.item.to_lowercase()).collect();
         ids.sort();
         if ids.windows(2).any(|w| w[0] == w[1]) {
@@ -206,6 +247,16 @@ impl AllowRule {
             .as_deref()
             .is_some_and(|e| OffsetDateTime::parse(e, &Rfc3339).map_or(true, |t| t <= now))
     }
+}
+
+/// Whether text is `host:port` the way a client writes it into the `Host` header.
+fn is_address(s: &str) -> bool {
+    url::Url::parse(&format!("http://{s}/")).is_ok_and(|u| {
+        let port = s.rsplit_once(':').map(|(_, p)| p.parse::<u16>());
+        u.port_or_known_default() == port.and_then(Result::ok)
+            && u.host_str()
+                .is_some_and(|h| s.strip_prefix(h).is_some_and(|p| p.starts_with(':')))
+    })
 }
 
 /// Why a file was not read.
@@ -310,6 +361,13 @@ mod tests {
             format!("{BASE}[[allow]]\nitem='a'\nactions=['web_login', 'passkey_login']\n"),
             BASE.replace("master_password_file='/x'\n", ""),
             // choices that no longer exist must not pass silently
+            format!("{BASE}[daemon]\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\nlisten='0.0.0.0:8787'\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\naddress='http://a:1'\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\naddress='u@a:1'\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\naddress='a:1/x'\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\naddress='a'\n"),
+            format!("{BASE}[daemon]\ntoken_file='/t'\nidle_lock_minutes=0\n"),
             format!("{BASE}mode='shared'\n"),
             format!("{BASE}allow_remote_cdp=true\n"),
             format!("{BASE}extra_args=['--no-sandbox']\n"),
