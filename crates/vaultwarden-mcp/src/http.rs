@@ -1,11 +1,12 @@
 //! MCP over HTTP (the streamable HTTP transport, answers as plain JSON), and the DevTools of the agent's browser at the same
 //! address. Everything needs the token. See docs/design.md, section 7.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
@@ -17,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 use crate::config::read_checked;
@@ -26,7 +27,13 @@ use crate::{cdp, mcp};
 
 const MAX_BODY: usize = 1 << 20;
 const MAX_HEAD: usize = 16 << 10;
+/// Connections whose caller has shown the token.
 const MAX_CONNECTIONS: usize = 64;
+/// Those of all others. So many that nobody can open them all in the moment that a user needs to show the token.
+const MAX_STRANGERS: usize = 512;
+/// Calls that may come at once, and how many are added in a second.
+const CALLS: f64 = 50.0;
+const CALLS_PER_SECOND: f64 = 10.0;
 /// WebSockets to the agent's browser. They live long, so they have a limit of their own.
 const MAX_TUNNELS: usize = 16;
 const HEAD_TIME: Duration = Duration::from_secs(10);
@@ -56,13 +63,102 @@ impl Token {
         Ok(Token(Sha256::digest(t).into()))
     }
 
-    /// Compares hashes, in constant time.
+    /// Compares hashes, in constant time. There has to be one header only.
     fn fits(&self, headers: &HeaderMap) -> bool {
-        headers
-            .get(header::AUTHORIZATION)
+        let mut all = headers.get_all(header::AUTHORIZATION).iter();
+        all.next()
+            .filter(|_| all.next().is_none())
             .and_then(|v| v.as_bytes().split_at_checked(7))
             .filter(|(kind, _)| kind.eq_ignore_ascii_case(b"bearer "))
             .is_some_and(|(_, t)| <[u8; 32]>::from(Sha256::digest(t)).ct_eq(&self.0).into())
+    }
+}
+
+/// Who is connected. A caller is a stranger until it has shown the token. When there are too many strangers, the one that has been here
+/// longest has to go. So they cannot keep a user out by holding on to connections: a user sends the token at once.
+struct Door {
+    strangers: Mutex<VecDeque<Arc<Notify>>>,
+    users: Arc<Semaphore>,
+}
+
+/// One connection.
+struct Place {
+    door: Arc<Door>,
+    /// Told when the connection has to end.
+    out: Arc<Notify>,
+    user: Mutex<Option<OwnedSemaphorePermit>>,
+}
+
+impl Door {
+    fn new() -> Arc<Self> {
+        Arc::new(Door {
+            strangers: Mutex::default(),
+            users: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        })
+    }
+
+    fn enter(self: &Arc<Self>) -> Arc<Place> {
+        let out = Arc::new(Notify::new());
+        let mut all = self
+            .strangers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        all.push_back(Arc::clone(&out));
+        if all.len() > MAX_STRANGERS
+            && let Some(oldest) = all.pop_front()
+        {
+            oldest.notify_one();
+        }
+        drop(all);
+        Arc::new(Place {
+            door: Arc::clone(self),
+            out,
+            user: Mutex::default(),
+        })
+    }
+}
+
+impl Place {
+    fn leave_strangers(&self) {
+        self.door
+            .strangers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|o| !Arc::ptr_eq(o, &self.out));
+    }
+
+    /// The caller has shown the token. False when there are too many users.
+    fn is_user(&self) -> bool {
+        let mut user = self.user.lock().unwrap_or_else(PoisonError::into_inner);
+        if user.is_none() {
+            *user = Arc::clone(&self.door.users).try_acquire_owned().ok();
+            if user.is_some() {
+                self.leave_strangers();
+            }
+        }
+        user.is_some()
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.leave_strangers();
+    }
+}
+
+/// How many calls may come now, and when that was worked out. Only calls with the token count.
+struct Calls(Mutex<(f64, Instant)>);
+
+impl Calls {
+    fn take(&self, now: Instant) -> bool {
+        let mut c = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let more = now.saturating_duration_since(c.1).as_secs_f64() * CALLS_PER_SECOND;
+        *c = ((c.0 + more).min(CALLS), now);
+        let one = c.0 >= 1.0;
+        if one {
+            c.0 -= 1.0;
+        }
+        one
     }
 }
 
@@ -74,6 +170,7 @@ struct Server {
     /// The browser to pass DevTools on for, and the URL agents know this server by.
     browser: Option<(Url, String)>,
     tunnels: Arc<Semaphore>,
+    calls: Calls,
 }
 
 /// An answer without content. It says so little on purpose: whoever has no token learns nothing else.
@@ -127,8 +224,12 @@ impl Server {
         }
     }
 
-    async fn answer(&self, r: Request<Incoming>) -> Answer {
-        if let Err(code) = self.check(r.headers()) {
+    async fn answer(&self, r: Request<Incoming>, place: &Place) -> Answer {
+        let known = self.check(r.headers()).and_then(|()| {
+            let room = place.is_user();
+            room.then_some(()).ok_or(StatusCode::SERVICE_UNAVAILABLE)
+        });
+        if let Err(code) = known {
             let mut a = plain(code);
             // a caller without the token does not get to keep its place
             let close = HeaderValue::from_static("close");
@@ -141,6 +242,12 @@ impl Server {
         }
         let path = r.uri().path().trim_end_matches('/').to_owned();
         match (r.method(), path.as_str(), &self.browser) {
+            (&Method::POST, "/mcp", _) if !self.calls.take(Instant::now()) => {
+                let mut a = plain(StatusCode::TOO_MANY_REQUESTS);
+                let soon = HeaderValue::from_static("1");
+                a.headers_mut().insert(header::RETRY_AFTER, soon);
+                a
+            }
             (&Method::POST, "/mcp", _) => self.mcp(r).await,
             // no event stream and no sessions
             (_, "/mcp", _) => plain(StatusCode::METHOD_NOT_ALLOWED),
@@ -325,32 +432,34 @@ pub async fn serve(service: Arc<Service>, token: Token, listen: SocketAddr) -> s
         hosts,
         browser,
         tunnels: Arc::new(Semaphore::new(MAX_TUNNELS)),
+        calls: Calls(Mutex::new((CALLS, Instant::now()))),
     });
-    let room = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let door = Door::new();
     loop {
-        let Ok(place) = Arc::clone(&room).acquire_owned().await else {
-            return Ok(());
-        };
         let Ok((c, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
         keep_alive(&c);
         let s = Arc::clone(&server);
+        let place = door.enter();
         tokio::spawn(async move {
-            let _place = place;
+            let p = Arc::clone(&place);
             let handler = hyper::service::service_fn(move |r| {
-                let s = Arc::clone(&s);
-                async move { Ok::<_, Infallible>(harmless(s.answer(r).await)) }
+                let (s, p) = (Arc::clone(&s), Arc::clone(&p));
+                async move { Ok::<_, Infallible>(harmless(s.answer(r, &p).await)) }
             });
             // When the client hangs up, the handler is dropped, and a sign-in that is under way stops and cleans up.
-            let _ = hyper::server::conn::http1::Builder::new()
+            let served = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(HEAD_TIME)
                 .max_buf_size(MAX_HEAD)
                 .serve_connection(TokioIo::new(c), handler)
-                .with_upgrades()
-                .await;
+                .with_upgrades();
+            tokio::select! {
+                _ = served => {}
+                () = place.out.notified() => {}
+            }
         });
     }
 }
@@ -410,5 +519,23 @@ mod tests {
             assert_eq!(t.fits(&h), ok, "{v}");
         }
         assert!(!t.fits(&HeaderMap::new()));
+        let good = "Bearer 0123456789abcdef0123456789abcdef";
+        for two in [[good, "x"], ["x", good], [good, good]] {
+            let mut h = HeaderMap::new();
+            for v in two {
+                h.append(header::AUTHORIZATION, v.parse().unwrap());
+            }
+            assert!(!t.fits(&h), "{two:?}");
+        }
+    }
+
+    #[test]
+    fn calls_have_a_limit_that_grows_back() {
+        let begin = Instant::now();
+        let c = Calls(Mutex::new((CALLS, begin)));
+        let at = |ms| begin + Duration::from_millis(ms);
+        assert_eq!((0..100).filter(|_| c.take(at(0))).count(), 50);
+        assert_eq!((0..100).filter(|_| c.take(at(1050))).count(), 10);
+        assert_eq!((0..100).filter(|_| c.take(at(3_600_000))).count(), 50);
     }
 }

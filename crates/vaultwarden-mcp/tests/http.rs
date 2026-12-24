@@ -669,6 +669,93 @@ async fn strangers_learn_nothing_and_are_in_nobodys_way() {
     d.stop().await;
 }
 
+/// Connections that never finish a request do not take the place of somebody with the token, however many there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_who_hold_on_are_the_ones_to_go() {
+    let (d, _v, _asked, _site) = behind_an_ingress().await;
+    let b = bearer();
+    let auth = [("Host", SHARED), ("Authorization", b.as_str())];
+    let status = call("status", &json!({}));
+    let mut held = Vec::new();
+    for i in 0..700 {
+        let mut c = TcpStream::connect(&d.at).await.unwrap();
+        // nothing, a part of a head, and a head whose length is never reached
+        let part = [
+            "",
+            "POST /mcp HTTP/1.1\r\nHost: x",
+            "POST /mcp HTTP/1.1\r\nX: ",
+        ][i % 3];
+        c.write_all(part.as_bytes()).await.unwrap();
+        held.push(c);
+        if i % 70 == 69 {
+            let begin = std::time::Instant::now();
+            assert_eq!(d.post(&auth, &status).await.0, 200);
+            assert!(begin.elapsed() < Duration::from_secs(2), "after {i}");
+        }
+    }
+    let mut open = 0;
+    for c in &mut held {
+        let end = tokio::time::timeout(Duration::from_millis(5), c.read_u8()).await;
+        open += usize::from(end.is_err());
+    }
+    assert!((1..=512).contains(&open), "{open} are still there");
+    d.stop().await;
+}
+
+/// The limit is for calls with the token. Calls without it neither count nor get past it.
+#[tokio::test(flavor = "multi_thread")]
+async fn too_many_calls_have_to_wait() {
+    let (d, _v, _asked, _site) = behind_an_ingress().await;
+    let b = bearer();
+    let kind = ("Content-Type", "application/json");
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let right = request(
+        "POST /mcp",
+        &[("Host", SHARED), ("Authorization", &b), kind],
+        ping,
+    );
+    let many = async |text: &str, n: usize| {
+        futures_util::stream::iter(0..n)
+            .map(|_| d.exchange(text))
+            .buffer_unordered(20)
+            .collect::<Vec<_>>()
+            .await
+    };
+    let count = |a: &[String], code: &str| {
+        a.iter()
+            .filter(|a| a.starts_with(&format!("HTTP/1.1 {code} ")))
+            .count()
+    };
+    // two tokens in one request, in either order, are no token
+    for two in [[b.as_str(), "Bearer x"], ["Bearer x", b.as_str()]] {
+        let h = [
+            ("Host", SHARED),
+            ("Authorization", two[0]),
+            ("Authorization", two[1]),
+            kind,
+        ];
+        let a = many(&request("POST /mcp", &h, ping), 100).await;
+        assert_eq!(count(&a, "401"), 100);
+    }
+    let a = many(&right, 150).await;
+    let (fine, late) = (count(&a, "200"), count(&a, "429"));
+    assert!(
+        fine >= 50 && late > 0 && fine + late == 150,
+        "{fine} {late}"
+    );
+    let one = a
+        .iter()
+        .find(|a| a.starts_with("HTTP/1.1 429 "))
+        .unwrap()
+        .to_lowercase();
+    assert!(
+        one.contains("retry-after: 1\r\n") && one.contains("nosniff") && one.ends_with("\r\n\r\n")
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(count(&many(&right, 5).await, "200"), 5);
+    d.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_host_header_says_where_a_call_goes() {
     let (d, _v, _asked, _site) = behind_an_ingress().await;

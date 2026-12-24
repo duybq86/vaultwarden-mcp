@@ -7,6 +7,9 @@
 #
 # Traefik should run with --providers.kubernetescrd.allowEmptyServices=true. Without it, it drops a route whose pod is not ready, and calls
 # with their token go to the next one that fits, so to the vault, until the pod is back.
+#
+# There is no limit for the number of calls here. Vaultwarden MCP has one itself, for calls with the right token. Do not add a rateLimit that counts
+# by the Authorization header: Traefik keeps each value it sees, up to 1 MB each, so anybody could fill its memory.
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
 metadata:
@@ -18,21 +21,6 @@ spec:
     contentTypeNosniff: true
     customResponseHeaders:
       Cache-Control: no-store
----
-apiVersion: traefik.io/v1alpha1
-kind: Middleware
-metadata:
-  name: rate
-  namespace: vaultwarden-mcp
-spec:
-  # Counts by the value of the Authorization header, so for each token on its own: whoever tries wrong ones uses up nothing of the right one.
-  # Counting by address would not do that where Traefik sees one address for everybody.
-  rateLimit:
-    average: 10
-    period: 1s
-    burst: 50
-    sourceCriterion:
-      requestHeaderName: Authorization
 ---
 apiVersion: traefik.io/v1alpha1
 kind: Middleware
@@ -60,7 +48,6 @@ spec:
       priority: 1000
       middlewares:
         - name: answers    # first, so that it covers the others
-        - name: rate
         - name: size
       services:
         - name: vaultwarden-mcp

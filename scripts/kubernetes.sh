@@ -89,7 +89,8 @@ chmod 755 "$TEST_DIR"
 chmod 644 "$TEST_DIR/ca.crt"
 docker exec "$name-k3s" cat /etc/rancher/k3s/k3s.yaml >"$TEST_DIR/kubeconfig"
 sed -i "s/127.0.0.1/$name-k3s/" "$TEST_DIR/kubeconfig"
-docker create --name "$name-traefik" --network "$name" -p 127.0.0.1::443 -e KUBECONFIG=/kubeconfig "$traefik" \
+# little memory, and no swap: whoever makes Traefik keep something ends it
+docker create --name "$name-traefik" --network "$name" -p 127.0.0.1::443 --memory 1g --memory-swap 1g -e GOMEMLIMIT=921MiB -e KUBECONFIG=/kubeconfig "$traefik" \
   --providers.kubernetescrd --providers.kubernetescrd.allowEmptyServices=true --entryPoints.websecure.address=:443 --entryPoints.websecure.http.tls=true \
   --entryPoints.websecure.forwardedHeaders.trustedIPs=0.0.0.0/0 --accesslog=true --log.level=DEBUG >/dev/null
 docker cp -q "$TEST_DIR/kubeconfig" "$name-traefik:/kubeconfig"
@@ -182,13 +183,50 @@ while kill -0 $! 2>/dev/null || [ "$n" -lt 10 ]; do
   sleep 0.12
 done
 echo "strangers: $(cat "$TEST_DIR/strangers"); the user meanwhile: $n calls, $bad refused"
-grep -q ' 429' "$TEST_DIR/strangers" || fail "one wrong token is not slowed down"
 [ "$bad" = 0 ] || fail "strangers got in the way"
 flood 200 "$(cat "$TEST_DIR/auth")" >"$TEST_DIR/user"
 grep -q ' 429' "$TEST_DIR/user" || fail "no limit for the right token: $(cat "$TEST_DIR/user")"
+sleep 2
 # the last of many answers, one after the other
-a=$(web -D - -o /dev/null -H 'Authorization: Bearer wrong' -d "$ping" "https://$host/mcp?[1-150]" | tr -d '\r')
-judge "too many" 429 "HTTP/2 ${a##*HTTP/2 }"
+a=$(web -D - -o /dev/null -H @"$TEST_DIR/auth" -d "$ping" "https://$host/mcp?[1-400]" | tr -d '\r')
+grep -q '^HTTP/2 429' <<<"$a" || fail "no limit for one connection"
+judge "too many" 429 "HTTP/2 429$(sed 's/.*HTTP\/2 429//' <<<"${a//$'\n'/$'\x01'}" | tr '\001' '\n' | sed '/^$/,$d')"
+
+echo "== large headers, more than the memory of Traefik in all"
+memory() { docker exec "$name-traefik" awk '/^anon /{print int($2 / 1048576)}' /sys/fs/cgroup/memory.stat; }
+started=$(docker inspect -f '{{.State.StartedAt}}' "$name-traefik")
+head -c 1000000 /dev/zero | tr '\0' A >"$TEST_DIR/long"
+large() { # what it is, and how the headers of request $i are made from the text $long
+  local what=$1 make=$2 begin jobs=() j most=0 now bad=0 n=0
+  begin=$(memory)
+  for j in $(seq 8); do
+    (
+      long=$(cat "$TEST_DIR/long")
+      for i in $(seq "$j" 8 1600); do
+        eval "$make" >"$TEST_DIR/large-$j"
+        code mcp --http1.1 -H @"$TEST_DIR/large-$j" -d "$ping" 2>/dev/null || true
+        echo
+      done >"$TEST_DIR/codes-$j"
+    ) &
+    jobs+=($!)
+  done
+  while kill -0 "${jobs[@]}" 2>/dev/null; do
+    [ "$(code mcp -H @"$TEST_DIR/auth" -d "$ping" || true)" = 200 ] || bad=$((bad + 1))
+    n=$((n + 1))
+    now=$(memory || echo 0)
+    [ "$now" -le "$most" ] || most=$now
+    sleep 0.2
+  done
+  echo "$what: $(cat "$TEST_DIR"/codes-* | sort | uniq -c | tr -s ' \n' ' '); Traefik $begin MiB before, $most at most, $(memory || echo gone) after; the user: $n calls, $bad refused"
+  [ "$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.State.StartedAt}}' "$name-traefik")" = "true false $started" ] || fail "Traefik ended"
+  [ "$most" -lt 600 ] && [ "$bad" = 0 ] || fail "$what"
+}
+large "one value for each request" 'printf "Authorization: Bearer %s%s\n" "$i" "$long"'
+large "a second value, after or before one of the right form" 'one="Authorization: Bearer $(printf %064d "$i")" two="Authorization: Bearer $i$long"
+  if [ $((i / 8 % 2)) = 0 ]; then printf "%s\n" "$one" "$two"; else printf "%s\n" "$two" "$one"; fi'
+printf 'Authorization: Bearer x\n' | cat "$TEST_DIR/auth" - >"$TEST_DIR/two"
+want "two headers, one with the right token" "$(code mcp -H @"$TEST_DIR/two" -d "$ping")" 401
+want "restarts of Vaultwarden MCP" "$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' "$name-mcp")" "true false"
 
 echo "== what is left"
 pid=$(docker inspect -f '{{.State.Pid}}' "$name-mcp")

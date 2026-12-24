@@ -380,8 +380,9 @@ no tool needs them. When the client hangs up, a running sign-in is cancelled.
   loopback only. An ingress in front would work too, but leaves the way from the ingress to the pod open, unless it encrypts that again.
 - **`--vault-host`** has to be given to the daemon when it shares the agent's browser and `confine_network` is on. When it is not the host of
   `vault.url`, the daemon does not start. The examples give the daemon and `agent-browser` the same one setting.
-- **Limits.** 64 connections, 16 WebSockets to the agent's browser, 10 s for the head of a request and 10 s for its body. A caller
-  without the token is disconnected after the answer. Dead connections end after about two minutes.
+- **Limits.** 64 connections of callers with the token and 512 of others, 16 WebSockets to the agent's browser, 16 KB and 10 s for the head of a
+  request, 1 MB and 10 s for its body. With the token, 50 calls at once and 10 more in each second; then 429. A caller without the token is
+  disconnected after the answer. Dead connections end after about two minutes.
 
 ### An address shared with the vault
 
@@ -396,9 +397,12 @@ can send requests. What follows from that:
   user in the web vault is of no use here.
 - **Strangers learn nothing.** Without the right token the answer is 401 without content, the same for every path, whether the token is missing or wrong. It is given before the
   body is read, does not touch the vault and does not open it.
-- **Strangers are in nobody's way.** Wrong tokens are not counted and lock nobody out: with 256 random bits there is nothing to guess, and a lock would be a way to
-  shut out the user. The connection is closed after a refusal. In the example the ingress limits calls for each token on its own, because many
-  ingresses see one address for all clients, so that a limit by address would hit everybody.
+- **Strangers do not get in the way of a user here.** Wrong tokens are not counted and lock nobody out: with 256 random bits there is nothing to guess, and a
+  lock would be a way to shut out the user. Only calls with the right token count for the limit. A connection is closed after a refusal, and when there are too many without the token, the oldest
+  goes. A request with two `Authorization` headers is refused.
+- **The ingress must not count by token.** The first example did that, with a `rateLimit` of Traefik by the `Authorization` header. Traefik keeps every value it sees, up to
+  1 MB each: about 1,000 requests of a stranger used up 1 GiB, and with Traefik every site behind it went away. Now the ingress remembers nothing about a caller. What a stranger can still do is what
+  he can do to any site there: send much, to an ingress that has no limit for all of them together.
 - **`X-Forwarded-*` and `Forwarded` are ignored.** Only `Host` counts, with the name in `url`, with or without `:443`.
 - **Only this path.** The rule for the ingress names `/mcp` exactly, and without a browser there is nothing else: `/json` and `/devtools` give 404 even with the token.
 
@@ -787,8 +791,8 @@ the password was accepted.
 
 `scripts/kubernetes.sh` tries the image without a browser. A real API server (k3s without a node) takes the manifests of `deploy/kubernetes`, with the
 "restricted" rules for pods, and a real Traefik reads its routes from there. Vaultwarden and Vaultwarden MCP run as plain containers with user, limits and files as in the manifest. It checks that the web
-vault works as before at the same host name; that only `/mcp` leads to Vaultwarden MCP, with the certificate of the vault's route; each kind of answer, also those of Traefik itself; 3,600 calls with wrong tokens while a user works; the limits
-for one token and for size; that the token is in no log; and what happens without a pod. The NetworkPolicy is not enforced there.
+vault works as before at the same host name; that only `/mcp` leads to Vaultwarden MCP, with the certificate of the vault's route; each kind of answer, also those of Traefik itself; 3,600 calls with wrong tokens while a user works; 3,200 more with
+1 MB in the `Authorization` header, half of them with a second one, on which a Traefik with 1 GiB of memory must not grow; the limits for calls and for size; that the token is in no log; and what happens without a pod. The NetworkPolicy is not enforced there.
 
 `scripts/odoo.sh` starts Odoo 19 and 20 with a temporary database in Docker and signs in with password, code and passkey, also twice in one period, and with a
 wrong password. It reads the tab, its storage and all cookies the way an agent can, and looks for the secrets there, in the answers and in
