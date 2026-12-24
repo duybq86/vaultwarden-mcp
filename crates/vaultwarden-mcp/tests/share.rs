@@ -167,6 +167,12 @@ async fn signs_only_sign_ins_at_listed_servers() {
     let mut unsigned = good.clone();
     let at = unsigned.windows(9).position(|w| w == b"publickey").unwrap() + 9;
     assert_eq!(std::mem::replace(&mut unsigned[at], 0), 1);
+    let mut other_service = good.clone();
+    let at = other_service
+        .windows(14)
+        .position(|w| w == b"ssh-connection")
+        .unwrap();
+    other_service[at..at + 14].copy_from_slice(b"ssh-otherthing");
     for data in [
         sign_in(b"session-2-session-2-session-2-32", &ed, ED, None), // passed on by another server
         sign_in(ID, &other, ED, None),
@@ -174,9 +180,7 @@ async fn signs_only_sign_ins_at_listed_servers() {
         sign_in(ID, &ed, ED, Some(&host2)),
         [&good[..], b"x"].concat(),
         good[..good.len() - 1].to_vec(),
-        String::from_utf8_lossy(&good)
-            .replace("ssh-connection", "ssh-otherthing")
-            .into_bytes(),
+        other_service,
         unsigned,
         file,
         b"text".to_vec(),
